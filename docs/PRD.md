@@ -4,7 +4,7 @@
 | --- | --- |
 | **文档编号** | `PRD-AF-001` |
 | **产品名称** | **AgentForge** |
-| **版本** | `v1.2.2` |
+| **版本** | `v1.2.3` |
 | **状态** | 已冻结（Frozen，进入 TD） |
 | **产品定位** | 开源的、协议驱动的 AI 原生软件工程平台 |
 | **核心架构范式** | **全量非原生 Agent（外部 Coding Agent）+ 确定性工程引擎（AgentForge Kernel）** |
@@ -18,6 +18,7 @@
 | `v1.2.0` | 吸收独立评审意见：逐波次合并到专属集成分支；只读节点使用临时用后即焚 Worktree；补齐 Stage 3 闭环（局部复审、测试失败分诊、轻量 Scope Guard）；明确回退时的 Git 规则；`--lite` 直接跳过 Stage 1；增加 Worktree 依赖引导；合并 Mock 与轻量测试；V1 聚焦 Claude Code + Codex；`iterate` 不在 V1 范围内；去掉 AI 双写与文件内校验码；明确人工修改产物的约定。 |
 | `v1.2.1` | 吸收二轮评审意见：区分送验提交与最终受验提交（归档报告提交不触发循环重验）；明确 Git 合并与 Checkpoint 落盘崩溃窗口的幂等恢复验收；收紧 V1 只读隔离边界与事后核对；准出报告明确说明“这次查了什么”并按入口区分结论和追溯口径；测试写入安检改为按测试文件模式匹配兼容同目录测试；随分支交付自包含最小测试证据。 |
 | `v1.2.2` | 最终极简收口并冻结：Stage 3 测试改动安检复用测试防退化检查；收紧报告归档免重验措辞（仅限报告文件本身）；报告首页拆分为“本次检查”和“本次结果”两行以如实反映成功或失败。 |
+| `v1.2.3` | 同步 TD 范围微调：V1 增加单机本地 Web 控制台（`ui` 命令，仅本机监听、与 CLI 共用执行器），V3 聚焦团队协同服务端部署与效能统计。 |
 
 ---
 
@@ -487,14 +488,15 @@ stateDiagram-v2
 | **异常暂停或熔断时人工救火**（修改代码、解决冲突） | ✅ 允许 | 人工提交到集成分支后执行 `resume`，接着走后续的门禁和测试，不会跳过验证。 |
 | **修改已经冻结、并进入下游的上游产物**（比如已经到了 Stage 3，又去改 `spec/*`） | ⛔ 约定不要这样做 | 交接或 `resume` 时核对 SHA-256 清单，发现被改就报错，提示“请还原该文件，或者显式从对应阶段重新运行”。**不做自动级联重算。** |
 
-### 7.3 CLI 与最小配置面（`FR-UX-03`）
+### 7.3 CLI、本地控制台与最小配置面（`FR-UX-03`）
 
 | 能力 | 命令 |
 | --- | --- |
 | 初始化与预检 | `init` / `doctor` |
 | 运行 | `run`（支持 `--lite`、`--auto`）/ `design` / `implement` / `verify` |
-| 审批与恢复 | `review` / `approve` / `reject` / `resume` |
+| 审批、取消与恢复 | `review` / `approve` / `reject` / `cancel` / `resume` |
 | 观测与追溯 | `status` / `logs` / `trace` / `cost` |
+| 本地网页控制台 | `ui`（启动仅监听 `127.0.0.1` 的本地 Web 控制台，与 CLI 共用执行器） |
 | 清理 | `clean`（清理残留的 Worktree 和临时目录） |
 
 **配置项（只保留这几类）**：
@@ -510,7 +512,7 @@ stateDiagram-v2
    - `verify/`：`verification-rules.yaml`、`findings.yaml`、`code-review-report.md`*、`test-report.yaml`、`test-report.md`*、`acceptance-report.yaml`、`acceptance-report.md`*、`delivery-summary.md`*
 
    （带 * 的文件由引擎渲染生成。其中随分支提交的 `test-report.yaml` 和 `acceptance-report.yaml` 必须包含**自包含的最小核验证据**——受验提交 SHA、执行命令、退出码、测试用例/断言标识及脱敏结果摘要，确保接手分支的其他工程师无需访问本机原始日志即可任选一条 `Verified` 的 AC 完成核验。）
-2. **运行态数据**：存放在 `.agentforge/state/`（加入 `.gitignore`），包括 SQLite 和 JSONL 格式的事件日志、Checkpoint、会话映射、外部 Agent 的原始日志、测试原始输出和临时输出目录。
+2. **运行态数据**：存放在 `.agentforge/state/`（加入 `.gitignore`），包括 SQLite 和脱敏后的 JSONL 事件日志、Checkpoint、调用记录、会话映射、外部 Agent 的原始日志、测试原始输出和临时输出目录。
 3. **Worktree 目录**：`.agentforge/worktrees/`（加入 `.gitignore`）。
 
 ### 7.5 可追溯性（`FR-DATA-02`）
@@ -541,7 +543,7 @@ stateDiagram-v2
 - Kernel：状态机、Checkpoint、会话管理、集成分支与逐波次合并、只读临时 Worktree、依赖引导、命令运行器和各项门禁。
 - 适配器：**Claude Code、Codex**。
 - 三个阶段完整实现，加上 `--lite`、`implement` 手写方案入口和 `verify` 降级模式。
-- `standard` 和 `auto` 两种 HITL 模式、人工修改约定、双轨存储，以及 CLI 核心命令。
+- `standard` 和 `auto` 两种 HITL 模式、人工修改约定、双轨存储、CLI 核心命令，以及**单机本地 Web 控制台（`af ui`，仅本机监听、免鉴权、覆盖发起/监控/澄清审批/Diff/报告追溯）**。
 
 ### V2：隔离增强与托管集成
 - 容器和云端沙箱执行环境。
@@ -549,9 +551,8 @@ stateDiagram-v2
 - 接入 OpenCode 适配器和远端 A2A Agent。
 - 增量迭代（`iterate`）：**是否要做待评估**。
 
-### V3：轻量协同看板
-- Web 看板：查看三阶段和 Task DAG 的进度、审阅产物和 Diff、在线审批、浏览追溯报告。
-- 服务端后台执行长耗时任务。
+### V3：团队协同服务端与效能看板
+- 服务端部署与多人协同：复用 V1 Web 前端，支持多用户并发、跨机器远程执行和后台长耗时任务调度。
 - 效能统计：首轮通过率、Finding 分布、回退根因、耗时与用量。
 
 ---
