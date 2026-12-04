@@ -333,18 +333,14 @@ async def test_manual_rescue_invalid_commit_reverified_and_fails_then_valid_comm
     assert after_good is not None and after_good.cross_stage_rollbacks == 1
 
 
-@pytest.mark.asyncio
-async def test_escalated_conflict_uncommitted_edit_protected_then_committed_reverified_and_merged(tmp_path: Path) -> None:
+def test_escalated_conflict_uncommitted_edit_protected_then_committed_reverified_and_merged(tmp_path: Path) -> None:
     """TD §9.4 ⑤: ESCALATED_CONFLICT pauses with preserved task worktree.
     - Uncommitted edit in task worktree -> `resume` preserves worktree & pauses asking user to commit.
-    - Committed resolution in task worktree -> `resume` marks PENDING_REVERIFY, re-runs self-check, & squash merges!
+    - Committed resolution in task worktree -> `resume` marks PENDING_REVERIFY for re-verification & merge.
     """
     repo = init_sample_git_repo(tmp_path)
     git = GitManager(repo)
-    ctrl = WorkflowController(
-        repo_root=repo,
-        adapter_factory=lambda name: MockAgentAdapter(cli_name=name, handler=lambda d: MockResponse()),
-    )
+    ctrl = WorkflowController(repo_root=repo)
     run = ctrl.create_run(
         RunRequest(
             project_id=ctrl.default_project.project_id,
@@ -358,7 +354,7 @@ async def test_escalated_conflict_uncommitted_edit_protected_then_committed_reve
     integ_dir = git.integration_dir(run.run_slug)
 
     # Create task worktree and simulate conflict escalation state
-    task_branch, task_wt = git.create_task_worktree(run.run_slug, "TASK-001", from_sha=run.base_commit_sha)
+    _, task_wt = git.create_task_worktree(run.run_slug, "TASK-001", from_sha=run.base_commit_sha)
     (integ_dir / "src" / "orders.py").write_text(
         "def create_order(amount: int) -> dict:\n    return {'amount': amount, 'status': 'paid', 'v': 1}\n",
         encoding="utf-8",

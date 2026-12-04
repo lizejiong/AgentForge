@@ -232,21 +232,8 @@ async def test_final_approval_reuses_valid_report_and_retriggers_on_stale_commit
        is cleared, Stage 3 re-verifies, and pauses again at S3-FinalApproval with the NEW report.
     """
     counter_file = tmp_path / "test_runs.log"
-    wrapper_script = tmp_path / "counting_pytest.sh"
-    _write_executable(
-        wrapper_script,
-        (
-            "#!/usr/bin/env bash\n"
-            f"echo run >> {counter_file}\n"
-            f"exec {sys.executable} -m pytest \"$@\"\n"
-        ),
-    )
-
-    repo = init_sample_git_repo(tmp_path / "final_approve_repo", test_cmd=str(wrapper_script))
-    # Configure explicit junit? No, pytest wrapper doesn't start with 'pytest', so use direct pytest
-    # via a symlink named `pytest` inside a temp bin dir so Tier 2 JUnit detection still works!
-    bin_dir = tmp_path / "fakebin"
-    pytest_shim = bin_dir / "pytest"
+    # Name shim `pytest` inside a temp bin dir so Tier 2 JUnit auto-injection applies
+    pytest_shim = tmp_path / "fakebin" / "pytest"
     _write_executable(
         pytest_shim,
         (
@@ -255,12 +242,7 @@ async def test_final_approval_reuses_valid_report_and_retriggers_on_stale_commit
             f"exec {sys.executable} -m pytest \"$@\"\n"
         ),
     )
-    save_config(
-        repo,
-        AgentForgeConfig(
-            project=ProjectCommandsConfig(test=str(pytest_shim)),
-        ),
-    )
+    repo = init_sample_git_repo(tmp_path / "final_approve_repo", test_cmd=str(pytest_shim))
 
     audit_calls = 0
 
@@ -408,10 +390,8 @@ async def test_triage_implementation_defect_fix_runs_rereview_before_retest(tmp_
     2. When S3-ReReview:triage1 rejects the fix (closed=False), Stage 3 does NOT pass and records
        rereview_passed=False.
     """
-    timeline: list[str] = []
     timeline_file = tmp_path / "timeline.log"
-    bin_dir = tmp_path / "triage_bin"
-    pytest_shim = bin_dir / "pytest"
+    pytest_shim = tmp_path / "triage_bin" / "pytest"
     _write_executable(
         pytest_shim,
         (
@@ -433,7 +413,6 @@ async def test_triage_implementation_defect_fix_runs_rereview_before_retest(tmp_
     rereview_prompts: list[str] = []
 
     def _record(ev: str) -> None:
-        timeline.append(ev)
         with timeline_file.open("a", encoding="utf-8") as fh:
             fh.write(f"{ev}\n")
 

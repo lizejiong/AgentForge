@@ -353,7 +353,7 @@ async def test_cross_stage_rollback_increments_cycle_and_enforces_cap(tmp_path: 
 async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_routes(tmp_path: Path) -> None:
     """Verify:
     1. CLI-side EventLog writes are redacted and replayed incrementally via stream_run_events(last_event_id=...).
-    2. FastAPI /questions, /tasks, and /clarify routes work seamlessly end-to-end.
+    2. FastAPI /questions and /clarify routes work seamlessly end-to-end.
     """
     repo = init_sample_git_repo(tmp_path)
 

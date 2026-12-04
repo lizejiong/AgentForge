@@ -25,7 +25,6 @@ class MockResponse:
     exit_code: int = 0
     session_id: str = "mock_sess_001"
     files_to_write: dict[str, str] = field(default_factory=dict)
-    delay_sec: float = 0.0
     custom_python_code: str | None = None
     cost_usd: float = 0.01
 
@@ -37,12 +36,9 @@ class MockAgentAdapter(AgentAdapter):
         self,
         cli_name: str = "claude-code",
         handler: Callable[[TaskDelegation], MockResponse] | None = None,
-        read_only_enforced: bool = True,
     ) -> None:
         self.cli_name = cli_name
         self.handler = handler
-        self.read_only_enforced = read_only_enforced
-        self.invocations: list[TaskDelegation] = []
 
     async def detect_capabilities(self) -> CapabilityMatrix:
         return CapabilityMatrix(
@@ -51,7 +47,7 @@ class MockAgentAdapter(AgentAdapter):
             installed=True,
             authenticated=True,
             auth_detail="mock-auth",
-            read_only_enforced=self.read_only_enforced,
+            read_only_enforced=True,
             structured_output=True,
             session_resume=True,
             stream_progress=True,
@@ -59,7 +55,6 @@ class MockAgentAdapter(AgentAdapter):
         )
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:
-        self.invocations.append(delegation)
         resp = self.handler(delegation) if self.handler else MockResponse()
 
         spec_file = work_tmp_dir / "mock_spec.json"
@@ -71,7 +66,6 @@ class MockAgentAdapter(AgentAdapter):
                     "exit_code": resp.exit_code,
                     "session_id": resp.session_id,
                     "files_to_write": resp.files_to_write,
-                    "delay_sec": resp.delay_sec,
                     "custom_python_code": resp.custom_python_code,
                     "cost_usd": resp.cost_usd,
                 },
@@ -82,11 +76,9 @@ class MockAgentAdapter(AgentAdapter):
 
         runner_script = work_tmp_dir / "mock_worker.py"
         runner_script.write_text(
-            """import json, pathlib, sys, time
+            """import json, pathlib, sys
 spec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
 print(json.dumps({"type": "init", "session_id": spec["session_id"]}), flush=True)
-if spec.get("delay_sec"):
-    time.sleep(spec["delay_sec"])
 if spec.get("custom_python_code"):
     exec(spec["custom_python_code"], {"cwd": pathlib.Path.cwd()})
 for rel, content in (spec.get("files_to_write") or {}).items():

@@ -212,7 +212,7 @@ async def test_full_standard_lite_verify_pipelines_and_raw_output_block_and_fast
     1. Standard full pipeline (Stage 1 -> 2 -> 3) with exact two-line homepage.
     2. Independent `verify` mode two-line homepage ("未检查需求覆盖").
     3. `raw_output` test command passing (exit 0) but blocking required AC with Unverifiable + config guidance.
-    4. FastAPI REST + CSRF (Origin & X-AF-Token) + path traversal rejection + cross-process SSE.
+    4. FastAPI REST + CSRF (Origin & X-AF-Token) + path traversal & frozen artifact rejection.
     """
     repo = init_sample_git_repo(tmp_path)
 
@@ -379,7 +379,7 @@ async def test_full_standard_lite_verify_pipelines_and_raw_output_block_and_fast
     assert "测试命令通过" in raw_acc.result_line
     assert raw_acc.config_guidance is not None and ".agentforge/config.yaml" in raw_acc.config_guidance
 
-    # 4. FastAPI REST + CSRF + path traversal + SSE
+    # 4. FastAPI REST + CSRF + path traversal & frozen artifact rejection
     app = create_app(ctrl, port=8765, session_token="secret-csrf-token")
     client = TestClient(app)
     assert client.get("/api/doctor").status_code == 200
