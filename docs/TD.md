@@ -3,8 +3,8 @@
 | 属性 | 内容 |
 | --- | --- |
 | **文档编号** | `TD-AF-001` |
-| **对应 PRD** | [PRD-AF-001 (`v1.2.3` Frozen)](./PRD.md) |
-| **版本** | `v1.1.1` |
+| **对应 PRD** | [PRD-AF-001 (`v1.2.4` Frozen)](./PRD.md) |
+| **版本** | `v1.1.2` |
 | **状态** | 已冻结（Frozen，Ready for Implementation） |
 | **核心技术组合** | **Python 3.12+（`asyncio`）+ SQLite + 脱敏 JSONL + 系统 Git + Pydantic/JSON Schema + Claude Code / Codex 内置适配器 + 本地 Web 控制台（FastAPI + React 静态内嵌）** |
 | **分发方式** | `uv tool install` / `pipx install`（CLI 命令 `agentforge` / 短别名 `af`；内置前端静态构建产物，终端用户无需安装 Node.js） |
@@ -16,6 +16,7 @@
 | `v1.0.0` | 初版 TD 草案：确定 Python 3.12+、Squash 合并、SQLite + JSONL、Claude Code & Codex 精确 CLI 适配参数与崩溃对账算法。 |
 | `v1.1.0` | 确立演进式边界：控制面与本机绝对路径解耦；拆清 `InvocationRecord` 与门禁验收；引入能力矩阵；进程组取消等待；纳入 `questionary`/`junitparser`/`detect-secrets`/`gitleaks`；新增 V1 单机本地 Web 控制台（`af ui`）及适配器双轨测试。 |
 | `v1.1.1` | 吸收独立架构评审意见并冻结：长文档（PRD/TD）改纯 Markdown 输出与短结构化数据分治（配套 Strict Schema 净化）；Codex 屏蔽全局 MCP（`-c 'mcp_servers={}'`）与只读续聊降级；`asyncio` 分块拆帧避开 64KB 行上限；`cycle + merge_id` 精确崩溃对账、冲突移至任务 Worktree 解决与人工救火识别；波内任务先完成先合入；跨进程协作取消（`cancel_requested_at`）与 `events.jsonl(seq)` 唯一事件总线；存量测试分层采集；只读核对先查临时 Worktree 本身且主目录支持可解释放行；门禁防假阳性与三入口/报告归档双检闭环。 |
+| `v1.1.2` | 吸收实现前文档评审意见并冻结：`RunLock` 改用随进程退出自动释放的 POSIX 系统文件锁（`fcntl.flock`，`FD_CLOEXEC` 防继承，心跳仅作卡顿提示，接管清理残留进程组前校验进程启动时间）；`Reconciler` 按暂停原因分流保护审批草稿、人工未提交修改及任务侧解冲突 Worktree，仅对带 `pending_merge_id` 的未完成合并做定向清理；人工救火提交改为 `PENDING_REVERIFY`（修复已提交，待复验）并强制重跑原失败检查；取消拆分为“已请求取消”与“已确认清理完成”，结合目录占用检查防范脱离 PGID 的残留进程，未确认退出前保留工作目录；补齐 `raw_output` 证据不足时的引擎确定性 `Unverifiable` 判定与补配指引；第 9 节增补对应失败场景验收用例。 |
 
 ---
 
@@ -78,8 +79,8 @@ flowchart TD
 AgentForge/
 ├── pyproject.toml                  # Python 3.12+ / uv / hatchling 打包配置
 ├── docs/
-│   ├── PRD.md                      # 已冻结 PRD (v1.2.3)
-│   └── TD.md                       # 本技术设计文档 (v1.1.1)
+│   ├── PRD.md                      # 已冻结 PRD (v1.2.4)
+│   └── TD.md                       # 本技术设计文档 (v1.1.2)
 ├── web/                            # V1 本地 Web 控制台前端源码 (React + Vite + TS)
 │   ├── package.json
 │   ├── vite.config.ts              # build 输出到 ../src/agentforge/ui_dist/
@@ -118,7 +119,7 @@ AgentForge/
 │   │   └── codex.py                # OpenAI Codex CLI 内置适配器
 │   ├── kernel/                     # 确定性工程内核
 │   │   ├── store.py                # StateStore 抽象接口 + SQLite WAL + 脱敏 events.jsonl(seq)
-│   │   ├── lock.py                 # RunLock（按 run_id，PID + 心跳租约 + active_pgids）
+│   │   ├── lock.py                 # RunLock（按 run_id，POSIX 系统文件锁 fcntl.flock + 心跳卡顿提示 + 进程身份校验）
 │   │   ├── reconciler.py           # 崩溃窗口 Git(merge_id) + 产物 <-> SQLite 幂等对账器
 │   │   ├── git_manager.py          # 集成分支、Worktree、依赖引导、任务侧解冲突、Squash、事后核对
 │   │   ├── command_runner.py       # 构建/Lint/测试/E2E 执行、分层测试报告解析、脱敏采集
@@ -176,15 +177,16 @@ class CapabilityMatrix(BaseModel):
 ### 3.2 进程组管控、无 64KB 限制分块读流与 `InvocationRecord`
 
 **进程管控规则（`adapters/runner.py`）**：
-1. **无 Shell 注入启动**：严格使用 `asyncio.create_subprocess_exec(program, *args, cwd=workdir, stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True)`，独立进程组（`pgid = proc.pid`），并将 `pgid` 实时登记到当前 Run 的 `run_locks.active_pgids_json`。
+1. **无 Shell 注入启动与锁句柄隔离**：严格使用 `asyncio.create_subprocess_exec(program, *args, cwd=workdir, stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True, close_fds=True)`，创建独立进程组（`pgid = proc.pid`）并确保子进程**绝不继承父进程持有的 `RunLock` 文件锁描述符**；同时采集该进程启动时间（`start_time`）与工作目录，登记 `{pgid, pid, start_time, worktree_path}` 到当前 Run 的 `run_locks.active_pgids_json`（供崩溃后接管时校验进程身份，防 PID 复用误杀）。
 2. **分块拆帧读流（根治 `asyncio` 64KB 崩溃坑）**：**禁用 `StreamReader.readline()` 默认 64KB 限制**，改用两个异步协程并发调用 `await stream.read(65536)` 并手动按 `\n` 拆帧，避免单条数百 KB~数 MB 的流式 JSON 触发 `LimitOverrunError`。每拆出完整一行立即经 `Redactor` 脱敏落盘并交给适配器 `parse_line()` 尽早提取 `session_id` 与进度事件。
-3. **协作取消与整组退出等待**：
+3. **协作取消与两阶段确认清理（拆分“已请求取消”与“已确认清理完成”）**：
    - 运行期间每 `0.5s` 检查当前 Run 的 `cancel_requested_at` 标志或是否到达 `timeout_sec`；
-   - 触发取消或超时后：
+   - 触发取消或超时后，先停止后续调度（Run 进入 `CANCELING` / 步骤停止派发），再执行退出确认：
      1. 先发 `os.killpg(pgid, signal.SIGTERM)` 请求优雅退出，等待最多 5 秒；
-     2. 未退出则发 `os.killpg(pgid, signal.SIGKILL)` 强杀整组；
-     3. 执行 `await proc.wait()`，随后轮询 `os.killpg(pgid, 0)` 直到收到 `ESRCH`（每 100ms 检查一次，**硬超时 3 秒**后若仍被脱离 PGID 的子进程占住则记警告继续收尾，防止死等）；
-     4. 从 `active_pgids_json` 注销该 `pgid`，**此时才允许回收/清理该任务的 Worktree**。
+     2. 未退出则发 `os.killpg(pgid, signal.SIGKILL)` 强杀整组并 `await proc.wait()`；
+     3. 轮询 `os.killpg(pgid, 0)` 直到收到 `ESRCH`（每 100ms 检查一次，硬超时 3 秒），**同时核查目标任务 Worktree 是否仍有存活进程占用**（防范测试脚本通过 `setsid` 等方式脱离 PGID 后继续向目录写文件：Linux 扫描 `/proc/<pid>/{cwd,fd}` 或启用 `PR_SET_CHILD_SUBREAPER` 追踪子孙进程，macOS 通过 `lsof` 核查该目录打开句柄与工作目录）；
+     4. **仅当进程组已确认退出且目标 Worktree 无任何存活进程占用时**，才从 `active_pgids_json` 注销该记录、**安全回收/清理该任务 Worktree**，并将 Run 标记为 `CANCELED`（已确认清理完成）；
+     5. **若超时后仍无法确认子进程全部退出或检测到目录仍被进程占用**：**严禁删除该 Worktree**，保留目录与 `active_pgids_json` 记录，将 Run 置为 `CANCEL_PENDING_CLEANUP`，向 CLI 与 Web 明确展示「任务已停止调度，进程清理待确认」以及残留 PID 与目录路径；待残留进程退出后，经再次 `af cancel` / `af clean` 复检确认无占用，再回收 Worktree 并转为 `CANCELED`。
 4. **独立调用记录（`InvocationRecord`）——彻底拆开“调用结果”与“业务验收”**：
 
 ```python
@@ -286,14 +288,14 @@ class ArtifactHeader(BaseModel):
 - **分支与目录**：
   - `run-slug`：`<YYYYMMDD>-<short-slug>-<4位hex>`
   - 集成分支：`af/<run-slug>`（检出至 `.agentforge/worktrees/<run-slug>/integration`，绝不动主工作目录与用户原分支）
-  - **审批草稿统一落盘位置**：所有待审批草稿（`prd.md`、`td.md`、`tasks.yaml` 等）统一写入 `integration` Worktree 的 `.agentforge/runs/<run-slug>/` 目标路径（暂未冻结提交，用户可在编辑器或 `af ui` 直接微调，批准并重检通过后再冻结提交）。
+  - **审批草稿统一落盘位置**：所有待审批草稿（`prd.md`、`td.md`、`tasks.yaml` 等）统一写入 `integration` Worktree 的 `.agentforge/runs/<run-slug>/` 目标路径（暂未冻结提交，用户可在编辑器或 `af ui` 直接微调，批准并重检通过后再冻结提交）；等待审批期间（`PAUSED_HITL`）受 `Reconciler` 保护，中断或重复 `resume` **绝不**触发自动 `reset`/`clean`。
   - 读写任务 Worktree：`.agentforge/worktrees/<run-slug>/task-<TASK-ID>`（临时分支 `af-tmp/<run-slug>/<TASK-ID>`）
   - 只读临时 Worktree：`.agentforge/worktrees/<run-slug>/ro-<step>-<seq>`（`git worktree add --detach`，**严禁挂载可写依赖软链**）
 - **波内“先完先合” + 任务侧解冲突（避免脏 `integration` 与成果浪费）**：
   1. 同波次任务并行在各自 Worktree 编码与自检（Plan Gate 已确保同波预计修改文件无重叠）；
   2. **单个任务自检通过后立即申请本需求的 `integration` 合并协程锁**，尝试 `git merge --squash af-tmp/...`；
-     - **无冲突**：直接提交 1 个干净的 Squash commit（带 `AgentForge-Merge-Id` 等 Trailer），更新 SQLite `COMPLETED` 并清理其 Worktree——即使同波其他任务随后失败，已成功任务也已安全落袋、绝不重跑！
-     - **发生冲突**：**立即清理 `integration`（`git reset --hard HEAD && git clean -fd` 并移除 `.git/SQUASH_MSG`）保持 `integration` 绝对干净**；切回该**任务 Worktree** 内执行 `git merge <integration_head>`，新开 `S2-Merge[m]` 在任务 Worktree 中解决冲突并重跑任务自检（上限 1 次，仍失败转人工），通过后再往干净的 `integration` 执行无冲突 Squash 提交！
+     - **无冲突**：直接提交 1 个干净的 Squash commit（带 `AgentForge-Merge-Id` 等 Trailer），更新 SQLite `COMPLETED` 并清理其 Worktree——即使同波其他任务随后失败，已成功任务也已安全落袋、绝不重跑；但**只要同波有任一任务失败，下一波不得启动，整次需求也不能准出**；
+     - **发生冲突**：**立即仅撤销本次合并对 `integration` 的变更（`git reset --hard HEAD` 并清理本次合并引入的未跟踪冲突文件及 `.git/SQUASH_MSG`，且前提是进入合并前 `integration` 本身干净无待审批草稿）**；切回该**任务 Worktree** 内执行 `git merge <integration_head>`，新开 `S2-Merge[m]` 在任务 Worktree 中解决冲突并重跑任务自检（上限 1 次，仍失败转人工并记录 `pause_reason = 'ESCALATED_CONFLICT'`，**保留该任务 Worktree 供人工解决，恢复时不得误删**），通过后再往干净的 `integration` 执行无冲突 Squash 提交！
   3. 当前波次所有任务全部 `COMPLETED` 后，下一波从最新 `integration` HEAD 开出。
 - **Git Trailer 规范（带唯一 `merge_id`）**：
 
@@ -344,7 +346,9 @@ CREATE TABLE runs (
     run_slug              TEXT UNIQUE NOT NULL,
     entry_mode            TEXT NOT NULL,   -- standard | lite | manual | design | verify
     hitl_mode             TEXT NOT NULL,   -- standard | auto
-    status                TEXT NOT NULL,   -- INIT | RUNNING | PAUSED_HITL | ESCALATED | CANCELED | COMPLETED | FAILED
+    status                TEXT NOT NULL,   -- INIT | RUNNING | PAUSED_HITL | ESCALATED | CANCELING | CANCEL_PENDING_CLEANUP | CANCELED | COMPLETED | FAILED
+    pause_reason          TEXT,            -- HITL_APPROVAL | ESCALATED_CHECK_FAILED | ESCALATED_CONFLICT | ESCALATED_OTHER
+    pause_context_json    TEXT,            -- 暂停上下文（如待审批草稿路径、冲突任务 task_id/worktree_path、原失败检查标识）
     current_cycle         INTEGER NOT NULL DEFAULT 1, -- 跨阶段回退递增
     current_stage         TEXT NOT NULL,
     current_step          TEXT NOT NULL,
@@ -365,10 +369,10 @@ CREATE TABLE step_states (
     cycle               INTEGER NOT NULL DEFAULT 1,
     step_key            TEXT NOT NULL,     -- S1-PRD / S2-Task:TASK-002 / S3-Fix:r1
     stage               TEXT NOT NULL,
-    status              TEXT NOT NULL,     -- PENDING | RUNNING | MERGING | COMPLETED | FAILED | CANCELED
+    status              TEXT NOT NULL,     -- PENDING | RUNNING | MERGING | PENDING_REVERIFY | COMPLETED | FAILED | CANCELED
     attempt             INTEGER NOT NULL DEFAULT 0,
     session_id          TEXT,
-    pending_merge_id    TEXT,              -- 合入前写入的唯一 merge_id，供精确对账
+    pending_merge_id    TEXT,              -- 合入前写入的唯一 merge_id，供精确对账与定向清理
     commit_sha          TEXT,
     last_error_sig      TEXT,
     same_error_count    INTEGER NOT NULL DEFAULT 0,
@@ -401,37 +405,51 @@ CREATE TABLE invocations (
 );
 
 CREATE TABLE run_locks (
-    run_id              TEXT PRIMARY KEY,  -- 仅按单个 run_id 加锁，多需求之间完全并行
+    run_id              TEXT PRIMARY KEY,  -- 仅作观测与残留登记；真实执行权由系统文件锁 run.lock 仲裁
     owner_pid           INTEGER NOT NULL,
+    owner_start_time    TEXT NOT NULL,     -- 持锁进程启动时间，防 PID 复用误判
     surface             TEXT NOT NULL,     -- cli | web
-    active_pgids_json   TEXT NOT NULL DEFAULT '[]',
+    active_pgids_json   TEXT NOT NULL DEFAULT '[]', -- [{pgid, pid, start_time, worktree_path}]
     acquired_at         TEXT NOT NULL,
-    heartbeat_at        TEXT NOT NULL
+    heartbeat_at        TEXT NOT NULL      -- 仅作“可能卡住”的观测提示，绝不作为接管依据
 );
 ```
 
-### 6.2 跨进程协作取消与唯一事件总线
+### 6.2 执行权文件锁、跨进程协作取消与唯一事件总线
 
-1. **协作取消（杜绝 CLI ↔ Web 抢锁死锁）**：
-   - `WorkflowController.request_cancel(run_id)` **不抢 `run_locks`**，直接向 `runs.cancel_requested_at` 写入时间戳；
-   - 正在持锁运行该 Run 的进程（无论 CLI 还是 `af ui`）每 `0.5s` 检查该位，命中后由本进程优雅终止所有 `active_pgids`、等待退出清理 Worktree、将状态置为 `CANCELED` 并释放锁（绝不会误杀 `af ui` 服务进程）；
-   - 若持锁 PID 已死或心跳超时（> 15 秒），接管锁并按 `active_pgids_json` 兜底清理残留进程组。
-2. **跨进程唯一事件总线（脱敏 `events.jsonl`）**：
+1. **执行权唯一性（POSIX 系统文件锁 + 心跳仅作卡顿提示）**：
+   - V1 仅在本机 POSIX 环境（Linux / macOS）运行。获取单个 `run_id` 的执行权**以 `.agentforge/state/runs/<run_slug>/run.lock` 上的系统文件锁为唯一仲裁依据**：调用 `fcntl.flock(fd, LOCK_EX | LOCK_NB)` 获取非阻塞独占锁，并确保锁文件描述符启用 `FD_CLOEXEC` 且启动子进程时严格 `close_fds=True`（**防止子进程继承锁句柄**）；
+   - **绝不因心跳超时强行接管**：只要原执行器进程仍存活（即使遭遇 `SIGSTOP`、调试器挂起、系统休眠或同步 IO 卡顿超过 15 秒），内核不会释放该文件锁；此时任何新执行器（CLI 或 Web 点击 `resume`）尝试抢锁必定立即失败，确保任意时刻至多一个执行器有权写入该 Run；
+   - `run_locks.heartbeat_at`（每 5s 刷新）**仅用于观测提示**：当发现锁仍被占用且 `heartbeat_at` 超过 15 秒未更新时，CLI 与 Web 仅提示「原执行器可能卡住（PID xxx）」，不得接管；
+   - **进程退出后的自动释放与安全兜底清理**：一旦原执行器正常退出或崩溃被杀，操作系统自动释放 `run.lock`。新执行器拿到 `run.lock` 后，若发现 `run_locks.active_pgids_json` 中存在未注销记录（子进程因 `start_new_session=True` 在父进程死后仍可能存活），必须**先核对进程身份（比对目标 PID 对应的系统进程启动时间 `start_time`，防止 PID 复用误杀无关进程）**，仅对确认属于旧 Run 的残留进程组执行 §3.2 的终止与目录占用确认流程，确认无占用后再回收对应 Worktree 并进入 `Reconciler`。
+2. **协作取消（杜绝 CLI ↔ Web 抢锁死锁，拆分“已请求取消”与“已确认清理完成”）**：
+   - `WorkflowController.request_cancel(run_id)` **不抢 `run.lock`**，直接向 `runs.cancel_requested_at` 写入时间戳；
+   - 若原执行器存活（持锁中），每 `0.5s` 检查该位，命中后由本进程按 §3.2 两阶段流程停止后续调度（`CANCELING`）、终止 `active_pgids`、核查目录无残留进程占用后回收 Worktree、将 Run 置为 `CANCELED` 并释放文件锁（绝不误杀 `af ui` 服务进程）；若超时仍无法确认子进程全部退出，则保留 Worktree 并置为 `CANCEL_PENDING_CLEANUP`（「任务已停止调度，进程清理待确认」）；
+   - 若原执行器已死（非阻塞获取 `run.lock` 成功），则由当前进程按上述安全兜底流程核对进程身份、终止残留子进程并做目录占用确认，确认无占用后再回收 Worktree 置为 `CANCELED`（未确认退出则同样保留目录停在 `CANCEL_PENDING_CLEANUP`）。
+3. **跨进程唯一事件总线（脱敏 `events.jsonl`）**：
    - 每个 Run 的 `.agentforge/state/runs/<run_slug>/events.jsonl` 每行包含单调递增 `seq`（通过 SQLite 或原子追加维护）、`ts`、`run_id`、`event_type`、`step_key`、`payload`（统一经 `Redactor` 脱敏）；
    - Web SSE 接口与 `af logs -f` 统一 tail 该文件并支持 `Last-Event-ID = seq` 断线补推——无论 Run 是从 CLI 还是从网页发起，两边实时进度与日志 100% 互通。
 
-### 6.3 崩溃窗口与人工救火幂等对账算法（满足 PRD P0-2 & §7.2）
+### 6.3 按暂停原因分流的崩溃窗口与人工救火幂等对账算法（满足 PRD P0-2 & §7.2）
 
 写入代码合并前，引擎严格按三步执行：**SQLite 事务写入 `status = 'MERGING', pending_merge_id = <mrg_id>` → 执行带 `AgentForge-Merge-Id: <mrg_id>` Trailer 的 Squash 提交 → SQLite 事务更新 `status = 'COMPLETED', commit_sha = <sha>, pending_merge_id = NULL`**。
 
-`resume` 启动时，`Reconciler.reconcile(run)` 按以下顺序核对：
+`resume` 启动并获取 `run.lock` 后，`Reconciler.reconcile(run)` 按以下顺序执行（**核心铁律：先按暂停原因分流，严禁对 `integration` 或人工修复目录做无差别 `git reset --hard && git clean -fd`**）：
 1. **核对上游已冻结清单**：校验 `spec/*` 等已冻结上游文件的 SHA-256，发现被改直接报错阻断，提示还原或从对应阶段显式重跑；
-2. **识别 `ESCALATED` 人工救火恢复（PRD §7.2）**：若 `run.status == 'ESCALATED'` 且集成分支当前 HEAD 相对 `paused_head_sha` 存在人工新增提交（无 `AgentForge-*` Trailer），向用户展示该提交并确认后，将对应暂停步骤标 `COMPLETED`、**清零本轮局部重试计数器（`attempt`/`same_error_count`），保持 `cross_stage_rollbacks` 不清零**，随后直接进入后续门禁与测试；
-3. **清理残留脏状态与核对已完成提交**：非人工救火场景下，若 `integration` 存在残留脏索引或 `.git/SQUASH_MSG`，执行 `git reset --hard HEAD && git clean -fd` 恢复干净；同时确认 SQLite 中所有 `COMPLETED` 步骤的 `commit_sha` 均在当前分支历史中，若缺失或历史被手工 `reset` 改写则暂停进 `Escalated` 请人工确认；
+2. **先按暂停原因恢复，保护审批草稿与人工修复**：
+   - **等待审批暂停（`run.status == 'PAUSED_HITL'` / `pause_reason == 'HITL_APPROVAL'`）**：直接保留并重新加载 `integration` Worktree 中的待审批草稿（如用户修改后的 `prd.md`、`td.md`、`tasks.yaml`），**严禁执行 `git reset --hard` 或 `git clean -fd`**；无论中途关闭并连续执行多少次 `resume`，用户修改都保持无损，批准离开门禁前仍强制重跑对应全套校验（Schema / 锚点 / 全量 Plan Gate）；
+   - **异常暂停与人工救火（`run.status == 'ESCALATED'`，PRD §7.2）**：
+     - **保护未提交的人工改动**：若 `integration` 或被标记为 `ESCALATED_CONFLICT` 的任务 Worktree 中存在人工未提交的改动，**严禁自动清理或删除目录**，暂停并明确提示用户先提交修复或手动还原后再 `resume`；
+     - **任务侧冲突修复（`pause_reason == 'ESCALATED_CONFLICT'`）**：若检测到对应任务 Worktree 中用户已提交冲突解决结果且工作树干净，将该步骤标为 `PENDING_REVERIFY`（修复已提交，待复验）、清零局部计数器（`attempt`/`same_error_count`；`cross_stage_rollbacks` 不清零），**先在该任务 Worktree 上重跑原失败的任务自检，通过后再执行 Squash 合并到 `integration`**；
+     - **集成分支人工提交修复**：若集成分支当前 HEAD 相对 `paused_head_sha` 存在人工新增提交（无 `AgentForge-*` Trailer），向用户展示该提交并确认后，**严禁直接将原暂停步骤标为 `COMPLETED`**，而是将其标为 **`PENDING_REVERIFY`（修复已提交，待复验）**、清零本轮局部重试计数器（`attempt`/`same_error_count`；`cross_stage_rollbacks` 保持不清零），随后**在集成分支最新 HEAD 上重新执行原来失败的检查或门禁**（如任务自检、BASIC、Diff Gate、自动化测试或 CR 复审；若原暂停步骤为 Agent 编码/修复步骤，则复验其对应的确定性检查而非重跑 Agent）——**只有复验通过后才将该步骤标为 `COMPLETED`**；若人工改动并未修好问题，应再次报告同一失败并阻断继续；
+3. **仅针对“可确认属于未完成合并的残留”执行定向清理 + 校验已完成历史**：
+   - 仅当存在 `step_states.status == 'MERGING'` 且 `pending_merge_id IS NOT NULL`（能明确归因于上一次未完成 Squash 合并）且该 `merge_id` 尚未提交到集成分支时，才清理与该次未完成合并直接相关的暂存区/合并标记（移除 `.git/SQUASH_MSG` / `MERGE_HEAD`、还原暂存区及仅属于本次合并引入的冲突路径），**绝不对其他暂停场景或整个 `integration` 目录无差别执行 `git clean -fd`**；
+   - 同步确认 SQLite 中所有 `COMPLETED` 步骤的 `commit_sha` 均在当前集成分支历史中，若缺失或历史被手工 `reset` 改写则暂停进 `ESCALATED` 请人工确认；
 4. **精确恢复崩溃窗口中的 `MERGING` / `RUNNING` 步骤**：
-   - 仅按 **`run_id + pending_merge_id`** 检索集成分支 Trailer（杜绝多次返工/回退撞车）：
-     - **已找到对应 `merge_id` 提交**（说明在合并后、落盘 SQLite 前崩溃）：幂等补齐 SQLite 为 `COMPLETED` + 写入 `commit_sha`、清除 `pending_merge_id`、清理残留临时 Worktree，**不重跑 Agent、不重复合并**；
-     - **未找到**：只读步骤校验已落盘产物或降级新开重跑；写代码步骤删除未合并半截 Worktree，从集成分支最新 HEAD 重开干净 Worktree 并新开会话重跑该单个 Task（已合入的其他 Task 绝不重跑）。
+   - 对 `MERGING` 步骤仅按 **`run_id + pending_merge_id`** 检索集成分支 Trailer（杜绝多次返工/回退撞车）：
+     - **已找到对应 `merge_id` 提交**（说明在合并后、落盘 SQLite 前崩溃）：幂等补齐 SQLite 为 `COMPLETED` + 写入 `commit_sha`、清除 `pending_merge_id`、确认无残留进程占用后清理残留临时 Worktree，**不重跑 Agent、不重复合并**；
+     - **未找到**：按步骤 3 完成该次未完成合并的定向清理后，若任务 Worktree 完整且已通过自检则重试 Squash 合并，否则确认无残留进程占用后删除半截 Worktree，从集成分支最新 HEAD 重开干净 Worktree 并新开会话重跑该单个 Task（已合入的其他 Task 绝不重跑）；
+   - 对非人工接管的 `RUNNING` 步骤：只读步骤校验已落盘产物或降级新开重跑；写代码步骤在确认无残留进程占用后删除未合并半截 Worktree，从集成分支最新 HEAD 重开干净 Worktree 并新开会话重跑该单个 Task（同波已合入的其他 Task 绝不重跑）。
 
 ---
 
@@ -458,10 +476,14 @@ CREATE TABLE run_locks (
    - `vitest` → 附加内置 `--reporter=junit --outputFile <tmp_xml>`（`junitparser` 解析）；
    - `jest` → 附加原生免插件 `--json --outputFile <tmp_json>`（纯 Python 解析）；
 3. **兜底原样执行（`parse_mode: raw_output`）**：遇到 `npm test`、`make test`、自定义 shell 脚本或其他语言时**一字不改原样运行**，采集 `verified_commit_sha`、执行命令、退出码、耗时与脱敏后的关键结果摘要（上限 4 KB）。
+4. **证据充分性与 `Unverifiable` 引擎确定性判定规则**：
+   - 严格区分「测试命令执行成功（退出码 0）」与「某条 AC 具备可核验的测试证据」，**明确允许两种结果同时出现**（例如：“测试命令通过；`AC-003`（订单退款）缺少可核验证据”）；
+   - 引擎在准出门禁中确定性复核每条被 `S3-Audit` 标为 `Verified` 的 AC：其绑定的测试用例/断言标识必须在 `test-report.yaml` 的结构化 `cases[]` 中存在且状态为通过；**当 `parse_mode == 'raw_output'`（缺少可定位的具体用例 `cases[]`）或 `cases[]` 中找不到对应通过用例时，引擎强制将该 AC 判定为 `Unverifiable`**（绝不凭 Agent 仅阅读 ≤ 4 KB 摘要就放行 `Verified`）；
+   - 若 `Unverifiable` 命中**必选 AC**，准出门禁直接阻断交付，并在报告与终端/Web 中明确告知用户可在 `.agentforge/config.yaml` 中配置的测试报告格式与输出路径（例如 JUnit XML、Jest JSON、Go `-json` 或直接测试命令），补齐结构化证据后重验。
 
 ### 7.3 报告两行首页与双检有效性规则
 
-- **两行首页（`delivery-summary.md` & `acceptance-report.md`）**：固定展示 `本次检查`（明确区分是否检查需求覆盖）、`本次结果`（如实反映通过或具体失败项）及 `verified_commit_sha`（含送验提交 `submitted_commit_sha`）。
+- **两行首页（`delivery-summary.md` & `acceptance-report.md`）**：固定展示 `本次检查`（明确区分是否检查需求覆盖）、`本次结果`（如实反映通过或具体失败项——包含“测试命令通过但存在必选 AC 为 `Unverifiable`”的并存结果及测试报告补配提示）及 `verified_commit_sha`（含送验提交 `submitted_commit_sha`）。
 - **报告归档免重验双检**：仅当 `verified_commit_sha..HEAD` 之间所有提交均满足 ① Trailer 含 `AgentForge-Commit-Kind: report-archive` **且** ② `git diff --name-only verified_commit_sha..HEAD` 全部路径严格落在报告文件白名单（`findings.yaml`、`test-report.yaml`、`acceptance-report.yaml` 及引擎渲染的 `*.md`，**不含 `verification-rules.yaml` 与任何项目文件**）时，当前报告保持有效；否则自动标 `stale` 提示重验。
 
 ---
@@ -487,15 +509,15 @@ CREATE TABLE run_locks (
 | `GET` / `PUT /api/runs/{run_id}/artifacts/{rel_path}` | 查看 / 门禁微调 | 查看产物；仅门禁暂停态允许编辑草稿并实时校验。 |
 | `GET /api/runs/{run_id}/diff` | Diff 查看 | 返回 `base_commit_sha..HEAD` 变更文件与统一 Diff。 |
 | `POST /api/runs/{run_id}/findings/{fnd_id}/waive` | 豁免 Major | `standard` 模式下记录 `waiver_reason` 豁免 `Major` Finding。 |
-| `POST /api/runs/{run_id}/approve` / `reject` / `resume` / `cancel` | 状态控制 | 批准（离开前强制重跑对应门禁全套校验）、打回、恢复（先跑 `Reconciler`）、协作取消（写 `cancel_requested_at`，不抢锁）。 |
+| `POST /api/runs/{run_id}/approve` / `reject` / `resume` / `cancel` | 状态控制 | 批准（离开前强制重跑对应门禁全套校验）、打回、恢复（先抢 `run.lock` 再按暂停原因跑 `Reconciler`）、协作取消（写 `cancel_requested_at`，不抢锁；未确认子进程退出时返回 `CANCEL_PENDING_CLEANUP`）。 |
 
 ### 8.3 V1 极简 5 页面布局
 
 1. **总览与发起页（Overview）**：`doctor` 能力矩阵灯牌、并行/历史 Run 列表、表单发起新需求。
-2. **流水线与 Task DAG 监控页（Pipeline）**：三阶段进度条 + 波次 DAG 卡片（分开显示调用退出原因与门禁状态）+ 底部折叠 SSE 脱敏实时日志与 `invocation_id` 明细 + 取消/Resume 按钮。
+2. **流水线与 Task DAG 监控页（Pipeline）**：三阶段进度条 + 波次 DAG 卡片（分开显示调用退出原因与门禁状态，支持展示「执行器可能卡住」与「任务已停止调度，进程清理待确认」状态）+ 底部折叠 SSE 脱敏实时日志与 `invocation_id` 明细 + 取消/Resume 按钮。
 3. **澄清与审批工作台（Workbench）**：卡片式点选澄清问题（高亮推荐项）；审批暂停态分栏渲染预览与源码微调、一键批准或附批注打回。
 4. **Diff 与 Findings 审阅页（Review）**：文件树 + 高亮 Diff；右侧 CR Findings 与复审轨迹，支持标准模式豁免 `Major`。
-5. **准出报告与追溯页（Report）**：置顶两行结论（`本次检查` / `本次结果`）和 `verified_commit_sha`（及是否过期）；按 `AC-*` 展开直达 `TASK-*`、Commit SHA 和最小测试证据。
+5. **准出报告与追溯页（Report）**：置顶两行结论（`本次检查` / `本次结果`）和 `verified_commit_sha`（及是否过期）；按 `AC-*` 展开直达 `TASK-*`、Commit SHA 和最小测试证据（证据不足标 `Unverifiable` 时展示报告配置指引）。
 
 ---
 
@@ -503,11 +525,11 @@ CREATE TABLE run_locks (
 
 | 测试层级 | 覆盖重点 | 核心验收用例 |
 | --- | --- | --- |
-| **1. 确定性内核单测** | Strict Schema 净化、Markdown 锚点校验、DAG 与同波文件重叠、同目录测试放行、防退化（仅测试文件）、Diff 新增行密钥扫描、分层测试解析、错误签名、命令探测 | ① 业务代码 `query.skip(10)` 不误报，测试文件新增 `it.skip`/`t.Skip`/`@pytest.mark.skip` 或删测试函数必拦截；② 同目录允许新增 `service_test.go` 同时拦截改 `service.go`；③ Diff 密钥扫描不误报老代码存量假密钥；④ 连续 2 次同错误签名提前熔断；⑤ 审批修改 `tasks.yaml` 引入环后离开门禁被全量 Plan Gate 拦住。 |
+| **1. 确定性内核单测** | Strict Schema 净化、Markdown 锚点校验、DAG 与同波文件重叠、同目录测试放行、防退化（仅测试文件）、Diff 新增行密钥扫描、分层测试解析与证据充分性、错误签名、命令探测 | ① 业务代码 `query.skip(10)` 不误报，测试文件新增 `it.skip`/`t.Skip`/`@pytest.mark.skip` 或删测试函数必拦截；② 同目录允许新增 `service_test.go` 同时拦截改 `service.go`；③ Diff 密钥扫描不误报老代码存量假密钥；④ 连续 2 次同错误签名提前熔断；⑤ 审批修改 `tasks.yaml` 引入环后离开门禁被全量 Plan Gate 拦住；⑥ **`raw_output` 证据不足拦截**：测试命令退出码为 0 但缺少结构化 `cases[]` 匹配时，对应必选 AC 被引擎强制判为 `Unverifiable`、准出门禁阻断并输出可配置测试报告指引。 |
 | **2. 适配器离线回放兼容测试（M2 必建）** | 每家 CLI 脱敏真实样本（`tests/fixtures/cli_outputs/`） | 覆盖 4 类必测样本：**① 正常完成、② 报错退出、③ 续聊响应（同步验证费用字段语义）、④ 未知事件与超 64KB 单行 JSON 帧**；确保前向兼容、首事件落盘 `session_id`、无 `LimitOverrunError`。 |
-| **3. 真实 Git 仓 + 控制面集成测试（MockAdapter）** | 三阶段主链路、多需求并发、波内先完先合、任务侧解冲突、只读双层核对、跨进程取消、`events.jsonl` SSE、报告归档双检 | ① 两需求并行互不锁，同一需求重复启动被 `RunLock` 拦截；② 模拟跨进程 `cancel` 写标志优雅退出不死锁；③ 模拟 `integration` 冲突后在任务 Worktree 解决再 Squash，且无残留 `SQUASH_MSG`；④ 只读临时 Worktree 变脏立刻强阻断，主目录变动提示清单并支持人工确认放行；⑤ 归档提交夹带 `verification-rules.yaml` 改动时报告正确标 `stale`。 |
-| **4. 崩溃注入与幂等恢复测试（PRD P0-2）** | Squash 提交后 SQLite 更新前强杀、二次返工撞车、人工救火恢复 | ① `git commit` 后、`SQLite UPDATE` 前强杀，**连续执行两次 `resume`**，断言仅 1 次合并、不重跑 Agent、后续门禁照常执行；② 第 2 轮返工提交前崩溃，验证按 `merge_id` 不会误命中第 1 轮旧提交；③ `ESCALATED` 时人工提交救火代码后 `resume`，确认保留人工提交、局部计数清零而 `cross_stage_rollbacks` 不清零。 |
-| **5. 真实 CLI 必测两项（`@pytest.mark.live`）** | 在本机真实 `claude` 与 `codex` 二进制上执行 | **必测 ① 只读保护**：跑只读审查（含验证 Claude `StructuredOutput` 与 Codex `-c 'mcp_servers={}'`），断言交回报告的同时临时 Worktree、主工作目录与受保护分支引用 100% 未被修改；<br>**必测 ② 取消无残留子进程**：让 Agent 在任务 Worktree 中启动长耗时后台测试进程，执行协作 `cancel`，断言整组退出、系统无孤儿测试进程残留且 Worktree 干净回收。 |
+| **3. 真实 Git 仓 + 控制面集成测试（MockAdapter）** | 三阶段主链路、多需求并发与系统文件锁、波内先完先合、任务侧解冲突、只读双层核对、两阶段跨进程取消、`events.jsonl` SSE、报告归档双检 | ① **文件锁防双执行器**：两需求并行互不锁；将同一需求的原执行器用 `SIGSTOP` 暂停超过 15 秒，期间通过 CLI/Web 点击 `resume` 被 `fcntl.flock` 立即拒绝（允许显示“可能卡住”），随后 `SIGCONT` 唤醒原执行器，断言全过程始终只有一个执行器有权写该任务；② **取消两阶段确认（正常 + 无法确认退出）**：除正常跨进程 `cancel` 优雅退出并回收 Worktree 外，再覆盖一次**脱离 PGID（`setsid`）且仍占用 Worktree 的子进程**触发超时，断言 Run 进入 `CANCEL_PENDING_CLEANUP`（「任务已停止调度，进程清理待确认」）、Worktree **未被删除**，直到该进程终止复检通过后才回收并转为 `CANCELED`；③ 模拟 `integration` 冲突后在任务 Worktree 解决再 Squash，且无残留 `SQUASH_MSG`；④ **波内先完先合边界**：同波任务 A 成功合入、任务 B 失败，断言 A 成果保留在集成分支，同时下一波不得启动、整次需求不能准出；⑤ 只读临时 Worktree 变脏立刻强阻断，主目录变动提示清单并支持人工确认放行；⑥ 归档提交夹带 `verification-rules.yaml` 改动时报告正确标 `stale`。 |
+| **4. 崩溃注入与幂等恢复测试（PRD P0-2 & §7.2）** | Squash 提交后 SQLite 更新前强杀、二次返工撞车、审批草稿中断保护、人工无效修复复验、任务侧人工解冲突保护 | ① `git commit` 后、`SQLite UPDATE` 前强杀，**连续执行两次 `resume`**，断言仅 1 次合并、不重跑 Agent、后续门禁照常执行；② 第 2 轮返工提交前崩溃，验证按 `merge_id` 不会误命中第 1 轮旧提交；③ **审批草稿中断后仍在**：用户在 `PAUSED_HITL` 修改 `tasks.yaml` 尚未批准即关闭程序，**连续两次 `resume`**，断言草稿修改仍在、未被 `reset`/`clean`，且批准离开前仍强制重跑全量 Plan Gate；④ **人工修复无效仍会失败**：测试失败进入 `ESCALATED` 后，故意提交一个未修好问题的改动再 `resume`，断言步骤先进入 `PENDING_REVERIFY`、局部计数清零（`cross_stage_rollbacks` 不清零）并重新执行原失败测试，**再次报告同一测试失败**、绝不误标 `COMPLETED`；提交有效修复后再 `resume` 复验通过才继续；⑤ **人工未提交/任务侧解冲突保护**：`ESCALATED_CONFLICT` 暂停后在任务 Worktree 中手动修改未提交时 `resume` 不删目录并提示先提交，提交后再 `resume` 重跑任务自检通过并合入 `integration`。 |
+| **5. 真实 CLI 必测两项（`@pytest.mark.live`）** | 在本机真实 `claude` 与 `codex` 二进制上执行 | **必测 ① 只读保护**：跑只读审查（含验证 Claude `StructuredOutput` 与 Codex `-c 'mcp_servers={}'`），断言交回报告的同时临时 Worktree、主工作目录与受保护分支引用 100% 未被修改；<br>**必测 ② 取消无残留子进程**：让 Agent 在任务 Worktree 中启动长耗时后台测试进程（明确覆盖同 PGID 的 `nohup ... &` 后台测试进程，并验证脱离 PGID 场景下不会在进程存活时误删 Worktree），执行协作 `cancel`，断言正常场景下整组退出、系统无孤儿测试进程残留且 Worktree 干净回收。 |
 
 ---
 
@@ -515,8 +537,8 @@ CREATE TABLE run_locks (
 
 | 里程碑 | 核心交付 | 验收门槛 |
 | --- | --- | --- |
-| **M1：骨架 + 控制面 + Git/Store 内核** | `pyproject.toml` 脚手架、`WorkflowController` + `WorkspaceResolver`、`StateStore`（SQLite WAL + `events.jsonl(seq)` + 按 `run_id` 锁 + 协作取消）、`GitManager`（集成分支/Worktree/依赖引导/任务侧解冲突/Squash/双层只读核对）、`Reconciler`（`cycle + merge_id` + 人工救火识别）。 | 真实 Git 集成测试 + 多需求并行 + 跨进程取消 + P0-2 崩溃注入连续两次 `resume` 幂等测试全绿。 |
-| **M2：公共执行器 + 双适配器 + 兼容测试** | `InvocationRunner`（进程组 + 分块无上限读流 + 协作取消）、`ClaudeCodeAdapter`、`CodexAdapter`、`CapabilityMatrix`、`af doctor`、全部 Pydantic 契约 + Strict Schema 净化 + 长文档锚点校验 + 自愈循环、离线 4 类回放集。 | 离线回放（含超 64KB 单行与未知事件）全绿；真实 CLI 必测两项（只读保护 + 取消无孤儿进程）通过。 |
-| **M3：Stage 2 + `--lite` / `implement` 最小可用闭环** | 完整 Stage 2（基线、Plan/DAG、全量 Plan Gate、波内先完先合、BASIC、Diff Gate、ChangeBundle）、统一 `Clarify` 节点（支持 `--lite` 快速澄清）及 `implement` 手写方案入口。 | 真实存量仓库跑通 `--lite` 与手写方案并产出干净可合并集成分支。 |
-| **M4：Stage 3 质量验证闭环** | 完整 Stage 3（CR、修复局部复审、补测与测试安检/防退化、分层测试最小证据、分诊、审计、两行首页报告与归档双检）及独立 `verify --base` 入口。 | 标准 / `--lite` / 无规格 `verify` 三种口径与报告过期判定集成测试全绿。 |
+| **M1：骨架 + 控制面 + Git/Store 内核** | `pyproject.toml` 脚手架、`WorkflowController` + `WorkspaceResolver`、`StateStore`（SQLite WAL + `events.jsonl(seq)` + POSIX `fcntl.flock` 文件锁 + 进程身份校验 + 两阶段协作取消）、`GitManager`（集成分支/Worktree/依赖引导/任务侧解冲突/Squash/双层只读核对）、`Reconciler`（按暂停原因分流 + `cycle + merge_id` 定向清理 + 审批草稿保护 + 人工修复 `PENDING_REVERIFY`）。 | 真实 Git 集成测试 + 多需求并行 + `SIGSTOP` 防双执行器 + 两阶段取消（含残留进程保目录）+ P0-2 崩溃注入、审批草稿保护与人工无效修复复验测试全绿。 |
+| **M2：公共执行器 + 双适配器 + 兼容测试** | `InvocationRunner`（进程组 + `close_fds` 锁隔离 + 分块无上限读流 + 两阶段协作取消与目录占用核查）、`ClaudeCodeAdapter`、`CodexAdapter`、`CapabilityMatrix`、`af doctor`、全部 Pydantic 契约 + Strict Schema 净化 + 长文档锚点校验 + 自愈循环、离线 4 类回放集。 | 离线回放（含超 64KB 单行与未知事件）全绿；真实 CLI 必测两项（只读保护 + 取消无孤儿进程）通过。 |
+| **M3：Stage 2 + `--lite` / `implement` 最小可用闭环** | 完整 Stage 2（基线、Plan/DAG、全量 Plan Gate、波内先完先合、BASIC、Diff Gate、ChangeBundle）、统一 `Clarify` 节点（支持 `--lite` 快速澄清）及 `implement` 手写方案入口。 | 真实存量仓库跑通 `--lite` 与手写方案并产出干净可合并集成分支；同波单任务失败保留已合入成果且阻断下一波。 |
+| **M4：Stage 3 质量验证闭环** | 完整 Stage 3（CR、修复局部复审、补测与测试安检/防退化、分层测试最小证据与 `Unverifiable` 确定性判定、分诊、审计、两行首页报告与归档双检）及独立 `verify --base` 入口。 | 标准 / `--lite` / 无规格 `verify` 三种口径、`raw_output` 证据不足阻断与报告过期判定集成测试全绿。 |
 | **M5：Stage 1 + 本地 Web 控制台（`af ui`）+ 试点** | 完整 Stage 1（上下文/澄清/PRD/TD/TD 验证/SpecBundle）、跨阶段回退与熔断；`FastAPI + SSE` 路由与 `web/` React 5 页面静态打包内嵌；团队 3~5 个真实存量需求试点。 | `af ui` 免 Node 一键启动跑通完整需求闭环（含 CLI↔Web 事件互通）；达到 PRD 第 10 节 V1 成功指标。 |
