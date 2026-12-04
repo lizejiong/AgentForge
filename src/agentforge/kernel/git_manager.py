@@ -90,6 +90,10 @@ class GitManager:
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env.setdefault("GIT_AUTHOR_NAME", "AgentForge")
+        env.setdefault("GIT_AUTHOR_EMAIL", "agentforge@local")
+        env.setdefault("GIT_COMMITTER_NAME", "AgentForge")
+        env.setdefault("GIT_COMMITTER_EMAIL", "agentforge@local")
         if env_extra:
             env.update(env_extra)
         res = subprocess.run(
