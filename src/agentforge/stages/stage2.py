@@ -149,8 +149,8 @@ async def _run_baseline(ctx: StageContext) -> RepoBaselineArtifact:
 
     ctx.upsert_step("S2-Baseline", "stage2", status="RUNNING")
     checks: list[CommandCheckResult] = []
-    # Run baseline in integration worktree (which is still at base/spec-only state)
-    # Apply temporary symlinks if needed for build/test on baseline, then remove before committing
+    # Ensure dependency bootstrap is applied on integration worktree before running baseline commands
+    ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
     for name, cmd in (
         ("build", ctx.config.project.build),
         ("lint", ctx.config.project.lint),
@@ -688,6 +688,7 @@ async def _run_basic_and_diff_gates(ctx: StageContext, dag: TaskDAGArtifact, spe
             failures.extend(ph.errors)
 
         # 3. Full build / lint / test on integration
+        ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
         for name, cmd in (
             ("build", ctx.config.project.build),
             ("lint", ctx.config.project.lint),

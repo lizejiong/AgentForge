@@ -151,7 +151,13 @@ class WorkflowEngine:
             run = self.store.update_run(run_id, status="RUNNING", pause_reason=None)
             integ_dir = self.git.integration_dir(run.run_slug)
             if not integ_dir.exists():
-                self.git.create_integration_worktree(run.run_slug, run.base_commit_sha)
+                self.git.create_integration_worktree(
+                    run.run_slug,
+                    run.base_commit_sha,
+                    bootstrap=self.config.project.worktree_bootstrap,
+                )
+            else:
+                self.git.ensure_worktree_bootstrap(integ_dir, self.config.project.worktree_bootstrap)
 
             meta = self.load_run_meta(run.run_slug)
             artifacts = ArtifactManager(integ_dir, run.run_slug)

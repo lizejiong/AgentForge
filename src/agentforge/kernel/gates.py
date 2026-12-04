@@ -431,6 +431,12 @@ CONFIG_GUIDANCE_MSG = (
     "或将 `project.test` 配置为直接测试命令如 `pytest` / `go test ./...` / `npx vitest run` / `npx jest`），补齐证据后重验。"
 )
 
+MISSING_TEST_CMD_GUIDANCE = (
+    "当前项目未配置也未探测到自动化测试命令，本次未执行自动化测试，无法给出测试通过结论。"
+    "请在 `.agentforge/config.yaml` 的 `project.test` 中配置测试命令"
+    "（如 `pytest` / `.venv/bin/pytest` / `go test ./...` / `npx vitest run` / `npx jest`），配置后重验。"
+)
+
 
 def enforce_evidence_sufficiency(
     audit_draft: AuditDraft,
@@ -441,8 +447,8 @@ def enforce_evidence_sufficiency(
     """Deterministically verify every AC verdict against structured test_report.cases[] (TD §7.2.4).
 
     - Distinguishes 'test command exit_code == 0' from 'AC has verifiable passing case evidence'.
-    - When parse_mode == 'raw_output' or any referenced case_id is missing/not passed, forces
-      that AC verdict to `Unverifiable`.
+    - When parse_mode == 'raw_output' or 'not_configured', or any referenced case_id is missing/not passed,
+      forces that AC verdict to `Unverifiable`.
     - Returns (enforced_verdicts, blocking_reasons, config_guidance_if_needed).
     """
     passed_case_ids = {c.id for c in test_report.cases if c.status == "passed"}
@@ -455,6 +461,9 @@ def enforce_evidence_sufficiency(
     enforced: list[ACVerdict] = []
     blocking: list[str] = []
     needs_guidance = False
+    is_not_configured = test_report.parse_mode == "not_configured"
+    is_unstructured = test_report.parse_mode in ("raw_output", "not_configured")
+    guidance_text = MISSING_TEST_CMD_GUIDANCE if is_not_configured else CONFIG_GUIDANCE_MSG
 
     for ac_id in all_ac_ids:
         is_req = ac_id in required_set
@@ -465,47 +474,52 @@ def enforce_evidence_sufficiency(
                 required=is_req,
                 status="Unverifiable",
                 evidence_case_ids=[],
-                rationale="Audit did not produce a verdict for this AC.",
-                config_guidance=CONFIG_GUIDANCE_MSG if test_report.parse_mode == "raw_output" else None,
+                rationale=(
+                    "未执行自动化测试，无法核验该验收标准。"
+                    if is_not_configured
+                    else "Audit did not produce a verdict for this AC."
+                ),
+                config_guidance=guidance_text if is_unstructured else None,
             )
-            if test_report.parse_mode == "raw_output":
+            if is_unstructured:
                 needs_guidance = True
         elif v.status == "Verified":
             # Deterministic verification: must have structured cases[] AND matching passed case IDs
-            has_structured = test_report.parse_mode != "raw_output" and len(test_report.cases) > 0
+            has_structured = (not is_unstructured) and len(test_report.cases) > 0
             matched_ids = [
                 cid for cid in v.evidence_case_ids
                 if cid in passed_case_ids or cid in passed_case_names
             ]
             if not has_structured or not matched_ids:
                 needs_guidance = True
-                reason = (
-                    "测试命令虽然通过（或已运行），但当前为 raw_output 模式缺少可定位的结构化用例证据，引擎强制判为 Unverifiable。"
-                    if not has_structured
-                    else f"引用的测试证据 {v.evidence_case_ids} 未在结构化通过用例列表中找到，引擎强制判为 Unverifiable。"
-                )
+                if is_not_configured:
+                    reason = "未配置自动化测试命令，未执行自动化测试，引擎强制判为 Unverifiable。"
+                elif not has_structured:
+                    reason = "测试命令虽然通过（或已运行），但当前为 raw_output 模式缺少可定位的结构化用例证据，引擎强制判为 Unverifiable。"
+                else:
+                    reason = f"引用的测试证据 {v.evidence_case_ids} 未在结构化通过用例列表中找到，引擎强制判为 Unverifiable。"
                 verdict = ACVerdict(
                     ac_id=ac_id,
                     required=is_req,
                     status="Unverifiable",
                     evidence_case_ids=v.evidence_case_ids,
                     rationale=reason,
-                    config_guidance=CONFIG_GUIDANCE_MSG,
+                    config_guidance=guidance_text,
                 )
             else:
                 verdict = v.model_copy(update={"required": is_req, "evidence_case_ids": matched_ids})
         else:
             guidance = v.config_guidance
-            if v.status == "Unverifiable" and test_report.parse_mode == "raw_output":
+            if v.status == "Unverifiable" and is_unstructured:
                 needs_guidance = True
-                guidance = guidance or CONFIG_GUIDANCE_MSG
+                guidance = guidance or guidance_text
             verdict = v.model_copy(update={"required": is_req, "config_guidance": guidance})
 
         enforced.append(verdict)
         if is_req and verdict.status != "Verified":
             blocking.append(f"必选验收标准 {ac_id} 状态为 {verdict.status}: {verdict.rationale}")
 
-    return enforced, blocking, (CONFIG_GUIDANCE_MSG if needs_guidance else None)
+    return enforced, blocking, (guidance_text if needs_guidance else None)
 
 
 # ---------------------------------------------------------------------------

@@ -81,12 +81,34 @@ class GitManager:
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root.resolve()
 
+    def _linked_worktree_git_dir(self, workdir: Path) -> Path | None:
+        """Return the worktree-specific git dir if workdir is a linked worktree (never the main repo)."""
+        try:
+            resolved = workdir.resolve()
+        except OSError:
+            return None
+        if resolved == self.repo_root:
+            return None
+        dot_git = resolved / ".git"
+        if not dot_git.is_file():
+            return None
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return None
+        if not first_line.startswith("gitdir:"):
+            return None
+        raw_dir = first_line.split(":", 1)[1].strip()
+        p = Path(raw_dir)
+        return p if p.is_absolute() else (resolved / p).resolve()
+
     def _run_git(
         self,
         args: list[str],
         cwd: Path | None = None,
         check: bool = True,
         env_extra: dict[str, str] | None = None,
+        use_bootstrap_exclude: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -96,9 +118,18 @@ class GitManager:
         env.setdefault("GIT_COMMITTER_EMAIL", "agentforge@local")
         if env_extra:
             env.update(env_extra)
+        effective_cwd = cwd or self.repo_root
+        cmd = ["git"]
+        if use_bootstrap_exclude and args and args[0] != "worktree":
+            wt_git_dir = self._linked_worktree_git_dir(effective_cwd)
+            if wt_git_dir is not None:
+                excl = wt_git_dir / "af-bootstrap-exclude"
+                if excl.is_file() and excl.stat().st_size > 0:
+                    cmd.extend(["-c", f"core.excludesFile={excl}"])
+        cmd.extend(args)
         res = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd or self.repo_root),
+            cmd,
+            cwd=str(effective_cwd),
             capture_output=True,
             text=True,
             env=env,
@@ -194,18 +225,24 @@ class GitManager:
         return f"af/{run_slug}"
 
     # -- Integration Branch & Worktrees --
-    def create_integration_worktree(self, run_slug: str, base_commit_sha: str) -> tuple[str, Path]:
+    def create_integration_worktree(
+        self,
+        run_slug: str,
+        base_commit_sha: str,
+        bootstrap: WorktreeBootstrapConfig | None = None,
+    ) -> tuple[str, Path]:
         """Create integration branch af/<run-slug> at base_commit_sha and check out to integration worktree."""
         branch = self.integration_branch_name(run_slug)
         wt_dir = self.integration_dir(run_slug)
         wt_dir.parent.mkdir(parents=True, exist_ok=True)
-        if wt_dir.exists():
-            return branch, wt_dir
+        if not wt_dir.exists():
+            if self.get_ref_sha(f"refs/heads/{branch}"):
+                self._run_git(["worktree", "add", str(wt_dir), branch])
+            else:
+                self._run_git(["worktree", "add", "-b", branch, str(wt_dir), base_commit_sha])
 
-        if self.get_ref_sha(f"refs/heads/{branch}"):
-            self._run_git(["worktree", "add", str(wt_dir), branch])
-        else:
-            self._run_git(["worktree", "add", "-b", branch, str(wt_dir), base_commit_sha])
+        if bootstrap is not None:
+            self.ensure_worktree_bootstrap(wt_dir, bootstrap)
         return branch, wt_dir
 
     def create_task_worktree(
@@ -229,50 +266,172 @@ class GitManager:
         self._run_git(["worktree", "add", "-b", branch, str(wt_dir), from_sha])
 
         if bootstrap is not None:
-            self._bootstrap_worktree(wt_dir, bootstrap)
+            self.ensure_worktree_bootstrap(wt_dir, bootstrap)
         return branch, wt_dir
+
+    @staticmethod
+    def _norm_bootstrap_rel(rel: str) -> str:
+        p = rel.strip()
+        while p.startswith("./"):
+            p = p[2:]
+        return p.lstrip("/").rstrip("/")
+
+    def ensure_worktree_bootstrap(
+        self,
+        wt_dir: Path,
+        bootstrap: WorktreeBootstrapConfig | None,
+    ) -> None:
+        """Idempotently prepare dependencies for a read-write worktree (NEVER for read-only temp worktrees)."""
+        if bootstrap is None or not wt_dir.exists():
+            return
+        self._bootstrap_worktree(wt_dir, bootstrap)
+
+    def _record_worktree_bootstrap_metadata(
+        self,
+        wt_dir: Path,
+        managed_paths: list[str],
+        symlink_paths: list[str],
+    ) -> None:
+        """Record worktree-local git excludes and symlink list inside this worktree's git dir only."""
+        wt_git_dir = self._linked_worktree_git_dir(wt_dir)
+        if wt_git_dir is None:
+            return
+
+        if symlink_paths:
+            sym_file = wt_git_dir / "af-bootstrap-symlinks"
+            existing_syms = set(sym_file.read_text(encoding="utf-8").splitlines()) if sym_file.is_file() else set()
+            merged_syms = sorted(s for s in (existing_syms | set(symlink_paths)) if s)
+            sym_file.write_text("\n".join(merged_syms) + "\n", encoding="utf-8")
+
+        if not managed_paths:
+            return
+
+        exclude_entries: list[str] = []
+        for rel in managed_paths:
+            ls_res = self._run_git(
+                ["ls-files", "--error-unmatch", "--", rel],
+                cwd=wt_dir,
+                check=False,
+                use_bootstrap_exclude=False,
+            )
+            if ls_res.returncode == 0:
+                # Never exclude tracked files from git status
+                continue
+            ign_res = self._run_git(
+                ["check-ignore", "-q", "--", rel],
+                cwd=wt_dir,
+                check=False,
+                use_bootstrap_exclude=False,
+            )
+            if ign_res.returncode != 0:
+                exclude_entries.append(f"/{rel}")
+
+        if not exclude_entries:
+            return
+
+        excl_file = wt_git_dir / "af-bootstrap-exclude"
+        existing_lines: list[str] = []
+        if excl_file.is_file():
+            existing_lines = excl_file.read_text(encoding="utf-8").splitlines()
+        else:
+            # Preserve any user-level core.excludesFile entries if configured
+            cfg_res = self._run_git(
+                ["config", "--path", "--get", "core.excludesFile"],
+                cwd=wt_dir,
+                check=False,
+                use_bootstrap_exclude=False,
+            )
+            if cfg_res.returncode == 0:
+                global_excl = Path(cfg_res.stdout.strip())
+                if global_excl.is_file():
+                    try:
+                        existing_lines = global_excl.read_text(encoding="utf-8").splitlines()
+                    except OSError:
+                        existing_lines = []
+
+        seen = set(existing_lines)
+        for entry in exclude_entries:
+            if entry not in seen:
+                existing_lines.append(entry)
+                seen.add(entry)
+        excl_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
 
     def _bootstrap_worktree(self, wt_dir: Path, bootstrap: WorktreeBootstrapConfig) -> None:
         """Apply dependency symlinks, copies, env files, and optional commands (read-write worktrees ONLY)."""
+        managed_paths: list[str] = []
+        symlink_paths: list[str] = []
+
         for rel in bootstrap.symlinks:
-            src = (self.repo_root / rel).resolve()
-            dst = wt_dir / rel
-            if src.exists() and not dst.exists() and not dst.is_symlink():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.symlink(src, dst)
+            norm = self._norm_bootstrap_rel(rel)
+            if not norm:
+                continue
+            src = (self.repo_root / norm).resolve()
+            dst = wt_dir / norm
+            if src.exists():
+                if not dst.exists() and not dst.is_symlink():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(src, dst)
+                if dst.is_symlink():
+                    managed_paths.append(norm)
+                    symlink_paths.append(norm)
 
         for rel in bootstrap.copies:
-            src = self.repo_root / rel
-            dst = wt_dir / rel
-            if src.exists() and not dst.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if src.is_dir():
-                    shutil.copytree(src, dst)
-                else:
-                    shutil.copy2(src, dst)
+            norm = self._norm_bootstrap_rel(rel)
+            if not norm:
+                continue
+            src = self.repo_root / norm
+            dst = wt_dir / norm
+            if src.exists():
+                if not dst.exists() and not dst.is_symlink():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if src.is_dir():
+                        shutil.copytree(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
+                managed_paths.append(norm)
 
         for rel in bootstrap.env_files:
-            src = self.repo_root / rel
-            dst = wt_dir / rel
-            if src.is_file() and not dst.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+            norm = self._norm_bootstrap_rel(rel)
+            if not norm:
+                continue
+            src = self.repo_root / norm
+            dst = wt_dir / norm
+            if src.is_file():
+                if not dst.exists() and not dst.is_symlink():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                managed_paths.append(norm)
 
-        for cmd in bootstrap.commands:
-            res = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(wt_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode != 0:
-                raise GitError(f"worktree_bootstrap command failed ({cmd}): {res.stderr.strip()}")
+        self._record_worktree_bootstrap_metadata(wt_dir, managed_paths, symlink_paths)
+
+        if bootstrap.commands:
+            wt_git_dir = self._linked_worktree_git_dir(wt_dir)
+            cmd_digest = hashlib.sha256("\n".join(bootstrap.commands).encode("utf-8")).hexdigest()
+            marker = (wt_git_dir / "af-bootstrap-commands.sha256") if wt_git_dir is not None else None
+            if marker is not None and marker.is_file() and marker.read_text(encoding="utf-8").strip() == cmd_digest:
+                return
+            for cmd in bootstrap.commands:
+                res = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(wt_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise GitError(f"worktree_bootstrap command failed ({cmd}): {res.stderr.strip()}")
+            if marker is not None:
+                marker.write_text(cmd_digest + "\n", encoding="utf-8")
 
     def _unlink_bootstrap_symlinks(self, wt_dir: Path, symlinks: list[str] | None = None) -> None:
         """Unlink symlinks inside worktree before removal so host dependency dirs are never touched."""
         candidates = list(symlinks or []) + ["node_modules", ".venv"]
+        wt_git_dir = self._linked_worktree_git_dir(wt_dir)
+        if wt_git_dir is not None:
+            sym_file = wt_git_dir / "af-bootstrap-symlinks"
+            if sym_file.is_file():
+                candidates.extend(line.strip() for line in sym_file.read_text(encoding="utf-8").splitlines() if line.strip())
         for rel in set(candidates):
             p = wt_dir / rel
             if p.is_symlink():

@@ -144,7 +144,11 @@ class WorkflowController:
         run_slug = make_run_slug(hint)
         run_id = new_id("run")
         hitl_mode = req.hitl_mode or cfg.guardrails.hitl_mode
-        integ_branch, _ = git.create_integration_worktree(run_slug, branch_start_sha)
+        integ_branch, _ = git.create_integration_worktree(
+            run_slug,
+            branch_start_sha,
+            bootstrap=cfg.project.worktree_bootstrap,
+        )
 
         now = utc_now_iso()
         start_stage = (
@@ -456,6 +460,12 @@ class WorkflowController:
             extra["plan_approved"] = True
         elif kind == "approve_final":
             extra["final_approved"] = True
+            if run.pause_context.get("approved_report_sha"):
+                extra["expected_report_sha"] = run.pause_context.get("approved_report_sha")
+            if run.pause_context.get("verified_commit_sha"):
+                extra["expected_verified_sha"] = run.pause_context.get("verified_commit_sha")
+            if run.pause_context.get("acceptance_report_sha256"):
+                extra["expected_acceptance_sha256"] = run.pause_context.get("acceptance_report_sha256")
 
         if background:
             self.launch_background(run_id, extra_state=extra, proceed_from_hitl=True)

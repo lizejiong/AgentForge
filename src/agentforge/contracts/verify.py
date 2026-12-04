@@ -110,7 +110,17 @@ class TestReportArtifact(BaseModel):
     command: str
     exit_code: int
     duration_ms: int
-    parse_mode: Literal["explicit_junit", "explicit_jest_json", "explicit_go_json", "pytest_junit", "go_json", "vitest_junit", "jest_json", "raw_output"]
+    parse_mode: Literal[
+        "explicit_junit",
+        "explicit_jest_json",
+        "explicit_go_json",
+        "pytest_junit",
+        "go_json",
+        "vitest_junit",
+        "jest_json",
+        "raw_output",
+        "not_configured",
+    ]
     summary: TestSummary = Field(default_factory=TestSummary)
     cases: list[TestCaseEvidence] = Field(default_factory=list)
     redacted_excerpt: str = ""  # Capped at 4 KB

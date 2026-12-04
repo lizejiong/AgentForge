@@ -146,14 +146,28 @@ class ArtifactManager:
             "# 自动化测试报告",
             "",
             f"- **最终受验提交（`verified_commit_sha`）**: `{report.verified_commit_sha}`",
-            f"- **执行命令**: `{report.command}`",
-            f"- **退出码**: `{report.exit_code}`",
-            f"- **解析模式**: `{report.parse_mode}`",
-            f"- **耗时**: `{report.duration_ms} ms`",
-            f"- **用例汇总**: 总计 {report.summary.total} / 通过 {report.summary.passed} / 失败 {report.summary.failed} / 跳过 {report.summary.skipped}（通过率 {report.summary.pass_rate}%）",
-            f"- **E2E 状态**: `{report.e2e_status}`",
-            "",
         ]
+        if report.parse_mode == "not_configured":
+            lines.extend(
+                [
+                    "- **执行状态**: 未执行自动化测试（未配置 `project.test` 测试命令）",
+                    f"- **解析模式**: `{report.parse_mode}`",
+                    f"- **E2E 状态**: `{report.e2e_status}`",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"- **执行命令**: `{report.command}`",
+                    f"- **退出码**: `{report.exit_code}`",
+                    f"- **解析模式**: `{report.parse_mode}`",
+                    f"- **耗时**: `{report.duration_ms} ms`",
+                    f"- **用例汇总**: 总计 {report.summary.total} / 通过 {report.summary.passed} / 失败 {report.summary.failed} / 跳过 {report.summary.skipped}（通过率 {report.summary.pass_rate}%）",
+                    f"- **E2E 状态**: `{report.e2e_status}`",
+                    "",
+                ]
+            )
         if report.cases:
             lines.extend(
                 [
@@ -181,13 +195,16 @@ class ArtifactManager:
         """Build the exact two-line homepage required by PRD §4.3 & TD §7.3:
         (`本次检查`, `本次结果`) accurately reflecting entry_mode, pass/fail, and Unverifiable coexistence.
         """
+        not_configured = test_report.parse_mode == "not_configured"
         if entry_mode == "standard":
             check_line = "代码审查、自动化测试与需求验收（基于 PRD / TD）"
             if passed:
                 result_line = "通过：需求已验收"
             else:
                 parts: list[str] = []
-                if test_report.exit_code == 0 and unverifiable_required_acs:
+                if not_configured:
+                    parts.append("未执行自动化测试（请先在 `.agentforge/config.yaml` 配置 `project.test` 测试命令）")
+                elif test_report.exit_code == 0 and unverifiable_required_acs:
                     parts.append(
                         f"测试命令通过；但必选 AC（{', '.join(unverifiable_required_acs)}）缺少可核验证据被判为 Unverifiable，请配置结构化测试报告后重验"
                     )
@@ -196,6 +213,8 @@ class ArtifactManager:
                     suffix = f"（{failed_cnt} 个用例失败）" if failed_cnt > 0 else f"（退出码 {test_report.exit_code}）"
                     parts.append(f"测试失败{suffix}")
                 for r in blocking_reasons:
+                    if not_configured and "未执行自动化测试" in r:
+                        continue
                     if r not in parts:
                         parts.append(r)
                 result_line = "未通过：" + "；".join(parts[:5]) if parts else "未通过：准出门禁未满足"
@@ -205,7 +224,9 @@ class ArtifactManager:
                 result_line = "通过：按任务清单验收"
             else:
                 parts = []
-                if test_report.exit_code == 0 and unverifiable_required_acs:
+                if not_configured:
+                    parts.append("未执行自动化测试（请先在 `.agentforge/config.yaml` 配置 `project.test` 测试命令）")
+                elif test_report.exit_code == 0 and unverifiable_required_acs:
                     parts.append(
                         f"测试命令通过；但必选 AC（{', '.join(unverifiable_required_acs)}）缺少可核验证据被判为 Unverifiable，请配置结构化测试报告后重验"
                     )
@@ -214,6 +235,8 @@ class ArtifactManager:
                     suffix = f"（{failed_cnt} 个用例失败）" if failed_cnt > 0 else f"（退出码 {test_report.exit_code}）"
                     parts.append(f"测试失败{suffix}")
                 for r in blocking_reasons:
+                    if not_configured and "未执行自动化测试" in r:
+                        continue
                     if r not in parts:
                         parts.append(r)
                 result_line = "未通过：" + "；".join(parts[:5]) if parts else "未通过：任务清单准出门禁未满足"
@@ -223,7 +246,13 @@ class ArtifactManager:
             if passed:
                 result_line = "代码已审查，测试已通过。是否满足需求，本次未检查。"
             else:
-                if test_report.exit_code != 0:
+                if not_configured:
+                    parts = ["未执行自动化测试（请先在 `.agentforge/config.yaml` 配置 `project.test` 测试命令）"]
+                    for r in blocking_reasons:
+                        if "未执行自动化测试" not in r and r not in parts:
+                            parts.append(r)
+                    result_line = "未通过：" + "；".join(parts[:5])
+                elif test_report.exit_code != 0:
                     failed_cnt = test_report.summary.failed
                     suffix = f"（{failed_cnt} 个用例失败）" if failed_cnt > 0 else f"（退出码 {test_report.exit_code}）"
                     result_line = f"未通过：测试失败{suffix}"

@@ -5,11 +5,12 @@ from __future__ import annotations
 import yaml
 
 from agentforge.adapters.base import ExitReason, TaskDelegation
-from agentforge.contracts.base import ArtifactHeader
+from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import TaskDAGArtifact
 from agentforge.contracts.spec import SpecBundleArtifact
 from agentforge.contracts.verify import (
     AcceptanceReportArtifact,
+    ACVerdict,
     AuditDraft,
     FindingItem,
     FindingsArtifact,
@@ -18,10 +19,13 @@ from agentforge.contracts.verify import (
     ReReviewPayload,
     RootCause,
     TestReportArtifact,
+    TestSummary,
     TriageResult,
     VerificationRulesArtifact,
 )
 from agentforge.kernel.gates import (
+    MISSING_TEST_CMD_GUIDANCE,
+    check_report_validity,
     enforce_evidence_sufficiency,
     run_diff_secret_scan,
     run_scope_guard,
@@ -127,6 +131,55 @@ def _blocking_open_findings(findings: list[FindingItem]) -> list[FindingItem]:
     ]
 
 
+async def _run_rereview_step(
+    ctx: StageContext,
+    step_key: str,
+    fix_sha: str,
+    target_findings: list[FindingItem],
+    findings_art: FindingsArtifact,
+    round_num: int,
+) -> tuple[bool, list[FindingItem]]:
+    """Independent read-only S3-ReReview reviewing ONLY this round's fix diff."""
+    fix_diff = ctx.git.unified_diff(f"{fix_sha}~1", fix_sha, ctx.integration_dir)
+    f_yaml = yaml.safe_dump([f.model_dump(mode="json") for f in target_findings], sort_keys=False, allow_unicode=True)
+    review_adapter = ctx.get_agent("review")
+    rr_payload, _ = await invoke_structured_with_self_heal(
+        ctx=ctx,
+        adapter=review_adapter,
+        step_key=step_key,
+        stage="stage3",
+        objective="Re-review fix diff against targeted findings",
+        prompt=build_rereview_prompt(f_yaml, fix_diff),
+        payload_model=ReReviewPayload,
+        session_id=None,
+    )
+    closed_map = {item.finding_id: item.closed for item in rr_payload.results}
+    all_closed = True
+    for f in target_findings:
+        if closed_map.get(f.id, False):
+            f.status = "verified"
+            f.verified_in_round = round_num
+        else:
+            f.status = "open"
+            all_closed = False
+
+    added_new: list[FindingItem] = []
+    if rr_payload.new_findings:
+        existing_ids = {x.id for x in findings_art.findings}
+        for nf in rr_payload.new_findings:
+            if nf.id not in existing_ids:
+                findings_art.findings.append(nf)
+                existing_ids.add(nf.id)
+                added_new.append(nf)
+
+    ctx.artifacts.write_yaml("verify", "findings.yaml", findings_art)
+    ctx.artifacts.write_text("verify", "code-review-report.md", ctx.artifacts.render_code_review_md(findings_art))
+    ctx.upsert_step(step_key, "stage3", status="COMPLETED", commit_sha=fix_sha)
+
+    rereview_passed = all_closed and not _blocking_open_findings(added_new)
+    return rereview_passed, added_new
+
+
 async def _run_code_review_and_fix_loop(
     ctx: StageContext,
     rules: VerificationRulesArtifact,
@@ -198,35 +251,14 @@ async def _run_code_review_and_fix_loop(
             f.status = "fixed"
             f.fixed_in_commit = fix_sha
 
-        # Independent S3-ReReview[r] reviewing ONLY this round's fix diff!
-        fix_diff = ctx.git.unified_diff(f"{fix_sha}~1", fix_sha, ctx.integration_dir)
-        f_yaml = yaml.safe_dump([f.model_dump(mode="json") for f in blocking], sort_keys=False, allow_unicode=True)
-        review_adapter = ctx.get_agent("review")
-        rr_payload, _ = await invoke_structured_with_self_heal(
+        rereview_passed, _ = await _run_rereview_step(
             ctx=ctx,
-            adapter=review_adapter,
             step_key=f"S3-ReReview:r{r}",
-            stage="stage3",
-            objective="Re-review fix diff against targeted findings",
-            prompt=build_rereview_prompt(f_yaml, fix_diff),
-            payload_model=ReReviewPayload,
-            session_id=None,
+            fix_sha=fix_sha,
+            target_findings=blocking,
+            findings_art=findings_art,
+            round_num=r,
         )
-        closed_map = {item.finding_id: item.closed for item in rr_payload.results}
-        all_closed = True
-        for f in blocking:
-            if closed_map.get(f.id, False):
-                f.status = "verified"
-                f.verified_in_round = r
-            else:
-                f.status = "open"
-                all_closed = False
-
-        if rr_payload.new_findings:
-            existing_ids = {x.id for x in findings_art.findings}
-            for nf in rr_payload.new_findings:
-                if nf.id not in existing_ids:
-                    findings_art.findings.append(nf)
 
         fix_trail.append(
             FixTrailEntry(
@@ -234,12 +266,9 @@ async def _run_code_review_and_fix_loop(
                 commit_sha=fix_sha,
                 kind="fix-squash",
                 finding_ids=[f.id for f in blocking],
-                rereview_passed=all_closed,
+                rereview_passed=rereview_passed,
             )
         )
-        ctx.artifacts.write_yaml("verify", "findings.yaml", findings_art)
-        ctx.artifacts.write_text("verify", "code-review-report.md", ctx.artifacts.render_code_review_md(findings_art))
-        ctx.upsert_step(f"S3-ReReview:r{r}", "stage3", status="COMPLETED")
 
         if not _blocking_open_findings(findings_art.findings):
             break
@@ -402,11 +431,42 @@ async def _run_tests_and_triage_loop(
     ctx: StageContext,
     rules: VerificationRulesArtifact,
     spec_summary: str,
+    findings_art: FindingsArtifact,
     fix_trail: list[FixTrailEntry],
 ) -> TestReportArtifact:
     """FR-S3-06, FR-S3-07, FR-S3-08: Run automated tests (+ optional E2E) and triage failures up to cap."""
     max_triage = ctx.config.guardrails.max_triage_rounds
-    test_cmd = rules.test_cmd or "true"
+    raw_test_cmd = (rules.test_cmd or "").strip()
+
+    # Ensure integration worktree has dependencies ready before running tests
+    ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
+
+    if not raw_test_cmd:
+        verified_sha = ctx.git.get_head_sha(ctx.integration_dir)
+        test_report = TestReportArtifact(
+            header=ArtifactHeader(
+                artifact_id="TEST-001",
+                artifact_type="test_report",
+                run_id=ctx.run.run_id,
+                stage="stage3",
+                status="frozen",
+                producer="engine:kernel",
+            ),
+            verified_commit_sha=verified_sha,
+            command="(未配置测试命令)",
+            exit_code=-1,
+            duration_ms=0,
+            parse_mode="not_configured",
+            summary=TestSummary(),
+            cases=[],
+            redacted_excerpt="未执行自动化测试：当前项目未配置也未探测到 project.test 测试命令。",
+            e2e_status="NotApplicable",
+            e2e_summary="",
+        )
+        ctx.artifacts.write_yaml("verify", "test-report.yaml", test_report)
+        ctx.artifacts.write_text("verify", "test-report.md", ctx.artifacts.render_test_report_md(test_report))
+        ctx.upsert_step("S3-AutoTests", "stage3", status="FAILED", commit_sha=verified_sha)
+        return test_report
 
     for t_round in range(max_triage + 1):
         ctx.check_cancel()
@@ -414,7 +474,7 @@ async def _run_tests_and_triage_loop(
         test_report = await ctx.cmd_runner.run_tests_with_evidence(
             run_id=ctx.run.run_id,
             verified_commit_sha=verified_sha,
-            test_cmd=test_cmd,
+            test_cmd=raw_test_cmd,
             cwd=ctx.integration_dir,
             report_cfg=ctx.config.project.test_report,
             e2e_cmd=rules.e2e_cmd,
@@ -469,8 +529,52 @@ async def _run_tests_and_triage_loop(
                 suggestion=triage.recommended_action,
                 root_cause=RootCause.IMPLEMENTATION_DEFECT,
             )
-            fix_sha = await _apply_fix_in_worktree(ctx, f"S3-Fix:triage{t_round + 1}", [synth], extra_context=excerpt)
-            fix_trail.append(FixTrailEntry(round=t_round + 1, commit_sha=fix_sha, kind="fix-squash"))
+            existing_ids = {f.id for f in findings_art.findings}
+            if synth.id not in existing_ids:
+                findings_art.findings.append(synth)
+            else:
+                synth = next(f for f in findings_art.findings if f.id == synth.id)
+                synth.status = "open"
+
+            # Apply production code fix AND run independent diff-only S3-ReReview before re-running tests (FR-S3-08)
+            max_rr_rounds = max(1, ctx.config.guardrails.max_cr_fix_rounds)
+            triage_targets: list[FindingItem] = [synth]
+            rereview_ok = False
+            for rr in range(1, max_rr_rounds + 1):
+                ctx.check_cancel()
+                fix_step = f"S3-Fix:triage{t_round + 1}" if rr == 1 else f"S3-Fix:triage{t_round + 1}-r{rr}"
+                rr_step = f"S3-ReReview:triage{t_round + 1}" if rr == 1 else f"S3-ReReview:triage{t_round + 1}-r{rr}"
+                fix_sha = await _apply_fix_in_worktree(ctx, fix_step, triage_targets, extra_context=excerpt)
+                for tf in triage_targets:
+                    tf.status = "fixed"
+                    tf.fixed_in_commit = fix_sha
+
+                rereview_passed, new_findings = await _run_rereview_step(
+                    ctx=ctx,
+                    step_key=rr_step,
+                    fix_sha=fix_sha,
+                    target_findings=triage_targets,
+                    findings_art=findings_art,
+                    round_num=t_round + 1,
+                )
+                fix_trail.append(
+                    FixTrailEntry(
+                        round=t_round + 1,
+                        commit_sha=fix_sha,
+                        kind="fix-squash",
+                        finding_ids=[tf.id for tf in triage_targets],
+                        rereview_passed=rereview_passed,
+                    )
+                )
+                remaining = _blocking_open_findings(triage_targets + new_findings)
+                if rereview_passed and not remaining:
+                    rereview_ok = True
+                    break
+                triage_targets = remaining
+
+            if not rereview_ok:
+                # Re-review still blocked after retry cap; stop re-running tests so acceptance gate blocks cleanly
+                return test_report
         elif triage.root_cause == RootCause.DESIGN_OR_PLAN_DEFECT and rules.entry_mode != "verify":
             target = "stage1" if rules.entry_mode == "standard" else "stage2"
             raise CrossStageRollbackSignal(target, f"Test triage identified DESIGN_OR_PLAN_DEFECT: {triage.summary}")
@@ -484,10 +588,98 @@ async def _run_tests_and_triage_loop(
     return test_report
 
 
+def _try_complete_final_approval(ctx: StageContext) -> tuple[AcceptanceReportArtifact | None, str | None]:
+    """Verify whether the previously approved acceptance report and commit are still valid.
+
+    Returns:
+      - (acceptance, None) when final_approved is present AND the approved report/commit are unchanged & valid.
+      - (None, reason) when final_approved was present but the report or commit changed and needs re-verification.
+      - (None, None) when this invocation is not resuming from S3-FinalApproval.
+    """
+    if not ctx.extra_state.pop("final_approved", False):
+        return None, None
+
+    expected_report_sha = ctx.extra_state.pop("expected_report_sha", None)
+    expected_verified_sha = ctx.extra_state.pop("expected_verified_sha", None)
+    expected_acceptance_sha256 = ctx.extra_state.pop("expected_acceptance_sha256", None)
+
+    audit_step = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, "S3-Audit")
+    if not audit_step or audit_step.status != "COMPLETED":
+        return None, "S3-Audit 尚未完成"
+
+    acc_path = ctx.artifacts.abs_path("verify", "acceptance-report.yaml")
+    if not acc_path.is_file():
+        return None, "acceptance-report.yaml 缺失"
+
+    if expected_acceptance_sha256 and sha256_file(acc_path) != expected_acceptance_sha256:
+        return None, "acceptance-report.yaml 内容已发生变化"
+
+    try:
+        acceptance = ctx.artifacts.read_yaml("verify", "acceptance-report.yaml", AcceptanceReportArtifact)
+    except Exception as exc:
+        return None, f"acceptance-report.yaml 无法解析: {exc}"
+
+    if not acceptance.passed:
+        return None, "已归档准出报告未通过"
+
+    mismatched_digests = ctx.artifacts.verify_digests(acceptance.files)
+    if mismatched_digests:
+        return None, f"报告关联证据文件已变化: {', '.join(mismatched_digests)}"
+
+    verified_sha = expected_verified_sha or ctx.run.verified_commit_sha
+    if not verified_sha or acceptance.verified_commit_sha != verified_sha:
+        return None, "受验提交 verified_commit_sha 已变化"
+
+    if not ctx.git.is_clean(ctx.integration_dir):
+        if not ctx.git.is_clean_for_merge(ctx.integration_dir):
+            ctx.escalate(
+                "S3-FinalApproval",
+                "ESCALATED_OTHER",
+                "集成工作目录存在未提交的本地修改，无法完成最终批准；请先提交或清理修改后重新验证。",
+            )
+        return None, "验证报告目录存在未提交修改"
+
+    head_sha = ctx.git.get_head_sha(ctx.integration_dir)
+    target_report_sha = expected_report_sha or audit_step.commit_sha
+    if target_report_sha and head_sha != target_report_sha:
+        return None, f"集成分支 HEAD 已从 {target_report_sha[:8]} 变更为 {head_sha[:8]}"
+
+    valid, detail = check_report_validity(ctx.git, ctx.integration_dir, ctx.run.run_slug, verified_sha)
+    if not valid:
+        return None, f"报告有效性复核未通过: {detail}"
+
+    ctx.upsert_step("S3-FinalApproval", "stage3", status="COMPLETED", commit_sha=head_sha)
+    ctx.event_log.append(
+        "stage.completed",
+        payload={
+            "stage": "stage3",
+            "verified_commit_sha": verified_sha,
+            "passed": True,
+            "reused_approved_report": True,
+        },
+    )
+    return acceptance, None
+
+
 async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
     """Execute Stage 3: FreezeRules -> CodeReview -> Fix/ReReview -> TestGen -> AutoTests/E2E -> Triage -> Audit -> ReportArchive."""
     ctx.run = ctx.store.update_run(ctx.run.run_id, current_stage="stage3")
     ctx.event_log.append("stage.started", payload={"stage": "stage3", "cycle": ctx.run.current_cycle})
+
+    # If resuming from S3-FinalApproval, validate the already-approved report instead of re-running tests & audit
+    approved_report, stale_reason = _try_complete_final_approval(ctx)
+    if approved_report is not None:
+        return approved_report
+    if stale_reason is not None:
+        ctx.event_log.append(
+            "stage3.final_approval_stale",
+            payload={"reason": stale_reason, "cycle": ctx.run.current_cycle},
+        )
+        # Invalidate prior Stage 3 verification steps so the updated code/report is fully re-verified
+        # and paused again at S3-FinalApproval for human confirmation of the NEW report.
+        for reset_step in ("S3-CR", "S3-TestGen:r1", "S3-AutoTests", "S3-Audit"):
+            if ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, reset_step):
+                ctx.upsert_step(reset_step, "stage3", status="PENDING", commit_sha=None)
 
     rules, spec_summary = await _freeze_rules(ctx)
     fix_trail: list[FixTrailEntry] = []
@@ -501,7 +693,7 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
         fix_trail.append(FixTrailEntry(round=1, commit_sha=tg_sha, kind="testgen-squash"))
 
     # FR-S3-06, FR-S3-07, FR-S3-08: Automated Tests + E2E + Triage loop
-    test_report = await _run_tests_and_triage_loop(ctx, rules, spec_summary, fix_trail)
+    test_report = await _run_tests_and_triage_loop(ctx, rules, spec_summary, findings_art, fix_trail)
     verified_sha = test_report.verified_commit_sha
 
     # FR-S3-09: Audit & Deterministic Acceptance Gate
@@ -511,43 +703,63 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
         blocking_reasons.append(
             f"存在未关闭的必修 Finding: {', '.join(f'{f.id}({f.severity})' for f in open_blocking)}"
         )
-    if test_report.exit_code != 0:
-        blocking_reasons.append(f"自动化测试未通过（exit_code={test_report.exit_code}）")
-    if test_report.e2e_status == "Failed":
-        blocking_reasons.append("E2E 测试失败")
 
-    verdicts = []
+    verdicts: list[ACVerdict] = []
     config_guidance: str | None = None
     unverifiable_req_acs: list[str] = []
 
-    if rules.entry_mode != "verify":
-        review_adapter = ctx.get_agent("review")
-        findings_yaml = yaml.safe_dump(findings_art.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
-        test_yaml = yaml.safe_dump(test_report.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
-        audit_draft, _ = await invoke_structured_with_self_heal(
-            ctx=ctx,
-            adapter=review_adapter,
-            step_key="S3-Audit",
-            stage="stage3",
-            objective="Audit AC satisfaction against real test evidence",
-            prompt=build_audit_prompt(
+    if test_report.parse_mode == "not_configured":
+        blocking_reasons.append("未执行自动化测试（未配置 project.test 测试命令）")
+        config_guidance = MISSING_TEST_CMD_GUIDANCE
+        if rules.entry_mode != "verify":
+            all_acs = [(ac, True) for ac in rules.required_acs] + [(ac, False) for ac in rules.optional_acs]
+            for ac_id, is_req in all_acs:
+                verdicts.append(
+                    ACVerdict(
+                        ac_id=ac_id,
+                        required=is_req,
+                        status="Unverifiable",
+                        evidence_case_ids=[],
+                        rationale="未配置自动化测试命令，未执行自动化测试，无法核验该验收标准。",
+                        config_guidance=MISSING_TEST_CMD_GUIDANCE,
+                    )
+                )
+                if is_req:
+                    unverifiable_req_acs.append(ac_id)
+    else:
+        if test_report.exit_code != 0:
+            blocking_reasons.append(f"自动化测试未通过（exit_code={test_report.exit_code}）")
+        if test_report.e2e_status == "Failed":
+            blocking_reasons.append("E2E 测试失败")
+
+        if rules.entry_mode != "verify":
+            review_adapter = ctx.get_agent("review")
+            findings_yaml = yaml.safe_dump(findings_art.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+            test_yaml = yaml.safe_dump(test_report.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+            audit_draft, _ = await invoke_structured_with_self_heal(
+                ctx=ctx,
+                adapter=review_adapter,
+                step_key="S3-Audit",
+                stage="stage3",
+                objective="Audit AC satisfaction against real test evidence",
+                prompt=build_audit_prompt(
+                    required_acs=rules.required_acs,
+                    optional_acs=rules.optional_acs,
+                    spec_summary=spec_summary,
+                    findings_yaml=findings_yaml,
+                    test_report_yaml=test_yaml,
+                ),
+                payload_model=AuditDraft,
+                session_id=None,
+            )
+            verdicts, ac_blocking, config_guidance = enforce_evidence_sufficiency(
+                audit_draft=audit_draft,
+                test_report=test_report,
                 required_acs=rules.required_acs,
                 optional_acs=rules.optional_acs,
-                spec_summary=spec_summary,
-                findings_yaml=findings_yaml,
-                test_report_yaml=test_yaml,
-            ),
-            payload_model=AuditDraft,
-            session_id=None,
-        )
-        verdicts, ac_blocking, config_guidance = enforce_evidence_sufficiency(
-            audit_draft=audit_draft,
-            test_report=test_report,
-            required_acs=rules.required_acs,
-            optional_acs=rules.optional_acs,
-        )
-        blocking_reasons.extend(ac_blocking)
-        unverifiable_req_acs = [v.ac_id for v in verdicts if v.required and v.status == "Unverifiable"]
+            )
+            blocking_reasons.extend(ac_blocking)
+            unverifiable_req_acs = [v.ac_id for v in verdicts if v.required and v.status == "Unverifiable"]
 
     passed = len(blocking_reasons) == 0
     check_line, result_line = ctx.artifacts.build_homepage_lines(
@@ -634,7 +846,8 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
             extra={"blocking_reasons": blocking_reasons, "config_guidance": config_guidance},
         )
 
-    if ctx.run.hitl_mode == "standard" and not ctx.extra_state.pop("final_approved", False):
+    if ctx.run.hitl_mode == "standard":
+        acc_digest = sha256_file(ctx.artifacts.abs_path("verify", "acceptance-report.yaml"))
         ctx.pause_hitl(
             "S3-FinalApproval",
             [
@@ -642,7 +855,12 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
                 ctx.artifacts.rel_path("verify", "acceptance-report.md"),
             ],
             f"Verification passed ({result_line}); awaiting final human sign-off.",
-            extra={"kind": "approve_final"},
+            extra={
+                "kind": "approve_final",
+                "approved_report_sha": archive_sha,
+                "verified_commit_sha": verified_sha,
+                "acceptance_report_sha256": acc_digest,
+            },
         )
 
     ctx.event_log.append(
