@@ -1,0 +1,372 @@
+"""Deterministic command runner and tiered structured test evidence collector (TD §7.2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+import signal
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from junitparser import Error, Failure, JUnitXml, Skipped
+
+from agentforge.config.schema import TestReportConfig
+from agentforge.contracts.base import ArtifactHeader
+from agentforge.contracts.impl import CommandCheckResult
+from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
+from agentforge.kernel.redactor import redact_text, truncate_excerpt
+
+_SHELL_META = ("&&", "||", ";", "|", ">", "<", "$(", "`")
+
+
+@dataclass
+class RawCommandResult:
+    command: str
+    exit_code: int
+    duration_ms: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+async def run_shell_command(
+    command: str,
+    cwd: Path,
+    timeout_sec: int = 600,
+    env_extra: dict[str, str] | None = None,
+) -> RawCommandResult:
+    """Execute a command in its own process group with timeout protection and close_fds=True."""
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+
+    start = time.monotonic()
+    # Use bash -lc only when shell features are needed, else exec directly
+    use_shell = any(tok in command for tok in _SHELL_META)
+    if use_shell:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    else:
+        argv = shlex.split(command)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    timed_out = False
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        exit_code = proc.returncode if proc.returncode is not None else -1
+    except asyncio.TimeoutError:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout_b, stderr_b = await proc.communicate()
+        exit_code = 124
+
+    duration_ms = int((time.monotonic() - start) * 1000)
+    return RawCommandResult(
+        command=command,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+        stdout=redact_text(stdout_b.decode("utf-8", errors="replace")),
+        stderr=redact_text(stderr_b.decode("utf-8", errors="replace")),
+        timed_out=timed_out,
+    )
+
+
+def _is_direct_command(command: str) -> bool:
+    return not any(tok in command for tok in _SHELL_META)
+
+
+def _detect_direct_test_kind(command: str) -> str | None:
+    """Detect whitelisted direct test runner commands safe for native report flag injection."""
+    if not _is_direct_command(command):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    first = Path(tokens[0]).name
+    if first == "pytest" or (first in ("python", "python3") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"):
+        return "pytest"
+    if first == "go" and len(tokens) >= 2 and tokens[1] == "test":
+        return "go_test"
+    if first == "vitest" or (first in ("npx", "pnpm", "yarn") and len(tokens) >= 2 and tokens[1] == "vitest"):
+        return "vitest"
+    if first == "jest" or (first in ("npx", "pnpm", "yarn") and len(tokens) >= 2 and tokens[1] == "jest"):
+        return "jest"
+    return None
+
+
+def parse_junit_xml(xml_path: Path) -> list[TestCaseEvidence]:
+    """Parse JUnit XML file via junitparser into TestCaseEvidence list."""
+    if not xml_path.is_file():
+        return []
+    xml = JUnitXml.fromfile(str(xml_path))
+    cases: list[TestCaseEvidence] = []
+
+    def _collect_suite(suite) -> None:
+        for item in suite:
+            if hasattr(item, "classname"):
+                cid = f"{item.classname}::{item.name}" if item.classname else str(item.name)
+                status = "passed"
+                assertion_summary = "passed"
+                if item.result:
+                    first = item.result[0] if isinstance(item.result, list) else item.result
+                    if isinstance(first, Failure):
+                        status = "failed"
+                        assertion_summary = redact_text(str(first.message or first.text or "failed"))[:300]
+                    elif isinstance(first, Error):
+                        status = "error"
+                        assertion_summary = redact_text(str(first.message or first.text or "error"))[:300]
+                    elif isinstance(first, Skipped):
+                        status = "skipped"
+                        assertion_summary = redact_text(str(first.message or "skipped"))[:300]
+                dur_ms = int((item.time or 0.0) * 1000)
+                cases.append(
+                    TestCaseEvidence(
+                        id=cid,
+                        name=str(item.name),
+                        status=status,
+                        duration_ms=dur_ms,
+                        file=str(item.classname) if item.classname else None,
+                        assertion_summary=assertion_summary,
+                    )
+                )
+            else:
+                _collect_suite(item)
+
+    _collect_suite(xml)
+    return cases
+
+
+def parse_go_test_json(stdout: str) -> list[TestCaseEvidence]:
+    """Parse `go test -json` event stream into TestCaseEvidence list (~30 lines pure Python)."""
+    cases: list[TestCaseEvidence] = []
+    outputs: dict[tuple[str, str], list[str]] = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        pkg = ev.get("Package", "")
+        test = ev.get("Test")
+        action = ev.get("Action")
+        if not test:
+            continue
+        key = (pkg, test)
+        if action == "output":
+            outputs.setdefault(key, []).append(str(ev.get("Output", "")))
+        elif action in ("pass", "fail", "skip"):
+            status_map = {"pass": "passed", "fail": "failed", "skip": "skipped"}
+            elapsed_ms = int(float(ev.get("Elapsed", 0.0)) * 1000)
+            snippet = "".join(outputs.get(key, []))
+            cases.append(
+                TestCaseEvidence(
+                    id=f"{pkg}::{test}" if pkg else test,
+                    name=test,
+                    status=status_map[action],
+                    duration_ms=elapsed_ms,
+                    file=pkg or None,
+                    assertion_summary=redact_text(snippet.strip())[:300] if action == "fail" else status_map[action],
+                )
+            )
+    return cases
+
+
+def parse_jest_json(json_path: Path) -> list[TestCaseEvidence]:
+    """Parse native Jest `--json --outputFile` report into TestCaseEvidence list."""
+    if not json_path.is_file():
+        return []
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    cases: list[TestCaseEvidence] = []
+    for suite in data.get("testResults", []):
+        suite_file = suite.get("name")
+        for assertion in suite.get("assertionResults", []):
+            full_name = assertion.get("fullName") or assertion.get("title") or "unknown"
+            raw_status = assertion.get("status", "failed")
+            if raw_status == "passed":
+                status = "passed"
+            elif raw_status in ("pending", "skipped", "disabled", "todo"):
+                status = "skipped"
+            else:
+                status = "failed"
+            failures = assertion.get("failureMessages") or []
+            summary = redact_text(" | ".join(str(m) for m in failures))[:300] if failures else status
+            cases.append(
+                TestCaseEvidence(
+                    id=f"{suite_file}::{full_name}" if suite_file else full_name,
+                    name=full_name,
+                    status=status,
+                    duration_ms=int(assertion.get("duration") or 0),
+                    file=suite_file,
+                    assertion_summary=summary,
+                )
+            )
+    return cases
+
+
+def summarize_cases(cases: list[TestCaseEvidence]) -> TestSummary:
+    total = len(cases)
+    passed = sum(1 for c in cases if c.status == "passed")
+    failed = sum(1 for c in cases if c.status in ("failed", "error"))
+    skipped = sum(1 for c in cases if c.status == "skipped")
+    pass_rate = round((passed / total) * 100.0, 2) if total > 0 else 0.0
+    return TestSummary(
+        total=total,
+        passed=passed,
+        failed=failed,
+        skipped=skipped,
+        pass_rate=pass_rate,
+    )
+
+
+class CommandRunner:
+    """Runs deterministic project commands and collects tiered test evidence."""
+
+    def __init__(self, timeout_sec: int = 600) -> None:
+        self.timeout_sec = timeout_sec
+
+    async def run_check(self, name: str, command: str, cwd: Path) -> CommandCheckResult:
+        res = await run_shell_command(command, cwd=cwd, timeout_sec=self.timeout_sec)
+        combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
+        return CommandCheckResult(
+            name=name,
+            command=command,
+            exit_code=res.exit_code,
+            passed=res.exit_code == 0 and not res.timed_out,
+            duration_ms=res.duration_ms,
+            excerpt=truncate_excerpt(combined, max_bytes=4096),
+        )
+
+    async def run_tests_with_evidence(
+        self,
+        run_id: str,
+        verified_commit_sha: str,
+        test_cmd: str,
+        cwd: Path,
+        report_cfg: TestReportConfig | None = None,
+        e2e_cmd: str | None = None,
+    ) -> TestReportArtifact:
+        """Tiered test evidence collection (TD §7.2):
+        1. Explicit config format + output_path
+        2. Whitelisted direct command (pytest, go test, vitest, jest)
+        3. Verbatim fallback (`raw_output`)
+        """
+        cfg = report_cfg or TestReportConfig()
+        parse_mode: str = "raw_output"
+        cases: list[TestCaseEvidence] = []
+        raw_res: RawCommandResult
+
+        with tempfile.TemporaryDirectory(prefix="af_test_report_") as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # Tier 1: Explicit config
+            if cfg.format != "auto" and cfg.output_path:
+                raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                out_file = (cwd / cfg.output_path) if not Path(cfg.output_path).is_absolute() else Path(cfg.output_path)
+                if cfg.format == "junit":
+                    cases = parse_junit_xml(out_file)
+                    parse_mode = "explicit_junit" if cases else "raw_output"
+                elif cfg.format == "jest_json":
+                    cases = parse_jest_json(out_file)
+                    parse_mode = "explicit_jest_json" if cases else "raw_output"
+                elif cfg.format == "go_json":
+                    text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.is_file() else raw_res.stdout
+                    cases = parse_go_test_json(text)
+                    parse_mode = "explicit_go_json" if cases else "raw_output"
+                else:
+                    parse_mode = "raw_output"
+            else:
+                # Tier 2: Whitelisted direct command
+                direct_kind = _detect_direct_test_kind(test_cmd)
+                if direct_kind == "pytest" and "--junitxml" not in test_cmd:
+                    xml_out = tmp_path / "junit.xml"
+                    aug_cmd = f"{test_cmd} --junitxml={shlex.quote(str(xml_out))}"
+                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    cases = parse_junit_xml(xml_out)
+                    parse_mode = "pytest_junit" if cases else "raw_output"
+                elif direct_kind == "go_test" and "-json" not in shlex.split(test_cmd):
+                    aug_cmd = f"{test_cmd} -json"
+                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    cases = parse_go_test_json(raw_res.stdout)
+                    parse_mode = "go_json" if cases else "raw_output"
+                elif direct_kind == "vitest" and "--reporter" not in test_cmd:
+                    xml_out = tmp_path / "vitest-junit.xml"
+                    aug_cmd = f"{test_cmd} --reporter=junit --outputFile={shlex.quote(str(xml_out))}"
+                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    cases = parse_junit_xml(xml_out)
+                    parse_mode = "vitest_junit" if cases else "raw_output"
+                elif direct_kind == "jest" and "--json" not in shlex.split(test_cmd):
+                    json_out = tmp_path / "jest.json"
+                    aug_cmd = f"{test_cmd} --json --outputFile={shlex.quote(str(json_out))}"
+                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    cases = parse_jest_json(json_out)
+                    parse_mode = "jest_json" if cases else "raw_output"
+                else:
+                    # Tier 3: Verbatim raw_output
+                    raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    parse_mode = "raw_output"
+
+        combined = (raw_res.stdout + ("\n" + raw_res.stderr if raw_res.stderr else "")).strip()
+        summary = summarize_cases(cases)
+
+        e2e_status = "NotApplicable"
+        e2e_summary = ""
+        if e2e_cmd:
+            e2e_res = await run_shell_command(e2e_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+            e2e_status = "Passed" if (e2e_res.exit_code == 0 and not e2e_res.timed_out) else "Failed"
+            e2e_combined = (e2e_res.stdout + ("\n" + e2e_res.stderr if e2e_res.stderr else "")).strip()
+            e2e_summary = truncate_excerpt(e2e_combined, max_bytes=2048)
+
+        return TestReportArtifact(
+            header=ArtifactHeader(
+                artifact_id="TEST-001",
+                artifact_type="test_report",
+                run_id=run_id,
+                stage="stage3",
+                status="frozen",
+                producer="engine:command_runner",
+            ),
+            verified_commit_sha=verified_commit_sha,
+            command=test_cmd,
+            exit_code=raw_res.exit_code,
+            duration_ms=raw_res.duration_ms,
+            parse_mode=parse_mode,  # type: ignore[arg-type]
+            summary=summary,
+            cases=cases,
+            redacted_excerpt=truncate_excerpt(combined, max_bytes=4096),
+            e2e_status=e2e_status,  # type: ignore[arg-type]
+            e2e_summary=e2e_summary,
+        )

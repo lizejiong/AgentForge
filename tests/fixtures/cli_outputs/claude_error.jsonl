@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"sess_claude_err"}
+{"type":"result","subtype":"error","session_id":"sess_claude_err","is_error":true,"result":"Authentication expired: please re-login","total_cost_usd":0.0}

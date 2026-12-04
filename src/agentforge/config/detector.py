@@ -1,0 +1,124 @@
+"""Automatic project command and worktree bootstrap detector (JS/TS, Python, Go)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from agentforge.config.schema import (
+    DEFAULT_PROTECTED_PATHS,
+    DEFAULT_TEST_FILE_PATTERNS,
+    ProjectCommandsConfig,
+    WorktreeBootstrapConfig,
+)
+
+
+def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
+    pkg_path = repo_root / "package.json"
+    if not pkg_path.is_file():
+        return None
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    scripts = pkg.get("scripts") or {}
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+
+    if (repo_root / "pnpm-lock.yaml").exists():
+        pm = "pnpm"
+    elif (repo_root / "yarn.lock").exists():
+        pm = "yarn"
+    else:
+        pm = "npm run"
+
+    def _run(name: str) -> str:
+        return f"{pm} {name}"
+
+    build_cmd = _run("build") if "build" in scripts else None
+    lint_cmd = _run("lint") if "lint" in scripts else None
+    e2e_cmd = _run("test:e2e") if "test:e2e" in scripts else (_run("e2e") if "e2e" in scripts else None)
+
+    # Prefer direct vitest/jest binary when unambiguously configured so tiered structured test capture works.
+    test_cmd: str | None = None
+    raw_test_script = str(scripts.get("test", "")).strip()
+    if "vitest" in deps and ("vitest" in raw_test_script or not raw_test_script):
+        test_cmd = "npx vitest run"
+    elif "jest" in deps and ("jest" in raw_test_script or not raw_test_script):
+        test_cmd = "npx jest"
+    elif "test" in scripts:
+        test_cmd = f"{pm} test" if pm in ("pnpm", "yarn") else "npm test"
+
+    symlinks = ["node_modules"] if (repo_root / "node_modules").exists() else []
+    env_files = [f for f in (".env", ".env.local") if (repo_root / f).is_file()]
+
+    return ProjectCommandsConfig(
+        build=build_cmd,
+        lint=lint_cmd,
+        test=test_cmd,
+        e2e=e2e_cmd,
+        protected_paths=list(DEFAULT_PROTECTED_PATHS),
+        test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
+        worktree_bootstrap=WorktreeBootstrapConfig(symlinks=symlinks, env_files=env_files),
+    )
+
+
+def _detect_python(repo_root: Path) -> ProjectCommandsConfig | None:
+    pyproject = repo_root / "pyproject.toml"
+    has_python = any(
+        (repo_root / marker).exists()
+        for marker in ("pyproject.toml", "pytest.ini", "setup.py", "requirements.txt")
+    )
+    if not has_python:
+        return None
+
+    pyproject_text = pyproject.read_text(encoding="utf-8", errors="ignore") if pyproject.is_file() else ""
+
+    venv_pytest = repo_root / ".venv" / "bin" / "pytest"
+    venv_ruff = repo_root / ".venv" / "bin" / "ruff"
+
+    test_cmd = ".venv/bin/pytest" if venv_pytest.exists() else "pytest"
+    lint_cmd: str | None = None
+    if venv_ruff.exists() or "ruff" in pyproject_text:
+        lint_cmd = ".venv/bin/ruff check ." if venv_ruff.exists() else "ruff check ."
+
+    symlinks = [".venv"] if (repo_root / ".venv").exists() else []
+    env_files = [f for f in (".env",) if (repo_root / f).is_file()]
+
+    return ProjectCommandsConfig(
+        build=None,
+        lint=lint_cmd,
+        test=test_cmd,
+        e2e=None,
+        protected_paths=list(DEFAULT_PROTECTED_PATHS),
+        test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
+        worktree_bootstrap=WorktreeBootstrapConfig(symlinks=symlinks, env_files=env_files),
+    )
+
+
+def _detect_go(repo_root: Path) -> ProjectCommandsConfig | None:
+    if not (repo_root / "go.mod").is_file():
+        return None
+
+    env_files = [f for f in (".env",) if (repo_root / f).is_file()]
+    return ProjectCommandsConfig(
+        build="go build ./...",
+        lint="go vet ./...",
+        test="go test ./...",
+        e2e=None,
+        protected_paths=list(DEFAULT_PROTECTED_PATHS),
+        test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
+        worktree_bootstrap=WorktreeBootstrapConfig(symlinks=[], env_files=env_files),
+    )
+
+
+def detect_project_config(repo_root: Path) -> ProjectCommandsConfig:
+    """Auto-detect project build/lint/test commands and worktree bootstrap defaults.
+
+    Priority: Python, JS/TS, Go (matching common monorepo/single-repo layouts).
+    """
+    for detector in (_detect_python, _detect_js_ts, _detect_go):
+        detected = detector(repo_root)
+        if detected is not None:
+            return detected
+    return ProjectCommandsConfig()

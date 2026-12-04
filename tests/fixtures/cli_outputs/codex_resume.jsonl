@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"thr_codex_001"}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"# Updated TD\n\nCovers AC-001"}}
+{"type":"turn.completed","usage":{"input_tokens":900,"output_tokens":180}}
+{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":120}}

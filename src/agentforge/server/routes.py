@@ -1,0 +1,179 @@
+"""FastAPI REST + SSE routes delegating strictly to WorkflowController (TD §8.2)."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from agentforge.control.controller import ArtifactPathError, WorkflowController
+from agentforge.control.models import (
+    ClarifySubmission,
+    RejectRequest,
+    RunRequest,
+    WaiveFindingRequest,
+)
+from agentforge.kernel.lock import RunLockBusyError
+from agentforge.server.sse import stream_run_events
+
+
+class ArtifactUpdateBody(BaseModel):
+    content: str
+
+
+def build_api_router(controller: WorkflowController) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/doctor")
+    async def get_doctor(project_id: str | None = None):
+        try:
+            snap = await controller.doctor(project_id=project_id)
+            return snap.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/projects")
+    def get_projects():
+        return {"projects": controller.resolver.list_projects()}
+
+    @router.get("/runs")
+    def list_runs(project_id: str | None = None):
+        snaps = controller.list_runs(project_id=project_id)
+        return {"runs": [s.model_dump(mode="json") for s in snaps]}
+
+    @router.post("/runs")
+    async def create_run(req: RunRequest, sync: bool = False):
+        try:
+            run = controller.create_run(req)
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if sync:
+            await controller.execute_run(run.run_id)
+        else:
+            controller.launch_background(run.run_id)
+        return controller.get_status(run.run_id).model_dump(mode="json")
+
+    @router.get("/runs/{run_id}")
+    def get_run(run_id: str):
+        try:
+            return controller.get_status(run_id).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/runs/{run_id}/events")
+    async def get_run_events(run_id: str, request: Request, after_seq: int = 0):
+        run = controller.store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+
+        header_id = request.headers.get("last-event-id")
+        cursor = after_seq
+        if header_id and header_id.isdigit():
+            cursor = max(cursor, int(header_id))
+
+        engine = controller._engine_for_run(run)
+        events_path = engine.event_log_path(run.run_slug)
+
+        return StreamingResponse(
+            stream_run_events(events_path, run_id=run_id, last_event_id=cursor),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @router.post("/runs/{run_id}/clarify")
+    async def post_clarify(run_id: str, body: ClarifySubmission, sync: bool = False):
+        try:
+            controller.submit_clarify(run_id, body)
+            if sync:
+                updated = await controller.execute_run(run_id, proceed_from_hitl=True)
+                return {"ok": True, "run_id": run_id, "status": updated.status}
+            controller.launch_background(run_id, proceed_from_hitl=True)
+            return {"ok": True, "run_id": run_id, "status": "RUNNING"}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/runs/{run_id}/artifacts/{rel_path:path}")
+    def get_artifact(run_id: str, rel_path: str):
+        try:
+            return controller.get_artifact(run_id, rel_path).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ArtifactPathError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.put("/runs/{run_id}/artifacts/{rel_path:path}")
+    def put_artifact(run_id: str, rel_path: str, body: ArtifactUpdateBody):
+        try:
+            return controller.put_artifact(run_id, rel_path, body.content).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ArtifactPathError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/runs/{run_id}/diff")
+    def get_diff(run_id: str):
+        try:
+            return controller.get_diff(run_id).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/findings/{fnd_id}/waive")
+    def waive_finding(run_id: str, fnd_id: str, body: WaiveFindingRequest):
+        try:
+            res = controller.waive_finding(run_id, fnd_id, body.waiver_reason)
+            if not res.ok:
+                raise HTTPException(status_code=400, detail=res.message)
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/approve")
+    async def post_approve(run_id: str, sync: bool = False):
+        try:
+            res = await controller.approve(run_id, background=not sync)
+            if not res.ok:
+                raise HTTPException(status_code=422, detail={"message": res.message, "validation_errors": res.validation_errors})
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLockBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/reject")
+    async def post_reject(run_id: str, body: RejectRequest, sync: bool = False):
+        try:
+            res = await controller.reject(run_id, body.feedback, background=not sync)
+            if not res.ok:
+                raise HTTPException(status_code=400, detail=res.message)
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLockBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/resume")
+    async def post_resume(run_id: str, sync: bool = False):
+        try:
+            res = await controller.resume(run_id, background=not sync)
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLockBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/cancel")
+    async def post_cancel(run_id: str):
+        try:
+            res = await controller.request_cancel(run_id)
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return router

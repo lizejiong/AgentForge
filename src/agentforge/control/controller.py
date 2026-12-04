@@ -1,0 +1,634 @@
+"""Unified WorkflowController shared by CLI and FastAPI local Web UI (TD §2.1 & §8.2)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from agentforge.adapters.base import AgentAdapter
+from agentforge.adapters.claude_code import ClaudeCodeAdapter
+from agentforge.adapters.codex import CodexAdapter
+from agentforge.adapters.runner import get_adapter
+from agentforge.config.loader import load_config
+from agentforge.contracts.base import ArtifactHeader
+from agentforge.contracts.impl import TaskDAGArtifact
+from agentforge.contracts.spec import (
+    DecisionEntry,
+    DecisionsArtifact,
+    QuestionsArtifact,
+    SpecBundleArtifact,
+    validate_prd_markdown,
+    validate_td_markdown,
+)
+from agentforge.contracts.verify import FindingsArtifact
+from agentforge.control.models import (
+    ArtifactContentResponse,
+    ClarifySubmission,
+    ControlResult,
+    CostSummaryDTO,
+    DiffSnapshot,
+    DoctorSnapshot,
+    LockStatusDTO,
+    RunRequest,
+    RunSnapshot,
+)
+from agentforge.control.resolver import WorkspaceResolver
+from agentforge.engine.workflow import WorkflowEngine
+from agentforge.kernel.artifacts import ArtifactManager
+from agentforge.kernel.gates import check_report_validity, run_plan_gate
+from agentforge.kernel.git_manager import GitError, GitManager, make_run_slug
+from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
+from agentforge.kernel.store import (
+    EventLog,
+    RunRecord,
+    SqliteStateStore,
+    StateStore,
+    new_id,
+    utc_now_iso,
+)
+
+
+class ArtifactPathError(ValueError):
+    """Raised on path traversal or editing frozen/non-draft artifacts."""
+
+
+class WorkflowController:
+    """Single control plane for both CLI and Web UI using purely logical IDs."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        store: StateStore | None = None,
+        adapter_factory: Callable[[str], AgentAdapter] = get_adapter,
+        surface: str = "cli",
+        post_merge_commit_hook: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.default_repo_root = repo_root.resolve()
+        db_path = self.default_repo_root / ".agentforge" / "state" / "agentforge.db"
+        self.store: StateStore = store or SqliteStateStore(db_path)
+        self.resolver = WorkspaceResolver(self.store)
+        self.default_project = self.resolver.register_workspace(self.default_repo_root)
+        self.adapter_factory = adapter_factory
+        self.surface = surface
+        self.post_merge_commit_hook = post_merge_commit_hook
+        self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _engine_for_run(self, run: RunRecord) -> WorkflowEngine:
+        repo_root = self.resolver.resolve_repo_root(run.project_id)
+        cfg = load_config(repo_root)
+        return WorkflowEngine(
+            repo_root=repo_root,
+            store=self.store,
+            config=cfg,
+            adapter_factory=self.adapter_factory,
+            surface=self.surface,
+            post_merge_commit_hook=self.post_merge_commit_hook,
+        )
+
+    async def doctor(self, project_id: str | None = None) -> DoctorSnapshot:
+        pid = project_id or self.default_project.project_id
+        proj = self.store.get_project(pid)
+        if proj is None:
+            raise KeyError(f"Unknown project_id: {pid}")
+        repo_root = Path(proj.local_root_path)
+        git = GitManager(repo_root)
+        git_ok = True
+        orig_branch = None
+        head_sha = None
+        git_detail = "ok"
+        try:
+            orig_branch, head_sha = git.ensure_valid_non_empty_repo()
+        except GitError as exc:
+            git_ok = False
+            git_detail = str(exc)
+
+        adapters = [
+            await ClaudeCodeAdapter().detect_capabilities(),
+            await CodexAdapter().detect_capabilities(),
+        ]
+        return DoctorSnapshot(
+            project_id=proj.project_id,
+            project_name=proj.name,
+            git_ok=git_ok,
+            git_detail=git_detail,
+            orig_branch=orig_branch,
+            head_sha=head_sha,
+            adapters=adapters,
+        )
+
+    def create_run(self, req: RunRequest) -> RunRecord:
+        """Create a RunRecord and initialize its isolated integration branch/worktree."""
+        repo_root = self.resolver.resolve_repo_root(req.project_id)
+        cfg = load_config(repo_root)
+        git = GitManager(repo_root)
+        orig_branch, head_sha = git.ensure_valid_non_empty_repo()
+
+        if req.entry_mode == "verify":
+            if req.base_ref:
+                base_sha = git.get_ref_sha(req.base_ref)
+                if not base_sha:
+                    raise GitError(f"Cannot resolve --base ref '{req.base_ref}'")
+            else:
+                base_sha = git.detect_default_base_ref("HEAD")
+            branch_start_sha = head_sha
+            submitted_sha = head_sha
+        else:
+            base_sha = head_sha
+            branch_start_sha = head_sha
+            submitted_sha = None
+
+        hint = req.slug_hint or req.requirement_text[:40] or req.entry_mode
+        run_slug = make_run_slug(hint)
+        run_id = new_id("run")
+        hitl_mode = req.hitl_mode or cfg.guardrails.hitl_mode
+        integ_branch, _ = git.create_integration_worktree(run_slug, branch_start_sha)
+
+        now = utc_now_iso()
+        start_stage = (
+            "stage1"
+            if req.entry_mode in ("standard", "design")
+            else ("stage3" if req.entry_mode == "verify" else "stage2")
+        )
+        run = RunRecord(
+            run_id=run_id,
+            project_id=req.project_id,
+            run_slug=run_slug,
+            entry_mode=req.entry_mode,
+            hitl_mode=hitl_mode,
+            status="INIT",
+            current_cycle=1,
+            current_stage=start_stage,
+            current_step="init",
+            orig_branch=orig_branch,
+            base_commit_sha=base_sha,
+            integration_branch=integ_branch,
+            submitted_commit_sha=submitted_sha,
+            created_at=now,
+            updated_at=now,
+        )
+        self.store.create_run(run)
+
+        engine = self._engine_for_run(run)
+        engine.save_run_meta(
+            run_slug,
+            {
+                "requirement_text": req.requirement_text,
+                "manual_spec_text": req.manual_spec_text,
+                "skip_plan_approval": req.skip_plan_approval,
+                "include_stage3": req.include_stage3,
+            },
+        )
+        event_log = EventLog(engine.event_log_path(run_slug), run_id=run_id)
+        event_log.append(
+            "run.created",
+            payload={
+                "entry_mode": req.entry_mode,
+                "hitl_mode": hitl_mode,
+                "base_commit_sha": base_sha,
+                "integration_branch": integ_branch,
+            },
+        )
+        return run
+
+    async def execute_run(
+        self,
+        run_id: str,
+        extra_state: dict[str, Any] | None = None,
+        proceed_from_hitl: bool = False,
+    ) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        engine = self._engine_for_run(run)
+        return await engine.execute_run(
+            run_id,
+            extra_state=extra_state,
+            proceed_from_hitl=proceed_from_hitl,
+        )
+
+    def launch_background(
+        self,
+        run_id: str,
+        extra_state: dict[str, Any] | None = None,
+        proceed_from_hitl: bool = False,
+    ) -> None:
+        """Launch run execution as an async background task (used by FastAPI endpoints)."""
+        existing = self._bg_tasks.get(run_id)
+        if existing and not existing.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                await self.execute_run(
+                    run_id,
+                    extra_state=extra_state,
+                    proceed_from_hitl=proceed_from_hitl,
+                )
+            except RunLockBusyError:
+                pass
+            except Exception as exc:
+                run = self.store.get_run(run_id)
+                if run and run.status == "RUNNING":
+                    self.store.update_run(
+                        run_id,
+                        status="FAILED",
+                        pause_context={"error": str(exc)},
+                    )
+
+        self._bg_tasks[run_id] = asyncio.create_task(_runner())
+
+    def list_runs(self, project_id: str | None = None) -> list[RunSnapshot]:
+        runs = self.store.list_runs(project_id=project_id)
+        return [self.get_status(r.run_id) for r in runs]
+
+    def get_status(self, run_id: str) -> RunSnapshot:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        engine = self._engine_for_run(run)
+        lock_insp = inspect_run_lock(engine.run_lock_file(run.run_slug), self.store, run_id)
+        steps = self.store.list_steps(run_id)
+        invs = self.store.list_invocations(run_id)
+
+        cost = CostSummaryDTO(
+            total_duration_ms=sum(int(i.get("duration_ms") or 0) for i in invs),
+            total_input_tokens=sum(int(i.get("input_tokens") or 0) for i in invs),
+            total_output_tokens=sum(int(i.get("output_tokens") or 0) for i in invs),
+            total_cost_usd=round(sum(float(i.get("cost_usd") or 0.0) for i in invs), 6),
+            invocation_count=len(invs),
+        )
+
+        # Report validity double-check (TD §7.3)
+        report_valid: bool | None = None
+        report_detail: str | None = None
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        if run.verified_commit_sha and integ_dir.exists():
+            report_valid, report_detail = check_report_validity(
+                engine.git, integ_dir, run.run_slug, run.verified_commit_sha
+            )
+
+        # List existing artifact relative paths (inside .agentforge/runs/<run-slug>/)
+        art_files: list[str] = []
+        run_art_root = integ_dir / ".agentforge" / "runs" / run.run_slug
+        if run_art_root.is_dir():
+            for p in sorted(run_art_root.rglob("*")):
+                if p.is_file():
+                    art_files.append(p.relative_to(run_art_root).as_posix())
+
+        return RunSnapshot(
+            run_id=run.run_id,
+            project_id=run.project_id,
+            run_slug=run.run_slug,
+            entry_mode=run.entry_mode,
+            hitl_mode=run.hitl_mode,
+            status=run.status,
+            pause_reason=run.pause_reason,
+            pause_context=run.pause_context,
+            current_cycle=run.current_cycle,
+            current_stage=run.current_stage,
+            current_step=run.current_step,
+            orig_branch=run.orig_branch,
+            base_commit_sha=run.base_commit_sha,
+            integration_branch=run.integration_branch,
+            submitted_commit_sha=run.submitted_commit_sha,
+            verified_commit_sha=run.verified_commit_sha,
+            cross_stage_rollbacks=run.cross_stage_rollbacks,
+            cancel_requested_at=run.cancel_requested_at,
+            created_at=run.created_at,
+            updated_at=run.updated_at,
+            lock=LockStatusDTO(
+                locked=lock_insp.locked,
+                owner_pid=lock_insp.owner_pid,
+                possibly_stuck=lock_insp.possibly_stuck,
+                heartbeat_age_sec=lock_insp.heartbeat_age_sec,
+            ),
+            steps=steps,
+            invocations=invs,
+            cost=cost,
+            report_valid=report_valid,
+            report_validity_detail=report_detail,
+            artifacts_list=art_files,
+        )
+
+    # -- Artifacts Read / Safe Draft Edit (TD §8.1) --
+    def _resolve_artifact_path(self, run: RunRecord, rel_path: str) -> tuple[Path, Path, str]:
+        engine = self._engine_for_run(run)
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        base_dir = (integ_dir / ".agentforge" / "runs" / run.run_slug).resolve()
+
+        # Normalize either "spec/prd.md" or ".agentforge/runs/<slug>/spec/prd.md"
+        prefix = f".agentforge/runs/{run.run_slug}/"
+        clean_rel = rel_path[len(prefix) :] if rel_path.startswith(prefix) else rel_path.lstrip("/")
+        candidate = (base_dir / clean_rel).resolve()
+        try:
+            candidate.relative_to(base_dir)
+        except ValueError as exc:
+            raise ArtifactPathError(f"Path traversal rejected: '{rel_path}'") from exc
+        return base_dir, candidate, clean_rel
+
+    def _is_editable_draft(self, run: RunRecord, clean_rel: str) -> bool:
+        if run.status != "PAUSED_HITL":
+            return False
+        drafts = run.pause_context.get("draft_paths") or []
+        prefix = f".agentforge/runs/{run.run_slug}/"
+        norm_drafts = {d[len(prefix) :] if d.startswith(prefix) else d for d in drafts}
+        return clean_rel in norm_drafts
+
+    def get_artifact(self, run_id: str, rel_path: str) -> ArtifactContentResponse:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        _, target, clean_rel = self._resolve_artifact_path(run, rel_path)
+        if not target.is_file():
+            raise FileNotFoundError(f"Artifact not found: {clean_rel}")
+        return ArtifactContentResponse(
+            run_id=run_id,
+            rel_path=clean_rel,
+            content=target.read_text(encoding="utf-8"),
+            editable=self._is_editable_draft(run, clean_rel),
+        )
+
+    def put_artifact(self, run_id: str, rel_path: str, content: str) -> ArtifactContentResponse:
+        """Edit a pending HITL draft artifact with path-traversal protection and immediate validation."""
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        _, target, clean_rel = self._resolve_artifact_path(run, rel_path)
+        if not self._is_editable_draft(run, clean_rel):
+            raise ArtifactPathError(
+                f"Artifact '{clean_rel}' is not an editable draft in current status '{run.status}'."
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+        # Immediate validation according to artifact type
+        val_errors = self._validate_draft(run, clean_rel, content)
+        return ArtifactContentResponse(
+            run_id=run_id,
+            rel_path=clean_rel,
+            content=content,
+            editable=True,
+            validation_errors=val_errors,
+        )
+
+    def _validate_draft(self, run: RunRecord, clean_rel: str, content: str) -> list[str]:
+        engine = self._engine_for_run(run)
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        artifacts = ArtifactManager(integ_dir, run.run_slug)
+
+        if clean_rel == "spec/prd.md":
+            return validate_prd_markdown(content).errors
+        if clean_rel == "spec/td.md":
+            req_acs: list[str] = []
+            if artifacts.abs_path("spec", "prd.md").is_file():
+                req_acs = [a.id for a in validate_prd_markdown(artifacts.read_text("spec", "prd.md")).acs if a.required]
+            return validate_td_markdown(content, required_acs=req_acs).errors
+        if clean_rel == "impl/tasks.yaml":
+            try:
+                raw = yaml.safe_load(content)
+                dag = TaskDAGArtifact.model_validate(raw)
+            except Exception as exc:
+                return [f"Schema error: {exc}"]
+            req_acs = []
+            require_tasks_acs = run.entry_mode in ("lite", "manual")
+            if artifacts.abs_path("spec", "spec-bundle.yaml").is_file():
+                sb = artifacts.read_yaml("spec", "spec-bundle.yaml", SpecBundleArtifact)
+                req_acs = sb.required_acs
+                require_tasks_acs = sb.ac_source == "tasks.yaml"
+            return run_plan_gate(dag, required_acs=req_acs, require_tasks_acs=require_tasks_acs).errors
+        return []
+
+    # -- HITL Actions: Clarify, Approve, Reject, Waive --
+    def submit_clarify(self, run_id: str, submission: ClarifySubmission) -> DecisionsArtifact:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        engine = self._engine_for_run(run)
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        artifacts = ArtifactManager(integ_dir, run.run_slug)
+
+        q_map: dict[str, str] = {}
+        if artifacts.abs_path("spec", "questions.yaml").is_file():
+            q_art = artifacts.read_yaml("spec", "questions.yaml", QuestionsArtifact)
+            q_map = {q.id: q.question for q in q_art.questions}
+
+        entries = [
+            DecisionEntry(
+                question_id=a.question_id,
+                question=q_map.get(a.question_id, a.question_id),
+                selected_option=a.selected_option,
+                rationale=a.rationale,
+                auto_selected=False,
+            )
+            for a in submission.answers
+        ]
+        decisions = DecisionsArtifact(
+            header=ArtifactHeader(
+                artifact_id="REQ-DECISIONS",
+                artifact_type="decisions",
+                run_id=run_id,
+                stage="stage1",
+                status="frozen",
+                producer="user:hitl",
+            ),
+            decisions=entries,
+        )
+        artifacts.write_yaml("spec", "decisions.yaml", decisions)
+        return decisions
+
+    async def approve(self, run_id: str, background: bool = False) -> ControlResult:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if run.status != "PAUSED_HITL":
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message="Run is not in PAUSED_HITL state.")
+
+        kind = run.pause_context.get("kind", "")
+        extra: dict[str, Any] = {}
+        if kind == "approve_prd":
+            extra["prd_approved"] = True
+        elif kind == "approve_td":
+            extra["td_approved"] = True
+        elif kind == "approve_plan":
+            extra["plan_approved"] = True
+        elif kind == "approve_final":
+            extra["final_approved"] = True
+
+        if background:
+            self.launch_background(run_id, extra_state=extra, proceed_from_hitl=True)
+            return ControlResult(ok=True, run_id=run_id, status="RUNNING", message="Approved; resuming pipeline.")
+
+        updated = await self.execute_run(run_id, extra_state=extra, proceed_from_hitl=True)
+        errs = updated.pause_context.get("validation_errors", []) if updated.status == "PAUSED_HITL" else []
+        return ControlResult(
+            ok=len(errs) == 0,
+            run_id=run_id,
+            status=updated.status,
+            message=updated.pause_context.get("message", f"Run status: {updated.status}"),
+            validation_errors=errs,
+        )
+
+    async def reject(self, run_id: str, feedback: str, background: bool = False) -> ControlResult:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if run.status != "PAUSED_HITL":
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message="Run is not in PAUSED_HITL state.")
+
+        kind = run.pause_context.get("kind", "")
+        extra: dict[str, Any] = {}
+        if kind == "approve_prd":
+            extra["prd_reject_feedback"] = feedback or "Please revise the PRD."
+        elif kind == "approve_td":
+            extra["td_reject_feedback"] = feedback or "Please revise the TD."
+        elif kind == "approve_plan":
+            extra["plan_reject_feedback"] = feedback or "Please revise the Task DAG plan."
+        else:
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
+
+        if background:
+            self.launch_background(run_id, extra_state=extra, proceed_from_hitl=True)
+            return ControlResult(ok=True, run_id=run_id, status="RUNNING", message="Rejected with feedback; revising.")
+
+        updated = await self.execute_run(run_id, extra_state=extra, proceed_from_hitl=True)
+        return ControlResult(ok=True, run_id=run_id, status=updated.status, message=f"Run status: {updated.status}")
+
+    async def resume(self, run_id: str, background: bool = False) -> ControlResult:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        engine = self._engine_for_run(run)
+        # Pre-check lock non-destructively so background mode reports RunLockBusyError cleanly
+        insp = inspect_run_lock(engine.run_lock_file(run.run_slug), self.store, run_id)
+        if insp.locked:
+            raise RunLockBusyError(run_id=run_id, owner_pid=insp.owner_pid, possibly_stuck=insp.possibly_stuck)
+
+        if background:
+            self.launch_background(run_id)
+            return ControlResult(ok=True, run_id=run_id, status="RUNNING", message="Resuming run in background.")
+
+        updated = await self.execute_run(run_id)
+        return ControlResult(
+            ok=True,
+            run_id=run_id,
+            status=updated.status,
+            message=updated.pause_context.get("reconcile_message") or updated.pause_context.get("message") or updated.status,
+        )
+
+    async def request_cancel(self, run_id: str) -> ControlResult:
+        """Cooperative cancel (TD §6.2): NEVER grabs run.lock while live executor holds it!
+        If the original executor is dead (non-blocking flock succeeds), safely verifies PIDs & dir occupancy.
+        """
+        run = self.store.request_cancel(run_id)
+        engine = self._engine_for_run(run)
+        event_log = EventLog(engine.event_log_path(run.run_slug), run_id=run_id)
+        event_log.append("run.cancel_requested", payload={"run_id": run_id})
+
+        lock = RunLock(
+            lock_file=engine.run_lock_file(run.run_slug),
+            store=self.store,
+            run_id=run_id,
+            surface=self.surface,
+        )
+        try:
+            lock.acquire()
+        except RunLockBusyError:
+            # Original executor is alive and will observe cancel_requested_at within 0.5s!
+            self.store.update_run(run_id, status="CANCELING")
+            return ControlResult(
+                ok=True,
+                run_id=run_id,
+                status="CANCELING",
+                message="Cancellation requested; active executor is shutting down and confirming cleanup.",
+            )
+
+        # Original executor is not running: perform safe residual cleanup & confirmation ourselves
+        try:
+            updated = await engine._finalize_cancel(run, lock, event_log)
+            return ControlResult(
+                ok=True,
+                run_id=run_id,
+                status=updated.status,
+                message=updated.pause_context.get("message", updated.status),
+            )
+        finally:
+            lock.release(keep_record_if_residual=True)
+
+    def get_diff(self, run_id: str) -> DiffSnapshot:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        engine = self._engine_for_run(run)
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        head_sha = engine.git.get_head_sha(integ_dir)
+        files = engine.git.changed_files(run.base_commit_sha, head_sha, integ_dir)
+        diff = engine.git.unified_diff(run.base_commit_sha, head_sha, integ_dir)
+        return DiffSnapshot(
+            run_id=run_id,
+            base_commit_sha=run.base_commit_sha,
+            head_sha=head_sha,
+            changed_files=files,
+            unified_diff=diff,
+        )
+
+    def waive_finding(self, run_id: str, finding_id: str, reason: str) -> ControlResult:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if run.hitl_mode != "standard":
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="Waiving findings is only permitted in standard HITL mode (not auto mode).",
+            )
+        engine = self._engine_for_run(run)
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        artifacts = ArtifactManager(integ_dir, run.run_slug)
+        if not artifacts.abs_path("verify", "findings.yaml").is_file():
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message="findings.yaml does not exist yet.")
+        f_art = artifacts.read_yaml("verify", "findings.yaml", FindingsArtifact)
+        target = next((f for f in f_art.findings if f.id == finding_id), None)
+        if target is None:
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Finding '{finding_id}' not found.")
+        if target.severity != "Major":
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message=f"Only Major findings can be waived; '{finding_id}' is {target.severity}.",
+            )
+        target.status = "waived"
+        target.waiver_reason = reason
+        artifacts.write_yaml("verify", "findings.yaml", f_art)
+        artifacts.write_text("verify", "code-review-report.md", artifacts.render_code_review_md(f_art))
+        EventLog(engine.event_log_path(run.run_slug), run_id=run_id).append(
+            "finding.waived",
+            payload={"finding_id": finding_id, "waiver_reason": reason},
+        )
+        return ControlResult(ok=True, run_id=run_id, status=run.status, message=f"Finding {finding_id} waived.")
+
+    async def clean_worktrees(self, run_id: str | None = None) -> list[str]:
+        """Re-check residual processes/occupancy and clean up safe temporary worktrees."""
+        runs = [self.store.get_run(run_id)] if run_id else self.store.list_runs()
+        cleaned: list[str] = []
+        for r in runs:
+            if r is None:
+                continue
+            if r.status == "CANCEL_PENDING_CLEANUP":
+                res = await self.request_cancel(r.run_id)
+                if res.status == "CANCELED":
+                    cleaned.append(f"{r.run_slug}: cleaned and marked CANCELED")
+            elif r.status in ("CANCELED", "COMPLETED", "FAILED"):
+                engine = self._engine_for_run(r)
+                wt_base = engine.git.worktrees_base(r.run_slug)
+                if wt_base.is_dir():
+                    for child in wt_base.iterdir():
+                        if child.name == "integration":
+                            continue
+                        if engine.git.remove_worktree(child, check_occupancy=True):
+                            cleaned.append(f"{r.run_slug}/{child.name}")
+        return cleaned

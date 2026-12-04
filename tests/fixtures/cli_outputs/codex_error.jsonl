@@ -1,0 +1,2 @@
+{"type":"thread.started","thread_id":"thr_codex_err"}
+{"type":"turn.failed","error":{"message":"Rate limit exceeded (429)"}}

@@ -1,0 +1,119 @@
+"""Control-plane DTOs (strictly logical identifiers, zero host absolute paths)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from agentforge.adapters.base import CapabilityMatrix
+from agentforge.kernel.store import StepStateRecord
+
+
+class RunRequest(BaseModel):
+    project_id: str
+    entry_mode: Literal["standard", "lite", "manual", "design", "verify"] = "standard"
+    hitl_mode: Literal["standard", "auto"] | None = None
+    requirement_text: str = ""
+    manual_spec_text: str = ""
+    base_ref: str | None = None
+    skip_plan_approval: bool = False
+    include_stage3: bool = True
+    slug_hint: str | None = None
+
+
+class ClarifyAnswer(BaseModel):
+    question_id: str
+    selected_option: str
+    rationale: str = ""
+
+
+class ClarifySubmission(BaseModel):
+    answers: list[ClarifyAnswer] = Field(default_factory=list)
+
+
+class RejectRequest(BaseModel):
+    feedback: str = ""
+
+
+class WaiveFindingRequest(BaseModel):
+    waiver_reason: str
+
+
+class LockStatusDTO(BaseModel):
+    locked: bool
+    owner_pid: int | None = None
+    possibly_stuck: bool = False
+    heartbeat_age_sec: float | None = None
+
+
+class CostSummaryDTO(BaseModel):
+    total_duration_ms: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_cost_usd: float = 0.0
+    invocation_count: int = 0
+
+
+class RunSnapshot(BaseModel):
+    run_id: str
+    project_id: str
+    run_slug: str
+    entry_mode: str
+    hitl_mode: str
+    status: str
+    pause_reason: str | None = None
+    pause_context: dict[str, Any] = Field(default_factory=dict)
+    current_cycle: int
+    current_stage: str
+    current_step: str
+    orig_branch: str
+    base_commit_sha: str
+    integration_branch: str
+    submitted_commit_sha: str | None = None
+    verified_commit_sha: str | None = None
+    cross_stage_rollbacks: int = 0
+    cancel_requested_at: str | None = None
+    created_at: str
+    updated_at: str
+    lock: LockStatusDTO
+    steps: list[StepStateRecord] = Field(default_factory=list)
+    invocations: list[dict[str, Any]] = Field(default_factory=list)
+    cost: CostSummaryDTO = Field(default_factory=CostSummaryDTO)
+    report_valid: bool | None = None
+    report_validity_detail: str | None = None
+    artifacts_list: list[str] = Field(default_factory=list)
+
+
+class DoctorSnapshot(BaseModel):
+    project_id: str
+    project_name: str
+    git_ok: bool
+    git_detail: str
+    orig_branch: str | None = None
+    head_sha: str | None = None
+    adapters: list[CapabilityMatrix] = Field(default_factory=list)
+
+
+class DiffSnapshot(BaseModel):
+    run_id: str
+    base_commit_sha: str
+    head_sha: str
+    changed_files: list[str] = Field(default_factory=list)
+    unified_diff: str = ""
+
+
+class ArtifactContentResponse(BaseModel):
+    run_id: str
+    rel_path: str
+    content: str
+    editable: bool = False
+    validation_errors: list[str] = Field(default_factory=list)
+
+
+class ControlResult(BaseModel):
+    ok: bool
+    run_id: str
+    status: str
+    message: str = ""
+    validation_errors: list[str] = Field(default_factory=list)

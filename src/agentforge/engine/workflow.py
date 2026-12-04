@@ -1,0 +1,335 @@
+"""WorkflowEngine: state machine driving Stage 1 -> Stage 2 -> Stage 3, rollbacks, circuit breaking, and resume."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from agentforge.adapters.base import AgentAdapter
+from agentforge.adapters.runner import InvocationRunner, get_adapter
+from agentforge.config.loader import load_config
+from agentforge.config.schema import AgentForgeConfig
+from agentforge.kernel.artifacts import ArtifactManager
+from agentforge.kernel.command_runner import CommandRunner
+from agentforge.kernel.git_manager import GitManager
+from agentforge.kernel.lock import RunLock
+from agentforge.kernel.reconciler import Reconciler
+from agentforge.kernel.store import EventLog, RunRecord, StateStore
+from agentforge.stages.prompts import CrossStageRollbackSignal, StageContext, StagePauseSignal
+from agentforge.stages.stage1 import run_stage1
+from agentforge.stages.stage2 import run_stage2
+from agentforge.stages.stage3 import run_stage3
+
+
+class WorkflowEngine:
+    """Executes or resumes a single WorkflowRun under an exclusive POSIX RunLock."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        store: StateStore,
+        config: AgentForgeConfig | None = None,
+        adapter_factory: Callable[[str], AgentAdapter] = get_adapter,
+        surface: str = "cli",
+        post_merge_commit_hook: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.repo_root = repo_root.resolve()
+        self.store = store
+        self.config = config or load_config(self.repo_root)
+        self.git = GitManager(self.repo_root)
+        self.adapter_factory = adapter_factory
+        self.surface = surface
+        self.post_merge_commit_hook = post_merge_commit_hook
+
+    @property
+    def state_root(self) -> Path:
+        return self.repo_root / ".agentforge" / "state"
+
+    def run_state_dir(self, run_slug: str) -> Path:
+        return self.state_root / "runs" / run_slug
+
+    def run_lock_file(self, run_slug: str) -> Path:
+        return self.run_state_dir(run_slug) / "run.lock"
+
+    def event_log_path(self, run_slug: str) -> Path:
+        return self.run_state_dir(run_slug) / "events.jsonl"
+
+    def _meta_path(self, run_slug: str) -> Path:
+        return self.run_state_dir(run_slug) / "run_meta.json"
+
+    def save_run_meta(self, run_slug: str, meta: dict[str, Any]) -> None:
+        p = self._meta_path(run_slug)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def load_run_meta(self, run_slug: str) -> dict[str, Any]:
+        p = self._meta_path(run_slug)
+        if not p.is_file():
+            return {}
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    async def execute_run(
+        self,
+        run_id: str,
+        extra_state: dict[str, Any] | None = None,
+        proceed_from_hitl: bool = False,
+    ) -> RunRecord:
+        """Acquire exclusive RunLock, reconcile state, and drive the pipeline forward."""
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+
+        event_log = EventLog(self.event_log_path(run.run_slug), run_id=run_id)
+        lock = RunLock(
+            lock_file=self.run_lock_file(run.run_slug),
+            store=self.store,
+            run_id=run_id,
+            surface=self.surface,
+        )
+        residual = lock.acquire()
+        lock.start_heartbeat()
+
+        try:
+            # 1. Clean up any residual PGIDs left by a previously crashed executor (verifying PID start_time!)
+            if residual:
+                all_clean, still_active = await lock.cleanup_residual_pgids()
+                if not all_clean:
+                    msg = f"Residual processes still occupy worktrees: {[p.model_dump() for p in still_active]}"
+                    run = self.store.update_run(
+                        run_id,
+                        status="CANCEL_PENDING_CLEANUP",
+                        pause_reason="CANCEL_PENDING_CLEANUP",
+                        pause_context={"message": msg, "remaining_pgids": [p.model_dump() for p in still_active]},
+                    )
+                    event_log.append("run.cancel_pending_cleanup", payload={"remaining": [p.model_dump() for p in still_active]})
+                    return run
+
+            # 2. Handle pending cancel request before doing any work
+            run = self.store.get_run(run_id) or run
+            if run.cancel_requested_at is not None and run.status not in ("CANCELED", "COMPLETED"):
+                return await self._finalize_cancel(run, lock, event_log)
+
+            # 3. Run pause-reason-routed Reconciler (when resuming or non-INIT)
+            extra = dict(extra_state or {})
+            if run.status != "INIT" and not proceed_from_hitl:
+                reconciler = Reconciler(self.store, self.git, event_log=event_log)
+                rec_report = reconciler.reconcile(run)
+                if rec_report.action == "await_hitl_approval":
+                    return self.store.get_run(run_id) or run
+                if rec_report.action in (
+                    "pause_uncommitted_manual_edits",
+                    "pause_upstream_tampered",
+                    "pause_history_mismatch",
+                ):
+                    ctx_upd = dict(run.pause_context)
+                    ctx_upd["reconcile_message"] = rec_report.message
+                    run = self.store.update_run(run_id, pause_context=ctx_upd)
+                    return run
+                if rec_report.action == "reverify_manual_rescue":
+                    extra["is_manual_reverify"] = True
+                    extra["reverify_step_key"] = rec_report.reverify_step_key
+                elif rec_report.action == "reverify_conflict_resolved":
+                    extra["reverify_conflict_task_id"] = rec_report.conflict_task_id
+            elif proceed_from_hitl:
+                # Even on HITL approve/reject, still verify frozen upstream manifests are untouched
+                reconciler = Reconciler(self.store, self.git, event_log=event_log)
+                integ_dir = self.git.integration_dir(run.run_slug)
+                tampered = reconciler.verify_frozen_manifests(run, integ_dir)
+                if tampered:
+                    return self.store.update_run(
+                        run_id,
+                        status="ESCALATED",
+                        pause_reason="ESCALATED_OTHER",
+                        pause_context={"message": f"Frozen upstream artifacts tampered: {tampered}"},
+                    )
+
+            # 4. Transition to RUNNING
+            run = self.store.update_run(run_id, status="RUNNING", pause_reason=None)
+            integ_dir = self.git.integration_dir(run.run_slug)
+            if not integ_dir.exists():
+                self.git.create_integration_worktree(run.run_slug, run.base_commit_sha)
+
+            meta = self.load_run_meta(run.run_slug)
+            artifacts = ArtifactManager(integ_dir, run.run_slug)
+            runner = InvocationRunner(
+                store=self.store,
+                state_root=self.state_root,
+                run_slug=run.run_slug,
+                event_log=event_log,
+                run_lock=lock,
+            )
+            cmd_runner = CommandRunner(timeout_sec=self.config.guardrails.command_timeout_sec)
+
+            ctx = StageContext(
+                run=run,
+                repo_root=self.repo_root,
+                integration_dir=integ_dir,
+                config=self.config,
+                store=self.store,
+                git=self.git,
+                artifacts=artifacts,
+                runner=runner,
+                cmd_runner=cmd_runner,
+                event_log=event_log,
+                run_lock=lock,
+                adapter_factory=self.adapter_factory,
+                skip_plan_approval=bool(meta.get("skip_plan_approval", False)),
+                requirement_text=str(meta.get("requirement_text", "")),
+                manual_spec_text=str(meta.get("manual_spec_text", "")),
+                post_merge_commit_hook=self.post_merge_commit_hook,
+                extra_state=extra,
+            )
+
+            # 5. Drive stage loop with cross-stage rollback support
+            return await self._drive_stages(ctx, meta, lock, event_log)
+
+        finally:
+            lock.release(keep_record_if_residual=True)
+
+    async def _drive_stages(
+        self,
+        ctx: StageContext,
+        meta: dict[str, Any],
+        lock: RunLock,
+        event_log: EventLog,
+    ) -> RunRecord:
+        include_stage3 = bool(meta.get("include_stage3", True))
+        entry = ctx.run.entry_mode
+
+        # Determine ordered stages for this entry_mode
+        if entry == "design":
+            stages = ["stage1"]
+        elif entry == "verify":
+            stages = ["stage3"]
+        elif entry in ("lite", "manual"):
+            stages = ["stage2", "stage3"] if include_stage3 else ["stage2"]
+        else:
+            stages = ["stage1", "stage2", "stage3"]
+
+        # Resume from current_stage if already inside pipeline
+        if ctx.run.current_stage in stages:
+            idx = stages.index(ctx.run.current_stage)
+        else:
+            idx = 0
+
+        while idx < len(stages):
+            stage_name = stages[idx]
+            try:
+                if stage_name == "stage1":
+                    await run_stage1(ctx)
+                elif stage_name == "stage2":
+                    await run_stage2(ctx)
+                elif stage_name == "stage3":
+                    await run_stage3(ctx)
+                idx += 1
+            except CrossStageRollbackSignal as rb:
+                new_rollbacks = ctx.run.cross_stage_rollbacks + 1
+                if new_rollbacks > self.config.guardrails.max_cross_stage_rollbacks:
+                    ctx.run = self.store.update_run(
+                        ctx.run.run_id,
+                        status="ESCALATED",
+                        pause_reason="ESCALATED_CHECK_FAILED",
+                        pause_context={
+                            "message": f"Cross-stage rollback cap ({self.config.guardrails.max_cross_stage_rollbacks}) exceeded: {rb.reason}",
+                            "rollback_target": rb.target_stage,
+                        },
+                        paused_head_sha=self.git.get_head_sha(ctx.integration_dir),
+                    )
+                    event_log.append(
+                        "run.rollback_cap_exceeded",
+                        payload={"rollbacks": new_rollbacks, "reason": rb.reason},
+                    )
+                    return ctx.run
+
+                new_cycle = ctx.run.current_cycle + 1
+                ctx.run = self.store.update_run(
+                    ctx.run.run_id,
+                    current_cycle=new_cycle,
+                    current_stage=rb.target_stage,
+                    cross_stage_rollbacks=new_rollbacks,
+                )
+                event_log.append(
+                    "run.cross_stage_rollback",
+                    payload={
+                        "target_stage": rb.target_stage,
+                        "new_cycle": new_cycle,
+                        "rollbacks": new_rollbacks,
+                        "reason": rb.reason,
+                    },
+                )
+                if rb.target_stage in stages:
+                    idx = stages.index(rb.target_stage)
+                else:
+                    idx = 0
+            except StagePauseSignal as pause:
+                if pause.status in ("CANCELING", "CANCELED"):
+                    return await self._finalize_cancel(ctx.refresh_run(), lock, event_log)
+                return self.store.get_run(ctx.run.run_id) or ctx.run
+
+        # All stages finished!
+        final_run = self.store.update_run(
+            ctx.run.run_id,
+            status="COMPLETED",
+            pause_reason=None,
+            pause_context={},
+            current_step="completed",
+        )
+        event_log.append("run.completed", payload={"integration_branch": final_run.integration_branch})
+        return final_run
+
+    async def _finalize_cancel(
+        self,
+        run: RunRecord,
+        lock: RunLock,
+        event_log: EventLog,
+    ) -> RunRecord:
+        self.store.update_run(run.run_id, status="CANCELING")
+        all_clean, remaining = await lock.cleanup_residual_pgids()
+        if not all_clean:
+            msg = "任务已停止调度，进程清理待确认"
+            updated = self.store.update_run(
+                run.run_id,
+                status="CANCEL_PENDING_CLEANUP",
+                pause_reason="CANCEL_PENDING_CLEANUP",
+                pause_context={
+                    "message": msg,
+                    "remaining_pgids": [p.model_dump() for p in remaining],
+                },
+            )
+            event_log.append("run.cancel_pending_cleanup", payload={"message": msg, "remaining": [p.model_dump() for p in remaining]})
+            return updated
+
+        # Clean up temporary task/ro worktrees (preserve integration branch/worktree for inspection unless clean)
+        wt_base = self.git.worktrees_base(run.run_slug)
+        if wt_base.is_dir():
+            for child in wt_base.iterdir():
+                if child.name == "integration":
+                    continue
+                ok = self.git.remove_worktree(
+                    child,
+                    symlinks=self.config.project.worktree_bootstrap.symlinks,
+                    check_occupancy=True,
+                )
+                if not ok:
+                    msg = f"任务已停止调度，进程清理待确认（目录仍被进程占用：{child.name}）"
+                    updated = self.store.update_run(
+                        run.run_id,
+                        status="CANCEL_PENDING_CLEANUP",
+                        pause_reason="CANCEL_PENDING_CLEANUP",
+                        pause_context={"message": msg, "occupied_worktree": child.name},
+                    )
+                    event_log.append("run.cancel_pending_cleanup", payload={"message": msg, "occupied": child.name})
+                    return updated
+
+        updated = self.store.update_run(
+            run.run_id,
+            status="CANCELED",
+            pause_reason=None,
+            pause_context={"message": "Run canceled and cleaned up."},
+        )
+        event_log.append("run.canceled", payload={"run_id": run.run_id})
+        return updated
