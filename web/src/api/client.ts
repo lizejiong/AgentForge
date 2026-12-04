@@ -106,6 +106,55 @@ export interface ArtifactResponse {
   validation_errors: string[];
 }
 
+export interface QuestionOption {
+  key: string;
+  label: string;
+  description: string;
+}
+
+export interface ClarificationQuestion {
+  id: string;
+  question: string;
+  blocker: boolean;
+  recommended_option: string | null;
+  options: QuestionOption[];
+}
+
+export interface TaskDAGItem {
+  id: string;
+  title: string;
+  objective: string;
+  ac_refs: string[];
+  expected_files: string[];
+  depends_on: string[];
+  wave: number | null;
+}
+
+export interface TaskDAGResponse {
+  summary: string;
+  tasks: TaskDAGItem[];
+}
+
+export interface FindingItem {
+  id: string;
+  severity: "Blocker" | "Critical" | "Major" | "Minor";
+  file: string;
+  line: number | null;
+  title: string;
+  description: string;
+  suggestion: string;
+  root_cause: string;
+  status: "open" | "fixed" | "verified" | "waived";
+  waiver_reason: string | null;
+  fixed_in_commit: string | null;
+  verified_in_round: number | null;
+}
+
+export interface FindingsResponse {
+  summary: string;
+  findings: FindingItem[];
+}
+
 export interface SSEEvent {
   seq: number;
   ts: string;
@@ -167,6 +216,12 @@ export const api = {
       body: JSON.stringify({ content }),
     }),
   getDiff: (runId: string) => apiFetch<DiffSnapshot>(`/api/runs/${encodeURIComponent(runId)}/diff`),
+  getQuestions: (runId: string) =>
+    apiFetch<{ questions: ClarificationQuestion[] }>(`/api/runs/${encodeURIComponent(runId)}/questions`),
+  getTasksDag: (runId: string) =>
+    apiFetch<TaskDAGResponse>(`/api/runs/${encodeURIComponent(runId)}/tasks`),
+  getFindings: (runId: string) =>
+    apiFetch<FindingsResponse>(`/api/runs/${encodeURIComponent(runId)}/findings`),
   submitClarify: (runId: string, answers: { question_id: string; selected_option: string; rationale?: string }[]) =>
     apiFetch(`/api/runs/${encodeURIComponent(runId)}/clarify`, {
       method: "POST",

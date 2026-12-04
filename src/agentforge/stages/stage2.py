@@ -213,8 +213,17 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
     plan_feedback = ctx.extra_state.pop("plan_reject_feedback", "")
     adapter = ctx.get_agent("default")
 
-    # Generate tasks.yaml if not yet drafted OR if explicitly rejected with feedback
-    if not tasks_path.is_file() or plan_feedback:
+    # Generate tasks.yaml if not yet drafted, from an earlier cycle, OR explicitly rejected with feedback
+    stale_cycle_plan = False
+    if tasks_path.is_file():
+        try:
+            existing_dag = ctx.artifacts.read_yaml("impl", "tasks.yaml", TaskDAGArtifact)
+            if existing_dag.header.version < ctx.run.current_cycle:
+                stale_cycle_plan = True
+        except Exception:
+            pass
+
+    if not tasks_path.is_file() or stale_cycle_plan or plan_feedback:
         max_retries = ctx.config.guardrails.max_plan_gate_retries
         plan_step = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, "S2-Plan")
         plan_sid = plan_step.session_id if plan_step else None

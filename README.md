@@ -1,0 +1,162 @@
+# AgentForge
+
+**开源的、协议驱动的 AI 原生软件工程平台**
+
+AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **「外部 Coding Agent（Claude Code / Codex）+ 确定性工程内核（AgentForge Kernel）」** 的二元极简架构，把需求转化为经过门禁验证、实跑测试取证、全链路可追溯的交付分支。
+
+- 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` Frozen）
+- 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` Frozen）
+
+---
+
+## 核心特性
+
+1. **三阶段标准流水线 + 四种入口**：
+   - `af run`：完整三阶段（Stage 1 规格设计 → Stage 2 隔离实现 → Stage 3 质量验证）
+   - `af run --lite`：快车模式，跳过 PRD/TD，直接轻量澄清/规划 → 编码 → 验证
+   - `af implement --spec <方案.md>`：接入已有手写技术方案，直接进入 Stage 2（可选串联 Stage 3）
+   - `af verify [--base <ref>]`：对任意现有分支独立做 Code Review、补测试与实跑验证
+2. **全程不碰用户原分支**：所有改动都在专属集成分支 `af/<run-slug>` 与临时 Worktree 中完成；只读步骤使用无软链临时 detached Worktree，并在结束时执行双层事后核对。
+3. **波内先完先合 + 崩溃幂等恢复**：
+   - 同波次任务并行编码，单任务自检通过立即串行 Squash 合入集成分支；任一任务失败则保留同波已合入成果，阻断下一波与准出。
+   - 基于 POSIX 系统文件锁（`fcntl.flock`）防止双执行器并发写；按暂停原因分流的 `Reconciler` 保护审批草稿、未提交人工修改与冲突任务 Worktree；人工救火提交记为 `PENDING_REVERIFY` 强制复验原失败检查；崩溃窗口按 `run_id + pending_merge_id` 精确幂等对账。
+4. **实证准出与防假阳性门禁**：
+   - Plan Gate（拓扑判环 + 波次计算 + 必选 AC 覆盖 + 同波文件重叠检测）、Scope Guard、测试改动安检（兼容同目录测试如 `*_test.go`）、测试防退化（仅扫描测试文件 Diff）、Diff 新增行密钥扫描与全链路日志脱敏。
+   - 分层测试证据采集（显式配置 / `pytest` JUnit / `go test -json` / `vitest` / `jest` / `raw_output`）；当缺少结构化用例证据时确定性判定对应 AC 为 `Unverifiable` 并给出补配指引。
+5. **CLI + 单机本地 Web 控制台（`af ui`）互通**：
+   - 前端静态产物直接内嵌进 Python wheel，终端用户免装 Node.js；仅监听 `127.0.0.1`，带 `Origin` + `X-AF-Token` 防 CSRF；通过脱敏 `events.jsonl(seq)` 实现 CLI 与 Web 实时事件 100% 互通。
+
+---
+
+## 环境要求
+
+- **操作系统**：macOS 或 Linux（POSIX）
+- **Python**：3.12+
+- **Git**：系统 `git` CLI（目标仓库需为非空仓库，至少有 1 个初始提交）
+- **外部 Coding Agent（二选一或混用）**：已安装并登录的 `claude`（Claude Code CLI）或 `codex`（OpenAI Codex CLI）
+
+---
+
+## 安装
+
+### 方式一：通过 `uv` / `pipx` 安装（推荐）
+
+```bash
+# 从源码目录安装为全局 CLI（提供 agentforge 与短别名 af）
+uv tool install .
+# 或
+pipx install .
+```
+
+### 方式二：本地开发环境
+
+```bash
+uv venv
+uv pip install -e ".[dev]"
+```
+
+---
+
+## 快速开始
+
+在目标存量 Git 仓库根目录执行：
+
+```bash
+# 1. 初始化配置（自动探测 Python / JS(TS) / Go 的构建/测试命令并更新 .gitignore）
+af init
+
+# 2. 环境预检：检查 Git 健康度及 Claude Code / Codex 能力矩阵
+af doctor
+
+# 3. 发起任务
+af run "为订单模块新增退款接口与幂等校验"          # 完整三阶段（默认 standard HITL）
+af run --lite "修复结算金额四舍五入精度问题"        # 快车模式（跳过 PRD/TD）
+af run --lite --auto "修复空指针异常"               # 全自动模式
+af implement --spec ./my-design.md                 # 导入手写方案进入 Stage 2 → 3
+af verify --base main                              # 对当前分支独立审查与测试
+
+# 4. 审批、观测与恢复
+af status                  # 查看所有运行实例
+af review <run-id>         # 查看当前待审批草稿
+af approve <run-id>        # 批准离开当前门禁（离开前强制重跑全套校验）
+af reject <run-id> -m "请补充并发边界处理"
+af logs <run-id> -f        # 实时跟踪脱敏事件流
+af trace <run-id>          # 查看 AC → Task → Commit → 测试证据追溯矩阵
+af cost <run-id>           # 查看外部 Agent 调用明细、耗时与费用
+af resume <run-id>         # 中断或人工修复后幂等恢复
+af cancel <run-id>         # 跨进程协作取消
+af clean                   # 清理无占用的残留 Worktree
+
+# 5. 启动单机本地 Web 控制台（仅监听 127.0.0.1，免装 Node.js）
+af ui --port 8765
+```
+
+---
+
+## 配置说明（`.agentforge/config.yaml`）
+
+`af init` 会按仓库技术栈自动生成默认配置，你可以按需覆盖：
+
+```yaml
+schema_version: "0.1"
+
+agent:
+  default_agent: claude-code   # claude-code | codex
+  review_agent: codex          # 可选：用于 TD 验证、Code Review、复审、分诊与审计；不填则复用 default_agent 的独立会话
+
+guardrails:
+  hitl_mode: standard          # standard | auto
+  max_parallel_worktrees: 3
+  step_timeout_sec: 900
+  command_timeout_sec: 600
+  max_budget_usd: null
+
+project:
+  build: null
+  lint: ruff check .
+  test: pytest                 # 直接使用 pytest / go test ./... / npx vitest run / npx jest 时自动采集结构化用例证据
+  e2e: null
+  # 若使用 npm test / make test / 自定义脚本，建议显式指定结构化报告路径，避免因 raw_output 缺少用例证据导致必选 AC 标为 Unverifiable
+  test_report:
+    format: auto               # auto | junit | jest_json | go_json | raw_output
+    output_path: null          # 例如: reports/junit.xml
+  protected_paths:
+    - ".github/workflows/**"
+    - "package-lock.json"
+    - "pnpm-lock.yaml"
+    - "uv.lock"
+  test_file_patterns:
+    - "*_test.go"
+    - "*.test.*"
+    - "*.spec.*"
+    - "test_*.py"
+    - "*_test.py"
+    - "tests/**"
+    - "__tests__/**"
+  worktree_bootstrap:
+    symlinks: [".venv"]        # 仅挂载到读写任务 Worktree；只读临时 Worktree 严禁挂载可写软链
+    copies: []
+    env_files: []
+    commands: []
+```
+
+---
+
+## 开发与测试
+
+```bash
+# 1. 代码风格检查
+.venv/bin/ruff check src tests
+
+# 2. 运行确定性内核单测、适配器离线回放与真实 Git 集成测试
+.venv/bin/pytest -m "not live" -v
+
+# 3. 本机真实 CLI 必测两项（需本机已安装并登录 claude / codex）
+.venv/bin/pytest -m live -v
+
+# 4. 重新构建内嵌 Web 前端（输出至 src/agentforge/ui_dist/）
+cd web && pnpm install && pnpm build
+
+# 5. 构建分发 wheel 包
+uv build --wheel
+```

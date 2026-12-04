@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api, RunSnapshot, SSEEvent } from "../api/client";
+import { api, RunSnapshot, SSEEvent, TaskDAGItem } from "../api/client";
 
 interface Props {
   run: RunSnapshot | null;
@@ -8,6 +8,7 @@ interface Props {
 
 export const PipelinePage: React.FC<Props> = ({ run, onRefresh }) => {
   const [events, setEvents] = useState<SSEEvent[]>([]);
+  const [tasks, setTasks] = useState<TaskDAGItem[]>([]);
   const [logsOpen, setLogsOpen] = useState(true);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
@@ -20,9 +21,33 @@ export const PipelinePage: React.FC<Props> = ({ run, onRefresh }) => {
     return () => es.close();
   }, [run?.run_id]);
 
+  useEffect(() => {
+    if (!run) return;
+    api
+      .getTasksDag(run.run_id)
+      .then((res) => setTasks(res.tasks))
+      .catch(() => setTasks([]));
+  }, [run?.run_id, run?.updated_at]);
+
   if (!run) return <div className="card">请先在总览页选择一个 Run。</div>;
 
   const stages = ["stage1", "stage2", "stage3"];
+
+  // Group tasks by wave number
+  const waveMap = new Map<number, TaskDAGItem[]>();
+  for (const t of tasks) {
+    const w = t.wave ?? 1;
+    if (!waveMap.has(w)) waveMap.set(w, []);
+    waveMap.get(w)!.push(t);
+  }
+  const sortedWaves = Array.from(waveMap.entries()).sort((a, b) => a[0] - b[0]);
+
+  const stepStatusMap = new Map<string, { status: string; commit: string | null }>();
+  for (const s of run.steps) {
+    if (s.cycle === run.current_cycle) {
+      stepStatusMap.set(s.step_key, { status: s.status, commit: s.commit_sha });
+    }
+  }
 
   const doCancel = async () => {
     try {
@@ -67,7 +92,7 @@ export const PipelinePage: React.FC<Props> = ({ run, onRefresh }) => {
       )}
 
       <div className="card">
-        <h3>三阶段进度（Cycle {run.current_cycle} | Rollbacks: {run.cross_stage_rollbacks}）</h3>
+        <h3>三阶段进度（Cycle {run.current_cycle} | 跨阶段回退: {run.cross_stage_rollbacks}）</h3>
         <div className="row">
           {stages.map((st) => (
             <span
@@ -81,16 +106,59 @@ export const PipelinePage: React.FC<Props> = ({ run, onRefresh }) => {
         </div>
       </div>
 
+      {sortedWaves.length > 0 && (
+        <div className="card">
+          <h3>波次 Task DAG 视图（波内先完先合，失败阻断下一波）</h3>
+          <div className="wave-board">
+            {sortedWaves.map(([waveNum, waveTasks]) => (
+              <div key={waveNum} className="wave-col">
+                <strong>Wave {waveNum}</strong>
+                {waveTasks.map((t) => {
+                  const st = stepStatusMap.get(`S2-Task:${t.id}`);
+                  const statusStr = st?.status ?? "PENDING";
+                  const badgeCls =
+                    statusStr === "COMPLETED" ? "ok" : statusStr === "FAILED" ? "err" : "warn";
+                  return (
+                    <div key={t.id} className="task-card">
+                      <div className="row" style={{ justifyContent: "space-between" }}>
+                        <strong><code>{t.id}</code></strong>
+                        <span className={`badge ${badgeCls}`}>{statusStr}</span>
+                      </div>
+                      <div style={{ marginTop: 4 }}>{t.title}</div>
+                      {t.depends_on.length > 0 && (
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                          依赖: {t.depends_on.join(", ")}
+                        </div>
+                      )}
+                      {t.expected_files.length > 0 && (
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                          文件: {t.expected_files.join(", ")}
+                        </div>
+                      )}
+                      {st?.commit && (
+                        <div style={{ fontSize: 11, color: "#86efac", marginTop: 2 }}>
+                          Commit: <code>{st.commit.slice(0, 8)}</code>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="card">
-        <h3>步骤与波次任务状态（门禁验收状态）</h3>
+        <h3>步骤与门禁状态明细</h3>
         <table>
           <thead>
             <tr>
-              <th>Cycle</th>
-              <th>Stage</th>
-              <th>Step / Task</th>
-              <th>Gate Status</th>
-              <th>Attempt</th>
+              <th>周期</th>
+              <th>阶段</th>
+              <th>步骤 / 任务</th>
+              <th>门禁状态</th>
+              <th>尝试次数</th>
               <th>Commit</th>
             </tr>
           </thead>
@@ -124,11 +192,11 @@ export const PipelinePage: React.FC<Props> = ({ run, onRefresh }) => {
           <thead>
             <tr>
               <th>Invocation ID</th>
-              <th>Step</th>
+              <th>步骤</th>
               <th>CLI</th>
-              <th>Mode</th>
-              <th>Exit Reason</th>
-              <th>Duration(ms)</th>
+              <th>模式</th>
+              <th>进程退出原因</th>
+              <th>耗时(ms)</th>
             </tr>
           </thead>
           <tbody>

@@ -252,6 +252,10 @@ class WorkflowEngine:
                     current_stage=rb.target_stage,
                     cross_stage_rollbacks=new_rollbacks,
                 )
+                if rb.target_stage == "stage1":
+                    ctx.extra_state["td_reject_feedback"] = f"跨阶段回退原因：{rb.reason}"
+                elif rb.target_stage == "stage2":
+                    ctx.extra_state["plan_reject_feedback"] = f"跨阶段回退原因：{rb.reason}"
                 event_log.append(
                     "run.cross_stage_rollback",
                     payload={

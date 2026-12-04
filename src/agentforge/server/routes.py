@@ -124,6 +124,51 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @router.get("/runs/{run_id}/questions")
+    def get_questions(run_id: str):
+        import yaml
+
+        from agentforge.contracts.spec import QuestionsArtifact
+
+        try:
+            art = controller.get_artifact(run_id, "spec/questions.yaml")
+            parsed = QuestionsArtifact.model_validate(yaml.safe_load(art.content))
+            return parsed.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError:
+            return {"questions": []}
+
+    @router.get("/runs/{run_id}/tasks")
+    def get_tasks_dag(run_id: str):
+        import yaml
+
+        from agentforge.contracts.impl import TaskDAGArtifact
+
+        try:
+            art = controller.get_artifact(run_id, "impl/tasks.yaml")
+            parsed = TaskDAGArtifact.model_validate(yaml.safe_load(art.content))
+            return parsed.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError:
+            return {"summary": "", "acceptance_criteria": [], "tasks": []}
+
+    @router.get("/runs/{run_id}/findings")
+    def get_findings(run_id: str):
+        import yaml
+
+        from agentforge.contracts.verify import FindingsArtifact
+
+        try:
+            art = controller.get_artifact(run_id, "verify/findings.yaml")
+            parsed = FindingsArtifact.model_validate(yaml.safe_load(art.content))
+            return parsed.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError:
+            return {"summary": "", "findings": []}
+
     @router.post("/runs/{run_id}/findings/{fnd_id}/waive")
     def waive_finding(run_id: str, fnd_id: str, body: WaiveFindingRequest):
         try:
