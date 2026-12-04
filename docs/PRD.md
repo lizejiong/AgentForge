@@ -4,7 +4,7 @@
 | --- | --- |
 | **文档编号** | `PRD-AF-001` |
 | **产品名称** | **AgentForge** |
-| **版本** | `v1.2.0` |
+| **版本** | `v1.2.1` |
 | **状态** | 定稿候选（Ready for TD） |
 | **产品定位** | 开源的、协议驱动的 AI 原生软件工程平台 |
 | **核心架构范式** | **全量非原生 Agent（外部 Coding Agent）+ 确定性工程引擎（AgentForge Kernel）** |
@@ -16,6 +16,7 @@
 | --- | --- |
 | `v1.1.0` | 对齐三阶段细化主链路；全量非原生 Agent + 确定性引擎；会话边界规范。 |
 | `v1.2.0` | 吸收独立评审意见：逐波次合并到专属集成分支；只读节点使用临时用后即焚 Worktree；补齐 Stage 3 闭环（局部复审、测试失败分诊、轻量 Scope Guard）；明确回退时的 Git 规则；`--lite` 直接跳过 Stage 1；增加 Worktree 依赖引导；合并 Mock 与轻量测试；V1 聚焦 Claude Code + Codex；`iterate` 不在 V1 范围内；去掉 AI 双写与文件内校验码；明确人工修改产物的约定。 |
+| `v1.2.1` | 吸收二轮评审意见：区分送验提交与最终受验提交（归档报告提交不触发循环重验）；明确 Git 合并与 Checkpoint 落盘崩溃窗口的幂等恢复验收；收紧 V1 只读隔离边界与事后核对；准出报告明确说明“这次查了什么”并按入口区分结论和追溯口径；测试写入安检改为按测试文件模式匹配兼容同目录测试；随分支交付自包含最小测试证据。 |
 
 ---
 
@@ -173,16 +174,16 @@ flowchart TD
 - 从 Stage 2/3 回退到 Stage 1：在集成分支上修订 `spec/*` 并重新冻结，然后基于集成分支当前代码重新规划**补充任务**。
 - `.agentforge/runs/<run-slug>/spec/*` 对 Stage 2 和 Stage 3 的所有 Agent 都是**只读受保护路径**，只有 Kernel 能提交。
 
-### 3.4 只读步骤的物理隔离
+### 3.4 只读步骤的物理隔离与边界
 
 只读步骤包括：构建需求上下文、起草 PRD、生成 TD、验证 TD、设计任务计划、Code Review、复审、测试失败分诊、审计。这些步骤统一按下面的方式执行：
 
-1. 引擎从集成分支 HEAD 开一个**临时 detached Worktree**，作为外部 Agent 的工作目录；
-2. 同时传入外部 CLI 原生的只读或限权参数（具体参数在 TD 阶段确定），并且**不透传任何带写操作的 MCP 工具**；
-3. Agent 的产物写入引擎指定的输出目录（不在业务代码树内），由引擎校验后提交到集成分支；
-4. 步骤结束后**直接删除这个临时 Worktree**。即使 Agent 越权改了副本，用户的工作目录和集成分支也完全不受影响。
+1. **启动前权限预检**：引擎启动只读步骤前，先核验外部 Agent 适配器能否落实只读 / 限权参数（具体参数在 TD 阶段确定），并且**不透传任何带写操作的 MCP 工具**；如果当前 CLI 版本能力不足，**直接阻断暂停，不静默降级为读写模式**；
+2. **临时 detached Worktree（不挂可写依赖软链）**：从集成分支 HEAD 开一个临时 detached Worktree 作为工作目录；只读步骤不做可写依赖软链（避免通过软链反向污染主目录的 `node_modules`、`.venv` 等共享依赖）；
+3. **产物独立输出**：Agent 的产物写入引擎指定的输出目录（不在业务代码树内），由引擎校验后提交到集成分支；
+4. **用后即删 + 事后核对**：步骤结束后删除临时 Worktree，并立即核对**用户主工作目录状态、原分支引用与集成分支 HEAD 未发生意外变更**；一旦检测到异常变动，立即暂停并提示人工排查。
 
-> V1 的信任边界：本地运行时依靠 Worktree 物理隔离、CLI 限权参数和操作系统用户权限，不提供进程级沙箱；容器级强隔离在 V2 提供。
+> **V1 的适用前提与信任边界**：V1 面向**受信任的本地仓库和官方 Agent CLI**，上述机制用于防止 AI 误改业务代码（能阻止对检出副本的写入影响集成分支，并检测原工作目录与受保护分支引用的意外变动），不提供进程级强沙箱（临时 Worktree 仍与主仓库共享 `.git/` 元数据）；容器级强隔离在 V2 提供。
 
 ### 3.5 会话边界与复用策略
 
@@ -215,6 +216,7 @@ flowchart TD
 - **外部 Agent 运行中途被强行中断**（Ctrl+C、断网、进程崩溃、超时）：适配器在流式输出中尽早采集并落盘 `session_id`；`resume` 时对停留在 `RUNNING` 状态的节点分级处理：
   - **只读步骤**（文档、规划、Review、分诊等）：如果已拿到有效 `session_id` 且续聊成功，则继续补完产物；否则直接新开会话重跑该步骤。
   - **写代码步骤**（Task 临时 Worktree）：直接删除未合并的半截临时 Worktree，基于集成分支最新 HEAD 重新开干净的 Worktree，新开会话重跑该单个 Task（同波次已完成并合并的其他 Task 不重跑）。
+- **合并与落盘之间的崩溃窗口（幂等验收要求）**：如果某个任务已经合入集成分支，但引擎在写入 Checkpoint 之前强制退出，随后**连续执行两次 `resume`** 必须保证幂等——只保留一次合并、不再调用 Agent 重跑该任务、尚未完成的后续门禁仍会照常执行。如果 Git 历史与状态记录无法核对（例如分支被手工改写），不得盲目继续，必须暂停并明确告知用户需要确认的内容（具体持久化与对账实现留给 TD）。
 
 ### 3.6 核心概念
 
@@ -348,11 +350,11 @@ stateDiagram-v2
 | `FR-S2-01` | 接入规格 | 引擎 | 校验 `spec-bundle.yaml` 的 Schema 和 SHA-256；手写方案和 `--lite` 模式下自动完成封装。 |
 | `FR-S2-02` | 构建仓库基线 | 引擎 | 锁定 `base_commit_sha`，然后**在动代码之前先跑一遍基线构建和测试**，生成 `repo-baseline.yaml`。基线本身已经损坏时直接阻断并转人工处理，避免把旧问题算到这次开发头上。 |
 | `FR-S2-03` | 设计实施计划和 Task DAG | Agent（只读，`S2-Plan`） | 产出 `tasks.yaml`。每个 `TASK-*` 都要声明目标、关联的 AC 或 TD 章节、预计修改的文件、`depends_on`（前置依赖）、任务级验收标准和自检命令。**由 AI 根据依赖关系决定哪些任务串行、哪些并行。**`--lite` 和手写方案模式下，还要在 `tasks.yaml` 中给出验收标准（AC）。 |
-| `FR-S2-04` | Plan Gate | 引擎（标准模式下可加人工确认） | 确定性校验：Schema；DAG 中不能有环；必选的 AC 都要有任务承接；**同一波次的任务预计修改的文件不能重叠**，一旦重叠就打回，要求改成串行。由引擎按依赖关系计算出波次。不通过时打回 `S2-Plan`（上限 2 次）。 |
+| `FR-S2-04` | Plan Gate | 引擎（标准模式下可加人工确认） | 确定性校验：Schema；DAG 中不能有环；必选的 AC 都要有任务承接；**同一波次的任务预计修改的文件不能重叠**，一旦重叠就打回，要求改成串行。由引擎按依赖关系计算出波次。不通过时打回 `S2-Plan`（上限 2 次）。**在 `--lite` 和手写方案模式下，Plan Gate 通过时即冻结 `tasks.yaml` 中的 AC**，作为 Stage 3 验收基准。 |
 | `FR-S2-05` | 写代码（逐波次） | 引擎 + Agent（读写，`S2-Task[i]`） | 每一波开始时，每个任务从**最新的集成分支 HEAD** 开出 Worktree，并执行依赖引导（见 `FR-KER-05`），然后由外部 Agent 编码。完成后引擎在 Worktree 内跑任务自检，失败时把真实日志回传给 Agent 自愈（上限 2 次）。本波全部通过后按顺序合入集成分支，遇到冲突时新开 `S2-Merge` 会话处理（上限 1 次，仍失败则转人工），然后删除这些 Worktree，进入下一波。 |
 | `FR-S2-06` | 实施完整性和 BASIC 检查 | 引擎 | 在集成分支上跑全量构建、类型检查、Lint 和测试；同时核对所有任务都已合入，并且没有遗留 `TODO`/`FIXME` 占位或空实现。不通过时新开 `S2-Rework` 修复；如果暴露出设计矛盾，就回退到 Stage 1。 |
 | `FR-S2-07` | Diff Gate | 引擎 | 针对 `base_commit_sha..HEAD` 的总改动做检查：① Scope Guard（是否越权修改了受保护路径、锁文件、`spec/*` 或无关模块）；② 密钥扫描；③ 测试防退化（拦截新增的 `skip`/`only`/`xfail` 标记以及测试用例的删除，确有需要时由人工确认放行）。 |
-| `FR-S2-08` | 发布变更包 | 引擎 | 冻结 HEAD，生成 `change-bundle.yaml`（记录基线和目标 Commit、每个任务的 Agent、Commit、文件、自检结果和耗时）。 |
+| `FR-S2-08` | 发布变更包 | 引擎 | 冻结 Stage 2 产出的**送验提交（`submitted_commit_sha`）**，生成 `change-bundle.yaml`（记录基线提交、送验提交、每个任务的 Agent、Commit、文件、自检结果和耗时）。 |
 
 **交付物**：`repo-baseline.yaml`、`tasks.yaml`、`change-bundle.yaml`，以及由引擎渲染的 `tasks.md` 和 `diff-summary.md`。
 
@@ -366,17 +368,24 @@ stateDiagram-v2
 
 | 编号 | 节点 | 执行者 | 说明 |
 | --- | --- | --- | --- |
-| `FR-S3-01` | 接入与冻结规则 | 引擎 | 锁定待验证的 Commit、规格版本、门禁阈值和测试命令，生成 `verification-rules.yaml`。 |
+| `FR-S3-01` | 接入与冻结规则 | 引擎 | 接入**送验提交（`submitted_commit_sha`）**，锁定规格版本、门禁阈值和测试命令，生成 `verification-rules.yaml`。 |
 | `FR-S3-02` | Code Review | 引擎静态扫描 + Agent（只读，`S3-CR`） | 在独立会话中审查（可以配置成和编码阶段不同的 Agent）。一次调用产出 `findings.yaml`，每条记录包含 `FND-*` 编号、严重度、文件和行号、修复建议以及 `root_cause`。 |
 | `FR-S3-03` | Finding 处置与修复复审 | 引擎分流 + Agent（`S3-Fix` / `S3-ReReview`） | **处置规则**：`Blocker`、`Critical`、`Major` 默认必须修复（标准模式下 `Major` 可以由人工豁免并记录；`auto` 模式下不允许静默放行）；`Minor` 只记录。<br>**修复闭环**：新开 `S3-Fix` 在任务 Worktree 里修复 → 轻量 Scope Guard → 合入集成分支 → 新开 `S3-ReReview`，**只复审本轮修复的 Diff** → 未关闭就进入下一轮（上限 2 轮）。<br>**根因分流**：设计缺陷回退到 Stage 1；大范围返工回退到 Stage 2；需求歧义暂停交给人。 |
 | `FR-S3-04` | 生成测试用例 | Agent（读写，`S3-TestGen`） | 按照 AC、TD 和 Diff 补齐单测、Mock 场景和轻量集成测试（需要时也编写 E2E 脚本），并贴合项目现有的测试框架。 |
-| `FR-S3-05` | 测试改动安检 | 引擎 | `S3-TestGen` 产出代码后做轻量 Scope Guard：**只允许修改测试目录**，禁止碰生产代码和 `spec/*`，同时扫描密钥。 |
-| `FR-S3-06` | 自动化测试 | 引擎 | 实跑项目测试命令（单测、Mock、轻量集成都在同一个套件里），采集退出码、通过率、覆盖率摘要和失败日志。 |
+| `FR-S3-05` | 测试改动安检 | 引擎 | `S3-TestGen` 产出代码后做轻量 Scope Guard：**按仓库测试文件匹配规则放行**（默认识别常见布局，包括同目录测试文件如 `*_test.go`、`*.test.*`、`*.spec.*`、`test_*.py` 以及 `tests/**`、`__tests__/**`，支持按仓库配置覆盖），禁止碰生产代码（如允许新增 `service_test.go`，同时拦截修改 `service.go`）和 `spec/*`，同时扫描密钥。 |
+| `FR-S3-06` | 自动化测试 | 引擎 | 在当前集成分支最新提交上实跑项目测试命令（单测、Mock、轻量集成都在同一个套件里），产出随分支提交的**自包含最小测试证据（`test-report.yaml`）**：至少包含**最终受验提交（`verified_commit_sha`）**、执行命令、退出码、通过率、覆盖率摘要、关键测试用例 / 断言标识，以及脱敏后的关键结果摘要。 |
 | `FR-S3-07` | 可选 E2E | 引擎 | 项目配置了 E2E 时才执行，由 E2E 脚本自己负责被测服务的启动和停止；没有配置时标记为 `NotApplicable`。 |
 | `FR-S3-08` | 测试失败分诊 | Agent（只读，`S3-Triage`） | 自动化测试或 E2E 失败时，读取失败日志和相关代码，判定根因：**测试代码缺陷**回到 `S3-TestGen` 修正；**生产代码缺陷**进入 `S3-Fix`，修完再走复审和测试重跑；**设计或环境问题**按回退规则处理。分诊修复上限为 2 轮。 |
-| `FR-S3-09` | 审计与准出 | Agent（只读，`S3-Audit`）+ 引擎门禁 + HITL | 按 `ac_source` 读取 AC，结合 Finding 的结案记录和实跑日志，逐条判定 `Verified` / `Failed` / `Unverifiable` 并绑定证据；**同时抽查新增测试的质量**（不能把被测逻辑本身 Mock 掉，每条 AC 至少要有真实的断言）。随后由引擎门禁校验：没有未关闭的必修 Finding、测试 100% 通过、所有必选 AC 都是 `Verified`。标准模式下需要人工终审。 |
+| `FR-S3-09` | 审计与准出 | Agent（只读，`S3-Audit`）+ 引擎门禁 + HITL | 按 `ac_source` 读取 AC，结合 Finding 结案记录和 `verified_commit_sha` 的实跑证据，逐条判定 `Verified` / `Failed` / `Unverifiable` 并绑定到具体测试用例和断言；**抽查测试真实性与需求匹配度**（不能把被测逻辑本身 Mock 掉，且“测试全绿”不等于“需求已完成”——例如需求是“订单可退款”，若现有测试只测了“能不能下单”，即使全绿也不能标为 `Verified`）。随后由引擎门禁校验：没有未关闭的必修 Finding、测试 100% 通过、所有必选 AC 都是 `Verified`。标准模式下需要人工终审。 |
 
-**`verify` 单独运行时的降级规则**：如果没有规格包，就跳过 AC 逐条验收，只做 CR、补测试和实跑测试；同时不会自动回退到 Stage 1 或 Stage 2，而是输出缺陷报告并转人工处理。
+**版本绑定与报告有效性规则**：
+- **区分送验提交与最终受验提交**：Stage 3 期间的 CR 修复（`S3-Fix`）、补测（`S3-TestGen`）和分诊修复都会在集成分支产生新提交（例如提交 A 送验、提交 B 修复、提交 C 补测试）。最终准出报告（`acceptance-report.yaml` / `delivery-summary.md`）必须明确绑定**最终受验提交（C）**、引用 C 上的实跑测试结果，并能追溯到从 A 到 C 之间历次修复（如 B）的复审记录。
+- **报告归档提交不触发循环重验**：仅归档验证报告（只改动 `.agentforge/runs/<run-slug>/verify/*`）所产生的提交需单独标识，不使当前验证失效；但如果在此之后又出现任何业务代码或测试代码变更，旧报告保留可查，新版本必须重新验证。
+
+**报告必须说清楚“这次查了什么”（按入口区分准出结论）**：
+- **标准模式（有 PRD / TD）**：报告首页明确标示 **「需求已验收（基于 PRD / TD）」**，并逐条列出每条 AC 对应的测试用例与断言。
+- **`--lite` / 手写方案模式（无 PRD / TD）**：报告首页明确标示 **「按任务清单验收（无 PRD / TD，AC 冻结自 `tasks.yaml`）」**。
+- **独立 `verify` 模式（无规格包）**：跳过 AC 逐条验收，只做 CR、补测试和实跑测试（且不自动回退到 Stage 1/2，失败时输出缺陷报告转人工）；报告首页必须直白写明 **「代码已审查，测试已通过。是否满足需求，本次未检查。」**，避免把“测试全绿”误读为“需求已完成”。
 
 **交付物**：`verification-rules.yaml`、`findings.yaml`、`test-report.yaml`、`acceptance-report.yaml`，以及由引擎渲染的 `code-review-report.md`、`test-report.md`、`acceptance-report.md`、`delivery-summary.md`。
 
@@ -443,12 +452,12 @@ stateDiagram-v2
 
 | 子系统 | 编号 | 能力 |
 | --- | --- | --- |
-| 外部 Agent 适配器 | `FR-KER-01` | 统一的 `AgentAdapter` 接口。**V1 只做 Claude Code 和 Codex 两个适配器**，覆盖非交互调用、只读或读写模式、`session_id` 的采集与续聊、工作目录和输出目录绑定、超时强杀、进度提取、用量采集（如果 CLI 能提供）。`doctor` 命令负责预检安装和登录状态。OpenCode 和远端 A2A 后续再接入。 |
-| 状态机与 Checkpoint | `FR-KER-02` | 持久化 `WorkflowRun`、`Stage`、`Step`、`Task` 的状态（明确区分 `RUNNING` 与 `COMPLETED`），以追加方式写事件日志；每个节点都会落盘 Checkpoint（包括流式尽早采集的 `session_id`），`resume` 时自动清理未完成任务的残留临时 Worktree，并按 3.5 节规则恢复。 |
+| 外部 Agent 适配器 | `FR-KER-01` | 统一的 `AgentAdapter` 接口。**V1 只做 Claude Code 和 Codex 两个适配器**，覆盖非交互调用、只读或读写模式（含启动前只读能力预检）、`session_id` 的采集与续聊、工作目录和输出目录绑定、超时强杀、进度提取、用量采集（如果 CLI 能提供）。`doctor` 命令负责预检安装和登录状态。OpenCode 和远端 A2A 后续再接入。 |
+| 状态机与 Checkpoint | `FR-KER-02` | 持久化 `WorkflowRun`、`Stage`、`Step`、`Task` 的状态（明确区分 `RUNNING` 与 `COMPLETED`），以追加方式写事件日志；每个节点都会落盘 Checkpoint（包括流式尽早采集的 `session_id`），`resume` 时自动清理未完成任务的残留临时 Worktree，并与 Git 历史对账，满足 3.5 节的幂等恢复与对账异常暂停要求。 |
 | 文件契约与门禁 | `FR-KER-03` | Schema 校验、AC 覆盖检查、DAG 环检测和同波次文件重叠检测、Scope Guard、测试防退化、密钥扫描、SHA-256 清单核对、校验失败后的自愈。 |
 | 上下文与会话管理 | `FR-KER-04` | 为每次调用组装最小上下文包；执行 3.5 节的会话策略和降级规则。 |
-| Git 与执行环境 | `FR-KER-05` | ① 管理集成分支 `af/<run-slug>`、任务 Worktree 和只读临时 Worktree，包括创建、逐波次合并、清理和异常残留回收；② **Worktree 依赖引导**：按配置把本地依赖目录（如 `node_modules`、`.venv`）软链或复制进来，并复制 `.env` 模板，也可以执行可选的 `worktree_bootstrap` 命令；③ 确定性命令运行器负责执行基线检查、构建、Lint、测试和 E2E，采集退出码、耗时和日志。 |
-| 阶段安全边界 | `FR-KER-06` | 只读步骤一律使用临时 Worktree 并屏蔽写类 MCP；读写步骤只能在分配给它的 Worktree 内操作；`spec/*` 在下游只读；Stage 3 的补测步骤只能写测试目录；日志中的密钥自动脱敏。 |
+| Git 与执行环境 | `FR-KER-05` | ① 管理集成分支 `af/<run-slug>`、任务 Worktree 和只读临时 Worktree，包括创建、逐波次合并、清理、异常残留回收以及只读步骤后的主目录/受保护引用核对；② **Worktree 依赖引导**：仅对读写任务 Worktree 按配置把本地依赖目录（如 `node_modules`、`.venv`）软链或复制进来，并复制 `.env` 模板，或执行可选的 `worktree_bootstrap` 命令（只读临时 Worktree 不挂载可写依赖软链）；③ 确定性命令运行器负责执行基线检查、构建、Lint、测试和 E2E，采集退出码、耗时和日志。 |
+| 阶段安全边界 | `FR-KER-06` | 只读步骤启动前预检限权能力、使用临时 Worktree、屏蔽写类 MCP 并在结束后核对主目录与受保护分支引用；读写步骤只能在分配给它的 Worktree 内操作；`spec/*` 在下游只读；Stage 3 的补测步骤仅允许写入匹配仓库测试文件规则的文件；日志与报告中的密钥自动脱敏。 |
 
 ---
 
@@ -484,7 +493,7 @@ stateDiagram-v2
 **配置项（只保留这几类）**：
 1. **Agent**：`default_agent`（`claude-code` / `codex`）；`review_agent`（可选，用于验证、审查、复审、分诊和审计，不填时复用 `default_agent` 的独立会话）。
 2. **运行护栏**：HITL 模式、最大并发 Worktree 数（默认 3）、超时、可选的费用上限、5.3 节中各项上限（一般不需要改）。
-3. **项目命令**（能自动探测，也可以手动覆盖）：`build`、`lint`、`test`、可选的 `e2e`、受保护路径、测试目录、`worktree_bootstrap`（依赖软链清单或初始化命令）。
+3. **项目命令**（能自动探测，也可以手动覆盖）：`build`、`lint`、`test`、可选的 `e2e`、受保护路径、测试文件匹配规则（默认兼容常见目录及同目录测试文件）、`worktree_bootstrap`（依赖软链清单或初始化命令）。
 
 ### 7.4 双轨存储（`FR-DATA-01`）
 
@@ -493,13 +502,13 @@ stateDiagram-v2
    - `impl/`：`repo-baseline.yaml`、`tasks.yaml`、`tasks.md`*、`change-bundle.yaml`、`diff-summary.md`*
    - `verify/`：`verification-rules.yaml`、`findings.yaml`、`code-review-report.md`*、`test-report.yaml`、`test-report.md`*、`acceptance-report.yaml`、`acceptance-report.md`*、`delivery-summary.md`*
 
-   （带 * 的文件由引擎渲染生成）
+   （带 * 的文件由引擎渲染生成。其中随分支提交的 `test-report.yaml` 和 `acceptance-report.yaml` 必须包含**自包含的最小核验证据**——受验提交 SHA、执行命令、退出码、测试用例/断言标识及脱敏结果摘要，确保接手分支的其他工程师无需访问本机原始日志即可任选一条 `Verified` 的 AC 完成核验。）
 2. **运行态数据**：存放在 `.agentforge/state/`（加入 `.gitignore`），包括 SQLite 和 JSONL 格式的事件日志、Checkpoint、会话映射、外部 Agent 的原始日志、测试原始输出和临时输出目录。
 3. **Worktree 目录**：`.agentforge/worktrees/`（加入 `.gitignore`）。
 
 ### 7.5 可追溯性（`FR-DATA-02`）
 
-- **正向**：`AC-*` → TD 章节 → `TASK-*` → Commit → `FND-*` 结案记录和测试证据 → `VER-*`。
+- **正向**：`AC-*` → TD 章节（标准模式）→ `TASK-*` → Commit（含 `submitted_commit_sha` → 修复提交 → `verified_commit_sha`）→ `FND-*` 复审结案记录与最小测试证据 → `VER-*`。
 - **反向**：任意 Commit 或文件 → `TASK-*` → 执行它的 Agent → 设计依据 → 原始需求。
 
 ---
@@ -548,18 +557,18 @@ stateDiagram-v2
 | --- | --- | --- |
 | 端到端准出率 | 选取团队真实的 3~5 个存量仓库需求，在**不人工改代码**的前提下准出可合并分支 | ≥ 70% |
 | 适配器可替换性 | Claude Code 和 Codex 互换（包括编码与审查使用不同 Agent 的组合）后都能完成全流程 | 2 种都能跑通 |
-| 断点恢复 | 在任意节点强制中断后执行 `resume` | 100% 不丢失、不重跑已完成部分 |
-| 追溯完整度 | 必选 AC 能追溯到 TD、Task、Commit 和实跑证据的比例 | 100% |
+| 断点恢复 | 在任意节点（包括任务已合入 Git 但 Checkpoint 尚未写入的崩溃窗口）强制中断后连续执行两次 `resume` | 100% 幂等、不丢失、不重跑已完成部分 |
+| 追溯完整度（按入口统计） | 标准模式：必选 AC 追溯到 `PRD/TD → Task → Commit → 实跑最小证据` 的比例；`--lite` / 手写方案：必选 AC 追溯到 `tasks.yaml → Task → Commit → 实跑最小证据` 的比例（无规格独立 `verify` 不计入） | 100% |
 | 并行收益 | 存在 3 个以上无依赖任务时，编码子阶段的耗时缩减 | ≥ 30% |
 
 ### 10.2 主要风险
 
 | 风险 | 缓解措施 |
 | --- | --- |
-| 外部 CLI 参数或输出格式变化 | 适配器隔离差异；统一走“落盘 → 校验 → 自愈”；用 `doctor` 预检版本。 |
-| 外部 Agent 越权修改代码 | 只读步骤使用临时 Worktree 物理隔离；读写步骤限定在各自的 Worktree 内；配合 Scope Guard。 |
+| 外部 CLI 参数或输出格式变化 | 适配器隔离差异；只读步骤启动前预检限权能力；统一走“落盘 → 校验 → 自愈”；用 `doctor` 预检版本。 |
+| 外部 Agent 越权修改代码 | 面向受信任本地仓库与官方 CLI；只读步骤使用无软链临时 Worktree + 事后核对主目录和受保护分支引用；读写步骤限定在各自 Worktree 内并配合 Scope Guard。 |
 | 并行任务合并冲突 | Plan Gate 禁止同一波次的任务修改相同文件；按波次合并；冲突先自动解决，失败再转人工。 |
-| 自写测试自证通过 | 补测步骤只能写测试目录；测试由引擎实跑；审计时抽查测试质量；拦截新增的 skip 和测试删除。 |
+| 自写测试自证通过或误判“测试全绿即需求完成” | 补测步骤仅允许写入匹配测试文件规则的文件；测试由引擎实跑并落盘最小证据；审计逐条核对 AC 与真实断言；无规格 `verify` 直白声明未检查需求。 |
 | 频繁调用 CLI 导致耗时和 Token 偏高 | 坚持粗粒度调用；同一目标复用会话；控制上下文体积。 |
 
 ---
@@ -568,9 +577,9 @@ stateDiagram-v2
 
 1. **实现语言与分发方式**：TS/Node、Go、Rust 或 Python；单个二进制还是通过包管理器分发。
 2. **Schema 定义方式**：JSON Schema、Zod 等，以及错误提示规范。
-3. **Claude Code / Codex 适配细节**：只读或限权参数、输出目录授权方式、`session_id` 的采集与续聊、超时、进度解析和用量采集。
-4. **Git 细节**：集成分支和 Worktree 的命名、合并策略（merge 还是 rebase）、冲突处理流程、残留回收。
-5. **依赖引导策略**：各技术栈的软链或复制规则，以及 `worktree_bootstrap` 的格式。
+3. **Claude Code / Codex 适配细节**：只读或限权参数及能力预检、输出目录授权方式、`session_id` 的采集与续聊、超时、进度解析和用量采集。
+4. **Git 细节**：集成分支和 Worktree 的命名、合并策略（merge 还是 rebase）、报告归档提交标识、冲突处理流程、残留回收，以及只读步骤事后核对机制。
+5. **依赖引导与测试匹配策略**：读写 Worktree 各技术栈的软链/复制规则、`worktree_bootstrap` 格式，以及默认测试文件 glob 匹配规则集。
 6. **澄清交互**：`questions.yaml` 和 `decisions.yaml` 的结构，以及终端交互形态。
 7. **命令自动探测**：JS/TS、Python、Go 的探测规则和覆盖格式。
-8. **运行态存储**：SQLite 表结构和 JSONL 事件格式。
+8. **运行态存储与幂等对账**：SQLite 表结构、JSONL 事件格式，以及 Git 合并与 Checkpoint 崩溃窗口的对账方案。
