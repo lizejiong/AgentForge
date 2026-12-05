@@ -39,15 +39,20 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
     lint_cmd = _run("lint") if "lint" in scripts else None
     e2e_cmd = _run("test:e2e") if "test:e2e" in scripts else (_run("e2e") if "e2e" in scripts else None)
 
-    # Prefer direct vitest/jest binary when unambiguously configured so tiered structured test capture works.
+    def _is_placeholder_npm_test(script: str) -> bool:
+        low = script.lower()
+        return not low or "error: no test specified" in low
+
+    # Prefer the project's own scripts.test whenever defined so custom setup steps, env vars, and configs are preserved.
     test_cmd: str | None = None
     raw_test_script = str(scripts.get("test", "")).strip()
-    if "vitest" in deps and ("vitest" in raw_test_script or not raw_test_script):
-        test_cmd = "npx vitest run"
-    elif "jest" in deps and ("jest" in raw_test_script or not raw_test_script):
-        test_cmd = "npx jest"
-    elif "test" in scripts:
+    has_valid_test_script = "test" in scripts and not _is_placeholder_npm_test(raw_test_script)
+    if has_valid_test_script:
         test_cmd = f"{pm} test" if pm in ("pnpm", "yarn") else "npm test"
+    elif "vitest" in deps:
+        test_cmd = "npx vitest run"
+    elif "jest" in deps:
+        test_cmd = "npx jest"
 
     symlinks = ["node_modules"] if (repo_root / "node_modules").exists() else []
     env_files = [f for f in (".env", ".env.local") if (repo_root / f).is_file()]

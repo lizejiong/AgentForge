@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import signal
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from pathlib import Path
 from junitparser import Error, Failure, JUnitXml, Skipped
 
 from agentforge.config.schema import TestReportConfig
-from agentforge.contracts.base import ArtifactHeader
+from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
 from agentforge.kernel.redactor import redact_text, truncate_excerpt
@@ -126,7 +127,10 @@ def parse_junit_xml(xml_path: Path) -> list[TestCaseEvidence]:
     """Parse JUnit XML file via junitparser into TestCaseEvidence list."""
     if not xml_path.is_file():
         return []
-    xml = JUnitXml.fromfile(str(xml_path))
+    try:
+        xml = JUnitXml.fromfile(str(xml_path))
+    except Exception:
+        return []
     cases: list[TestCaseEvidence] = []
 
     def _collect_suite(suite) -> None:
@@ -252,6 +256,62 @@ def summarize_cases(cases: list[TestCaseEvidence]) -> TestSummary:
     )
 
 
+def _is_git_tracked(file_path: Path, cwd: Path) -> bool:
+    try:
+        rel = file_path.resolve().relative_to(cwd.resolve())
+    except ValueError:
+        return False
+    res = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", rel.as_posix()],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _prepare_explicit_report(
+    out_file: Path,
+    cwd: Path,
+) -> tuple[bool, tuple[int, int, int, int, str] | None]:
+    """Ensure stale report files at explicit output_path cannot be mistaken for current-run output.
+
+    Returns `(removed_or_absent, prior_snapshot)`:
+    - If `out_file` does not exist or is successfully removed (when untracked), returns `(True, None)`.
+    - If `out_file` is git-tracked or cannot be unlinked, preserves it and records its pre-run stat+sha256 snapshot.
+    """
+    if not out_file.is_file():
+        return True, None
+
+    if not _is_git_tracked(out_file, cwd):
+        try:
+            out_file.unlink()
+            return True, None
+        except OSError:
+            pass
+
+    st = out_file.stat()
+    return False, (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(out_file))
+
+
+def _is_fresh_explicit_report(
+    out_file: Path,
+    removed_before: bool,
+    prior_snapshot: tuple[int, int, int, int, str] | None,
+) -> bool:
+    """Return True ONLY when `out_file` is confirmed to have been written during the current test execution."""
+    if not out_file.is_file():
+        return False
+    if removed_before:
+        return True
+    if prior_snapshot is None:
+        return True
+    st = out_file.stat()
+    cur = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(out_file))
+    return cur != prior_snapshot
+
+
 class CommandRunner:
     """Runs deterministic project commands and collects tiered test evidence."""
 
@@ -288,26 +348,37 @@ class CommandRunner:
         parse_mode: str = "raw_output"
         cases: list[TestCaseEvidence] = []
         raw_res: RawCommandResult
+        report_notice = ""
 
         with tempfile.TemporaryDirectory(prefix="af_test_report_") as tmpdir:
             tmp_path = Path(tmpdir)
 
-            # Tier 1: Explicit config
+            # Tier 1: Explicit config (must verify report file is freshly generated in THIS run)
             if cfg.format != "auto" and cfg.output_path:
-                raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                 out_file = (cwd / cfg.output_path) if not Path(cfg.output_path).is_absolute() else Path(cfg.output_path)
-                if cfg.format == "junit":
-                    cases = parse_junit_xml(out_file)
-                    parse_mode = "explicit_junit" if cases else "raw_output"
-                elif cfg.format == "jest_json":
-                    cases = parse_jest_json(out_file)
-                    parse_mode = "explicit_jest_json" if cases else "raw_output"
-                elif cfg.format == "go_json":
-                    text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.is_file() else raw_res.stdout
-                    cases = parse_go_test_json(text)
-                    parse_mode = "explicit_go_json" if cases else "raw_output"
+                removed_before, prior_snapshot = _prepare_explicit_report(out_file, cwd)
+                raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+
+                if _is_fresh_explicit_report(out_file, removed_before, prior_snapshot):
+                    if cfg.format == "junit":
+                        cases = parse_junit_xml(out_file)
+                        parse_mode = "explicit_junit" if cases else "raw_output"
+                    elif cfg.format == "jest_json":
+                        cases = parse_jest_json(out_file)
+                        parse_mode = "explicit_jest_json" if cases else "raw_output"
+                    elif cfg.format == "go_json":
+                        text = out_file.read_text(encoding="utf-8", errors="ignore")
+                        cases = parse_go_test_json(text)
+                        parse_mode = "explicit_go_json" if cases else "raw_output"
+                    else:
+                        parse_mode = "raw_output"
                 else:
+                    cases = []
                     parse_mode = "raw_output"
+                    report_notice = (
+                        f"[AgentForge] 未检测到本轮新生成的测试报告文件（{cfg.output_path}），"
+                        "已忽略旧报告并按缺少本轮用例证据处理。"
+                    )
             else:
                 # Tier 2: Whitelisted direct command
                 direct_kind = _detect_direct_test_kind(test_cmd)
@@ -340,6 +411,8 @@ class CommandRunner:
                     parse_mode = "raw_output"
 
         combined = (raw_res.stdout + ("\n" + raw_res.stderr if raw_res.stderr else "")).strip()
+        if report_notice:
+            combined = f"{report_notice}\n{combined}".strip()
         summary = summarize_cases(cases)
 
         e2e_status = "NotApplicable"

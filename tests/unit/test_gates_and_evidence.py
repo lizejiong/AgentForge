@@ -252,3 +252,101 @@ def test_tiered_test_parsers_and_redactor(tmp_path: Path) -> None:
     assert REDACTED in redact_text("Authorization: Bearer super_secret_token_value_1234567890")
     ph_diff = "diff --git a/app.py b/app.py\n+++ b/app.py\n@@ -1,0 +1,1 @@\n+raise NotImplementedError()\n"
     assert not run_placeholder_check(ph_diff, "slug").passed
+
+
+async def test_explicit_report_ignores_stale_file_and_accepts_fresh_file(tmp_path: Path) -> None:
+    """Fixed explicit report output_path must NEVER reuse a stale report from a prior run."""
+    import os
+    import subprocess
+    import sys
+
+    from agentforge.config.schema import TestReportConfig
+    from agentforge.kernel.command_runner import CommandRunner
+
+    runner = CommandRunner(timeout_sec=30)
+    report_rel = "reports/junit.xml"
+    report_path = tmp_path / report_rel
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_xml = '<testsuite tests="1" failures="0"><testcase classname="test_old" name="test_stale_pass" time="0.01"/></testsuite>'
+    report_path.write_text(stale_xml, encoding="utf-8")
+
+    # 1. Command exits 0 WITHOUT writing a new report -> stale file ignored, downgraded to raw_output & Unverifiable
+    rep_stale = await runner.run_tests_with_evidence(
+        run_id="run_stale",
+        verified_commit_sha="a" * 40,
+        test_cmd="echo 'ran without writing xml'",
+        cwd=tmp_path,
+        report_cfg=TestReportConfig(format="junit", output_path=report_rel),
+    )
+    assert rep_stale.exit_code == 0
+    assert rep_stale.parse_mode == "raw_output"
+    assert rep_stale.cases == []
+    assert "未检测到本轮新生成的测试报告文件" in rep_stale.redacted_excerpt
+
+    audit_claiming_stale = AuditDraft(
+        summary="Claimed verified from old report",
+        verdicts=[
+            ACVerdict(
+                ac_id="AC-001",
+                required=True,
+                status="Verified",
+                evidence_case_ids=["test_stale_pass"],
+                rationale="Should be blocked because stale report was ignored",
+            )
+        ],
+    )
+    verdicts, blocking, guidance = enforce_evidence_sufficiency(
+        audit_draft=audit_claiming_stale,
+        test_report=rep_stale,
+        required_acs=["AC-001"],
+    )
+    assert verdicts[0].status == "Unverifiable"
+    assert len(blocking) == 1
+    assert guidance == CONFIG_GUIDANCE_MSG
+
+    # 2. Command writes a fresh report in THIS run -> parsed as explicit_junit and passes AC audit
+    import shlex
+
+    fresh_xml = '<testsuite tests="1" failures="0"><testcase classname="test_new" name="test_fresh_pass" time="0.02"/></testsuite>'
+    py_code = f"from pathlib import Path; Path({report_rel!r}).write_text({fresh_xml!r}, encoding='utf-8')"
+    write_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(py_code)}"
+    rep_fresh = await runner.run_tests_with_evidence(
+        run_id="run_fresh",
+        verified_commit_sha="b" * 40,
+        test_cmd=write_cmd,
+        cwd=tmp_path,
+        report_cfg=TestReportConfig(format="junit", output_path=report_rel),
+    )
+    assert rep_fresh.exit_code == 0
+    assert rep_fresh.parse_mode == "explicit_junit"
+    assert [c.name for c in rep_fresh.cases] == ["test_fresh_pass"]
+
+    # 3. Git-tracked report file is NOT deleted pre-run, yet still rejected as stale when unchanged
+    git_repo = tmp_path / "tracked_repo"
+    git_repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Dev",
+        "GIT_AUTHOR_EMAIL": "dev@local",
+        "GIT_COMMITTER_NAME": "Dev",
+        "GIT_COMMITTER_EMAIL": "dev@local",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+    tracked_report = git_repo / report_rel
+    tracked_report.parent.mkdir(parents=True, exist_ok=True)
+    tracked_report.write_text(stale_xml, encoding="utf-8")
+    subprocess.run(["git", "add", report_rel], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "commit tracked report"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+
+    rep_tracked_stale = await runner.run_tests_with_evidence(
+        run_id="run_tracked_stale",
+        verified_commit_sha="c" * 40,
+        test_cmd="echo 'no rewrite'",
+        cwd=git_repo,
+        report_cfg=TestReportConfig(format="junit", output_path=report_rel),
+    )
+    assert tracked_report.is_file()  # Preserved because tracked by git
+    assert rep_tracked_stale.exit_code == 0
+    assert rep_tracked_stale.parse_mode == "raw_output"
+    assert rep_tracked_stale.cases == []
+    assert "未检测到本轮新生成的测试报告文件" in rep_tracked_stale.redacted_excerpt

@@ -91,16 +91,57 @@ def test_project_command_detector(tmp_path: Path) -> None:
     assert py_cfg.test == "pytest"
     assert py_cfg.lint == "ruff check ."
 
-    # JS/TS repo with vitest
+    # JS/TS repo with custom scripts.test (must preserve project script instead of rewriting to bare npx jest)
     js_dir = tmp_path / "jsrepo"
     js_dir.mkdir()
     (js_dir / "package.json").write_text(
-        json.dumps({"scripts": {"build": "vite build", "test": "vitest run"}, "devDependencies": {"vitest": "^2.0.0"}}),
+        json.dumps(
+            {
+                "scripts": {
+                    "build": "vite build",
+                    "test": "node scripts/prepare-fixtures.js && jest --config jest.integration.js",
+                },
+                "devDependencies": {"jest": "^29.0.0"},
+            }
+        ),
         encoding="utf-8",
     )
     js_cfg = detect_project_config(js_dir)
-    assert js_cfg.test == "npx vitest run"
+    assert js_cfg.test == "npm test"
     assert js_cfg.build == "npm run build"
+
+    # JS/TS pnpm repo with scripts.test -> pnpm test
+    pnpm_dir = tmp_path / "pnpmrepo"
+    pnpm_dir.mkdir()
+    (pnpm_dir / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (pnpm_dir / "package.json").write_text(
+        json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "^2.0.0"}}),
+        encoding="utf-8",
+    )
+    pnpm_cfg = detect_project_config(pnpm_dir)
+    assert pnpm_cfg.test == "pnpm test"
+
+    # JS/TS repo with npm init placeholder scripts.test -> fall back to vitest dependency if present, else None
+    js_fallback = tmp_path / "jsfallback"
+    js_fallback.mkdir()
+    (js_fallback / "package.json").write_text(
+        json.dumps(
+            {
+                "scripts": {"test": 'echo "Error: no test specified" && exit 1'},
+                "devDependencies": {"vitest": "^2.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_project_config(js_fallback).test == "npx vitest run"
+
+    js_empty = tmp_path / "jsempty"
+    js_empty.mkdir()
+    (js_empty / "package.json").write_text(
+        json.dumps({"scripts": {"test": 'echo "Error: no test specified" && exit 1'}}),
+        encoding="utf-8",
+    )
+    assert detect_project_config(js_empty).test is None
 
     # Go repo
     go_dir = tmp_path / "gorepo"
