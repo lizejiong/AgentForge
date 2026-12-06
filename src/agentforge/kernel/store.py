@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -132,18 +133,19 @@ class EventLog:
         step_key: str | None = None,
     ) -> EventEntry:
         with self._lock:
-            seq = self._current_max_seq() + 1
-            entry = EventEntry(
-                seq=seq,
-                ts=utc_now_iso(),
-                run_id=self.run_id,
-                event_type=event_type,
-                step_key=step_key,
-                payload=redact_obj(payload or {}),
-            )
-            line = entry.model_dump_json() + "\n"
             fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             try:
+                # CLI and Web writers must allocate the sequence under the same lock.
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                entry = EventEntry(
+                    seq=self._current_max_seq() + 1,
+                    ts=utc_now_iso(),
+                    run_id=self.run_id,
+                    event_type=event_type,
+                    step_key=step_key,
+                    payload=redact_obj(payload or {}),
+                )
+                line = entry.model_dump_json() + "\n"
                 os.write(fd, line.encode("utf-8"))
                 os.fsync(fd)
             finally:

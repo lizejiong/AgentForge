@@ -384,6 +384,12 @@ async def test_full_standard_lite_verify_pipelines_and_raw_output_block_and_fast
     client = TestClient(app)
     assert client.get("/api/doctor").status_code == 200
     assert client.get(f"/api/runs/{run_std.run_id}").status_code == 200
+    all_diff = client.get(f"/api/runs/{run_std.run_id}/diff").json()
+    product_diff = client.get(f"/api/runs/{run_std.run_id}/diff?include_run_artifacts=false").json()
+    assert any(path.startswith(".agentforge/runs/") for path in all_diff["changed_files"])
+    assert "src/orders.py" in product_diff["changed_files"]
+    assert all(not path.startswith(".agentforge/runs/") for path in product_diff["changed_files"])
+    assert "\ndiff --git a/.agentforge/runs/" not in "\n" + product_diff["unified_diff"]
 
     # Missing X-AF-Token on POST MUST return 403
     assert client.post(f"/api/runs/{run_std.run_id}/cancel").status_code == 403

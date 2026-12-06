@@ -22,6 +22,16 @@ from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
 
 
+def planned_stages(entry_mode: str, include_stage3: bool) -> list[str]:
+    if entry_mode == "design":
+        return ["stage1"]
+    if entry_mode == "verify":
+        return ["stage3"]
+    if entry_mode in ("lite", "manual"):
+        return ["stage2", "stage3"] if include_stage3 else ["stage2"]
+    return ["stage1", "stage2", "stage3"]
+
+
 class WorkflowEngine:
     """Executes or resumes a single WorkflowRun under an exclusive POSIX RunLock."""
 
@@ -203,18 +213,7 @@ class WorkflowEngine:
         lock: RunLock,
         event_log: EventLog,
     ) -> RunRecord:
-        include_stage3 = bool(meta.get("include_stage3", True))
-        entry = ctx.run.entry_mode
-
-        # Determine ordered stages for this entry_mode
-        if entry == "design":
-            stages = ["stage1"]
-        elif entry == "verify":
-            stages = ["stage3"]
-        elif entry in ("lite", "manual"):
-            stages = ["stage2", "stage3"] if include_stage3 else ["stage2"]
-        else:
-            stages = ["stage1", "stage2", "stage3"]
+        stages = planned_stages(ctx.run.entry_mode, bool(meta.get("include_stage3", True)))
 
         # Resume from current_stage if already inside pipeline
         if ctx.run.current_stage in stages:

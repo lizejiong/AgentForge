@@ -1,86 +1,108 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { api, DoctorSnapshot, RunSnapshot } from "./api/client";
+import { useEffect, useState } from "react";
+import { BrandMark, IconArrowLeft, IconMoon, IconSun } from "./components/Icons";
 import { OverviewPage } from "./pages/OverviewPage";
-import { PipelinePage } from "./pages/PipelinePage";
-import { WorkbenchPage } from "./pages/WorkbenchPage";
-import { ReviewPage } from "./pages/ReviewPage";
-import { ReportPage } from "./pages/ReportPage";
+import { RunWorkspace } from "./pages/RunWorkspace";
 
-type Tab = "overview" | "pipeline" | "workbench" | "review" | "report";
+type Theme = "light" | "dark";
 
-export const App: React.FC = () => {
-  const [tab, setTab] = useState<Tab>("overview");
-  const [doctor, setDoctor] = useState<DoctorSnapshot | null>(null);
-  const [runs, setRuns] = useState<RunSnapshot[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+function selectedRun(): string | null {
+  return new URLSearchParams(window.location.search).get("run") || null;
+}
 
-  const refresh = useCallback(() => {
-    api.getDoctor().then(setDoctor).catch(() => {});
-    api
-      .listRuns()
-      .then((res) => {
-        setRuns(res.runs);
-        if (!selectedRunId && res.runs.length > 0) {
-          setSelectedRunId(res.runs[0].run_id);
-        }
-      })
-      .catch(() => {});
-  }, [selectedRunId]);
+function initialTheme(): Theme {
+  try {
+    const stored = window.localStorage.getItem("af-theme");
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // Ignore storage access errors.
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+export function App() {
+  const [runId, setRunId] = useState(selectedRun);
+  const [theme, setTheme] = useState<Theme>(initialTheme);
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 3000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem("af-theme", theme);
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, [theme]);
 
-  const activeRun = runs.find((r) => r.run_id === selectedRunId) ?? null;
+  useEffect(() => {
+    const update = () => setRunId(selectedRun());
+    window.addEventListener("popstate", update);
+    return () => window.removeEventListener("popstate", update);
+  }, []);
+
+  const navigate = (id: string | null) => {
+    if (id === runId) return;
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("run", id);
+    else url.searchParams.delete("run");
+    url.hash = "";
+    window.history.pushState(null, "", url);
+    setRunId(id);
+    window.scrollTo(0, 0);
+  };
+
+  const toggleTheme = () => {
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    setTheme((current) => (current === "light" ? "dark" : "light"));
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove("theme-switching");
+      });
+    });
+  };
 
   return (
-    <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">AgentForge</div>
-        <button className={`nav-btn ${tab === "overview" ? "active" : ""}`} onClick={() => setTab("overview")}>
-          1. 总览与发起
-        </button>
-        <button className={`nav-btn ${tab === "pipeline" ? "active" : ""}`} onClick={() => setTab("pipeline")}>
-          2. 流水线与 DAG
-        </button>
-        <button className={`nav-btn ${tab === "workbench" ? "active" : ""}`} onClick={() => setTab("workbench")}>
-          3. 澄清与审批
-        </button>
-        <button className={`nav-btn ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
-          4. Diff 与 Findings
-        </button>
-        <button className={`nav-btn ${tab === "report" ? "active" : ""}`} onClick={() => setTab("report")}>
-          5. 准出报告与追溯
-        </button>
-
-        {activeRun && (
-          <div style={{ marginTop: "auto", fontSize: 12, color: "var(--muted)" }}>
-            当前 Run:<br />
-            <strong style={{ color: "var(--text)" }}>{activeRun.run_slug}</strong><br />
-            状态: {activeRun.status}
+    <>
+      <header className="app-bar">
+        <div className="app-bar-inner">
+          <div className="app-bar-left">
+            <a
+              className="brand"
+              href="/"
+              onClick={(event) => {
+                event.preventDefault();
+                navigate(null);
+              }}
+            >
+              <BrandMark size={22} />
+              <span>AgentForge</span>
+              <span className="brand-tag">LOCAL</span>
+            </a>
+            {runId && (
+              <>
+                <span className="crumb-sep" aria-hidden="true">/</span>
+                <button type="button" className="back-link" onClick={() => navigate(null)}>
+                  <IconArrowLeft size={14} />
+                  <span>运行列表</span>
+                </button>
+              </>
+            )}
           </div>
-        )}
-      </aside>
-
-      <main className="main">
-        {tab === "overview" && (
-          <OverviewPage
-            doctor={doctor}
-            runs={runs}
-            onSelectRun={(id) => {
-              setSelectedRunId(id);
-              setTab("pipeline");
-            }}
-            onRefresh={refresh}
-          />
-        )}
-        {tab === "pipeline" && <PipelinePage run={activeRun} onRefresh={refresh} />}
-        {tab === "workbench" && <WorkbenchPage run={activeRun} onRefresh={refresh} />}
-        {tab === "review" && <ReviewPage run={activeRun} onRefresh={refresh} />}
-        {tab === "report" && <ReportPage run={activeRun} />}
+          <div className="app-bar-right">
+            <button
+              type="button"
+              className="ghost icon-btn"
+              onClick={toggleTheme}
+              title={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
+              aria-label={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
+            >
+              {theme === "light" ? <IconMoon size={16} /> : <IconSun size={16} />}
+            </button>
+          </div>
+        </div>
+      </header>
+      <main className="app-main">
+        {runId ? <RunWorkspace key={runId} runId={runId} /> : <OverviewPage onSelectRun={navigate} />}
       </main>
-    </div>
+    </>
   );
-};
+}

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import yaml
@@ -409,9 +411,32 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
 
     assert len(chunks) == 2
     assert f"id: {e_secret.seq}\n" in chunks[0]
+    assert "event: cli.debug\n" in chunks[0]
     assert REDACTED in chunks[0]
     assert "super_secret_token" not in chunks[0]
     assert f"id: {e_tail.seq}\n" in chunks[1]
+
+    # Multiple writers have independent EventLog instances and must share one cursor namespace.
+    writers = 8
+    barrier = Barrier(writers)
+
+    def append_concurrently(index: int) -> int:
+        other_log = EventLog(ev_path, run_id=run.run_id)
+        barrier.wait()
+        return other_log.append("cli.heartbeat", payload={"index": index}).seq
+
+    with ThreadPoolExecutor(max_workers=writers) as executor:
+        sequences = sorted(executor.map(append_concurrently, range(writers)))
+    assert sequences == list(range(e_tail.seq + 1, e_tail.seq + writers + 1))
+
+    browser_stream = stream_run_events(
+        ev_path, run_id=run.run_id, last_event_id=e_secret.seq, event_name="run.event"
+    )
+    browser_message = await anext(browser_stream)
+    await browser_stream.aclose()
+    assert f"id: {e_tail.seq}\nevent: run.event\n" in browser_message
+    assert '"event_type": "cli.heartbeat"' in browser_message
+    assert any(entry.event_type == "step.updated" for entry in cli_log.read_since())
 
     # FastAPI structured GET /questions + POST /clarify -> resumes into S1-ApprovePRD!
     app = create_app(ctrl, port=8765, session_token="tok-clarify")
@@ -431,3 +456,5 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
     assert c_resp.json()["status"] == "PAUSED_HITL"
     snap = client.get(f"/api/runs/{run.run_id}").json()
     assert snap["current_step"] == "S1-ApprovePRD"
+    assert snap["title"] == "订单退款"
+    assert snap["planned_stages"] == ["stage1"]

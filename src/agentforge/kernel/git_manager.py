@@ -197,15 +197,25 @@ class GitManager:
         )
         return res.returncode == 0
 
-    def changed_files(self, base_sha: str, head_ref: str, workdir: Path) -> list[str]:
+    def changed_files(
+        self, base_sha: str, head_ref: str, workdir: Path, *, pathspecs: tuple[str, ...] = ()
+    ) -> list[str]:
         out = self._run_git(
-            ["diff", "--name-only", f"{base_sha}..{head_ref}"], cwd=workdir
+            ["diff", "--name-only", f"{base_sha}..{head_ref}", "--", *pathspecs], cwd=workdir
         ).stdout
         return [line.strip() for line in out.splitlines() if line.strip()]
 
-    def unified_diff(self, base_sha: str, head_ref: str, workdir: Path, context: int = 3) -> str:
+    def unified_diff(
+        self,
+        base_sha: str,
+        head_ref: str,
+        workdir: Path,
+        context: int = 3,
+        *,
+        pathspecs: tuple[str, ...] = (),
+    ) -> str:
         return self._run_git(
-            ["diff", "-M", f"-U{context}", f"{base_sha}..{head_ref}"], cwd=workdir
+            ["diff", "-M", f"-U{context}", f"{base_sha}..{head_ref}", "--", *pathspecs], cwd=workdir
         ).stdout
 
     # -- Worktree Paths --

@@ -154,6 +154,12 @@ class StageContext:
         else:
             rec = existing.model_copy(update={"status": status, "stage": stage, "updated_at": now, **kwargs})
         self.store.upsert_step(rec)
+        if existing is None or (rec.status, rec.attempt) != (existing.status, existing.attempt):
+            self.event_log.append(
+                "step.updated",
+                step_key=step_key,
+                payload={"stage": stage, "cycle": rec.cycle, "status": rec.status, "attempt": rec.attempt},
+            )
         return rec
 
     def record_step_error(self, step_key: str, stage: str, error_text: str, category: str) -> tuple[StepStateRecord, bool]:

@@ -62,7 +62,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/runs/{run_id}/events")
-    async def get_run_events(run_id: str, request: Request, after_seq: int = 0):
+    async def get_run_events(run_id: str, request: Request, after_seq: int = 0, envelope: bool = False):
         run = controller.store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
@@ -76,7 +76,9 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         events_path = engine.event_log_path(run.run_slug)
 
         return StreamingResponse(
-            stream_run_events(events_path, run_id=run_id, last_event_id=cursor),
+            stream_run_events(
+                events_path, run_id=run_id, last_event_id=cursor, event_name="run.event" if envelope else None
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -118,9 +120,9 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/runs/{run_id}/diff")
-    def get_diff(run_id: str):
+    def get_diff(run_id: str, include_run_artifacts: bool = True):
         try:
-            return controller.get_diff(run_id).model_dump(mode="json")
+            return controller.get_diff(run_id, include_run_artifacts=include_run_artifacts).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

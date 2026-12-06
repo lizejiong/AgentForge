@@ -36,11 +36,12 @@ from agentforge.control.models import (
     RunSnapshot,
 )
 from agentforge.control.resolver import WorkspaceResolver
-from agentforge.engine.workflow import WorkflowEngine
+from agentforge.engine.workflow import WorkflowEngine, planned_stages
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.gates import check_report_validity, run_plan_gate
 from agentforge.kernel.git_manager import GitError, GitManager, make_run_slug
 from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
+from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import (
     EventLog,
     RunRecord,
@@ -253,6 +254,14 @@ class WorkflowController:
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
         engine = self._engine_for_run(run)
+        meta = engine.load_run_meta(run.run_slug)
+        requirement = meta.get("requirement_text")
+        title = ""
+        if isinstance(requirement, str) and requirement.strip():
+            title = redact_text(requirement).strip().partition("\n")[0].partition("。")[0].strip()
+            if len(title) > 72:
+                title = f"{title[:72].rstrip()}…"
+        project = self.store.get_project(run.project_id)
         lock_insp = inspect_run_lock(engine.run_lock_file(run.run_slug), self.store, run_id)
         steps = self.store.list_steps(run_id)
         invs = self.store.list_invocations(run_id)
@@ -286,6 +295,9 @@ class WorkflowController:
             run_id=run.run_id,
             project_id=run.project_id,
             run_slug=run.run_slug,
+            title=title or run.run_slug,
+            project_name=project.name if project else "",
+            planned_stages=planned_stages(run.entry_mode, bool(meta.get("include_stage3", True))),
             entry_mode=run.entry_mode,
             hitl_mode=run.hitl_mode,
             status=run.status,
@@ -567,15 +579,16 @@ class WorkflowController:
         finally:
             lock.release(keep_record_if_residual=True)
 
-    def get_diff(self, run_id: str) -> DiffSnapshot:
+    def get_diff(self, run_id: str, include_run_artifacts: bool = True) -> DiffSnapshot:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
         engine = self._engine_for_run(run)
         integ_dir = engine.git.integration_dir(run.run_slug)
         head_sha = engine.git.get_head_sha(integ_dir)
-        files = engine.git.changed_files(run.base_commit_sha, head_sha, integ_dir)
-        diff = engine.git.unified_diff(run.base_commit_sha, head_sha, integ_dir)
+        pathspecs = () if include_run_artifacts else (".", ":(exclude,top).agentforge/runs/**")
+        files = engine.git.changed_files(run.base_commit_sha, head_sha, integ_dir, pathspecs=pathspecs)
+        diff = engine.git.unified_diff(run.base_commit_sha, head_sha, integ_dir, pathspecs=pathspecs)
         return DiffSnapshot(
             run_id=run_id,
             base_commit_sha=run.base_commit_sha,

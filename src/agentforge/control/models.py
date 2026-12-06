@@ -59,6 +59,9 @@ class RunSnapshot(BaseModel):
     run_id: str
     project_id: str
     run_slug: str
+    title: str = ""
+    project_name: str = ""
+    planned_stages: list[str] = Field(default_factory=list)
     entry_mode: str
     hitl_mode: str
     status: str

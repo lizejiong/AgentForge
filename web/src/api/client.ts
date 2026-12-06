@@ -53,6 +53,9 @@ export interface RunSnapshot {
   run_id: string;
   project_id: string;
   run_slug: string;
+  title?: string;
+  project_name?: string;
+  planned_stages?: string[];
   entry_mode: string;
   hitl_mode: string;
   status: string;
@@ -164,6 +167,14 @@ export interface SSEEvent {
   payload: Record<string, unknown>;
 }
 
+export type StreamStatus = "connecting" | "connected" | "reconnecting" | "offline";
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 declare global {
   interface Window {
     __AF_TOKEN__?: string;
@@ -187,15 +198,23 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, { ...init, headers });
   if (!resp.ok) {
     const body = await resp.text();
-    throw new Error(`HTTP ${resp.status}: ${body}`);
+    let detail = body;
+    try {
+      const payload: { detail?: unknown } = JSON.parse(body);
+      if (typeof payload?.detail === "string") detail = payload.detail;
+    } catch {
+      // A proxy or server error can return a plain response body.
+    }
+    throw new ApiError(resp.status, detail || resp.statusText);
   }
   return resp.json() as Promise<T>;
 }
 
 export const api = {
-  getDoctor: () => apiFetch<DoctorSnapshot>("/api/doctor"),
-  listRuns: () => apiFetch<{ runs: RunSnapshot[] }>("/api/runs"),
-  getRun: (runId: string) => apiFetch<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`),
+  getDoctor: (signal?: AbortSignal) => apiFetch<DoctorSnapshot>("/api/doctor", { signal }),
+  listRuns: (signal?: AbortSignal) => apiFetch<{ runs: RunSnapshot[] }>("/api/runs", { signal }),
+  getRun: (runId: string, signal?: AbortSignal) =>
+    apiFetch<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, { signal }),
   createRun: (payload: {
     project_id: string;
     entry_mode: string;
@@ -208,20 +227,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getArtifact: (runId: string, relPath: string) =>
-    apiFetch<ArtifactResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts/${relPath}`),
+  getArtifact: (runId: string, relPath: string, signal?: AbortSignal) =>
+    apiFetch<ArtifactResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodePath(relPath)}`, { signal }),
   putArtifact: (runId: string, relPath: string, content: string) =>
-    apiFetch<ArtifactResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts/${relPath}`, {
+    apiFetch<ArtifactResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodePath(relPath)}`, {
       method: "PUT",
       body: JSON.stringify({ content }),
     }),
-  getDiff: (runId: string) => apiFetch<DiffSnapshot>(`/api/runs/${encodeURIComponent(runId)}/diff`),
-  getQuestions: (runId: string) =>
-    apiFetch<{ questions: ClarificationQuestion[] }>(`/api/runs/${encodeURIComponent(runId)}/questions`),
-  getTasksDag: (runId: string) =>
-    apiFetch<TaskDAGResponse>(`/api/runs/${encodeURIComponent(runId)}/tasks`),
-  getFindings: (runId: string) =>
-    apiFetch<FindingsResponse>(`/api/runs/${encodeURIComponent(runId)}/findings`),
+  getDiff: (runId: string, includeRunArtifacts: boolean, signal?: AbortSignal) =>
+    apiFetch<DiffSnapshot>(
+      `/api/runs/${encodeURIComponent(runId)}/diff?include_run_artifacts=${includeRunArtifacts}`, { signal },
+    ),
+  getQuestions: (runId: string, signal?: AbortSignal) =>
+    apiFetch<{ questions: ClarificationQuestion[] }>(`/api/runs/${encodeURIComponent(runId)}/questions`, { signal }),
+  getTasksDag: (runId: string, signal?: AbortSignal) =>
+    apiFetch<TaskDAGResponse>(`/api/runs/${encodeURIComponent(runId)}/tasks`, { signal }),
+  getFindings: (runId: string, signal?: AbortSignal) =>
+    apiFetch<FindingsResponse>(`/api/runs/${encodeURIComponent(runId)}/findings`, { signal }),
   submitClarify: (runId: string, answers: { question_id: string; selected_option: string; rationale?: string }[]) =>
     apiFetch(`/api/runs/${encodeURIComponent(runId)}/clarify`, {
       method: "POST",
@@ -240,16 +262,27 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ waiver_reason }),
     }),
-  subscribeEvents: (runId: string, onEvent: (ev: SSEEvent) => void): EventSource => {
-    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
-    es.onmessage = (e) => {
+  subscribeEvents: (
+    runId: string,
+    afterSeq: number,
+    onEvent: (event: SSEEvent) => void,
+    onStatus: (status: StreamStatus) => void,
+  ): EventSource => {
+    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?envelope=true&after_seq=${afterSeq}`);
+    es.onopen = () => onStatus("connected");
+    es.onerror = () => onStatus(es.readyState === EventSource.CLOSED ? "offline" : "reconnecting");
+    const receive = (message: MessageEvent<string>) => {
       try {
-        onEvent(JSON.parse(e.data) as SSEEvent);
+        const event = JSON.parse(message.data) as SSEEvent;
+        if (event?.run_id === runId && Number.isSafeInteger(event.seq)) onEvent(event);
       } catch {
-        // ignore malformed keepalive
+        // Ignore malformed events.
       }
     };
-    const knownTypes = [
+    es.onmessage = receive;
+    // Older servers stream each event under its own name.
+    for (const name of [
+      "run.event",
       "run.created",
       "run.paused_hitl",
       "run.escalated",
@@ -266,17 +299,18 @@ export const api = {
       "invocation.started",
       "invocation.progress",
       "invocation.finished",
+      "invocation.session_captured",
       "reconcile.merge_recovered",
-    ];
-    for (const t of knownTypes) {
-      es.addEventListener(t, (e: MessageEvent) => {
-        try {
-          onEvent(JSON.parse(e.data) as SSEEvent);
-        } catch {
-          // ignore
-        }
-      });
+      "run.cross_stage_rollback",
+      "step.updated",
+      "stage3.final_approval_stale",
+    ]) {
+      es.addEventListener(name, receive);
     }
     return es;
   },
 };
+
+function encodePath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
