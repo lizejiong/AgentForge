@@ -2,7 +2,7 @@ import { RunSnapshot, SSEEvent, StepState, TaskDAGItem } from "../api/client";
 
 export const stages = ["stage1", "stage2", "stage3"] as const;
 export type Stage = (typeof stages)[number];
-type Tone = "neutral" | "active" | "good" | "warning" | "danger";
+export type Tone = "neutral" | "active" | "good" | "warning" | "danger";
 
 export const stageName: Record<Stage, string> = {
   stage1: "规格设计",
@@ -35,6 +35,10 @@ const states: Record<string, { label: string; tone: Tone }> = {
   CANCELED: { label: "已取消", tone: "neutral" },
   CANCELING: { label: "正在取消", tone: "warning" },
   CANCEL_PENDING_CLEANUP: { label: "待确认清理", tone: "warning" },
+  STALE: { label: "报告过期待复验", tone: "warning" },
+  UNAVAILABLE: { label: "仓库不可用", tone: "danger" },
+  pending: { label: "待启动", tone: "neutral" },
+  reference: { label: "只读参考", tone: "neutral" },
 };
 
 export function statusInfo(status: string) {
@@ -45,7 +49,7 @@ export function stageStatus(run: RunSnapshot, stage: Stage): string {
   const order: readonly string[] = run.planned_stages?.length ? run.planned_stages
     : run.entry_mode === "verify" ? ["stage3"]
     : run.entry_mode === "design" ? ["stage1"]
-    : run.entry_mode === "lite" || run.entry_mode === "manual" ? ["stage2", "stage3"]
+    : ["lite", "manual", "requirement"].includes(run.entry_mode) ? ["stage2", "stage3"]
     : stages;
   const index = order.indexOf(stage);
   if (index < 0) return "SKIPPED";
@@ -85,6 +89,11 @@ const stepNames: Record<string, string> = {
   "S3-Triage": "排查测试失败",
   "S3-Audit": "核对验收标准",
   "S3-FinalApproval": "最终验收审批",
+  "R-Analyze": "分析资料与仓库",
+  "R-Impact": "筛选候选仓库",
+  "R-Plan": "编制交付计划",
+  "R-Dispatch": "派发仓库运行",
+  "R-Integration": "跨仓联调验收",
   init: "准备运行",
   completed: "运行结束",
 };
@@ -115,6 +124,8 @@ export interface ArtifactItem {
 
 const artifactNames: Record<string, string> = {
   "spec/prd.md": "需求规格",
+  "spec/context.md": "交付上下文与契约",
+  "spec/requirement.json": "需求溯源信息",
   "spec/td.md": "技术设计",
   "spec/td-verification.yaml": "设计复核记录",
   "spec/repo-context.md": "仓库上下文",
@@ -193,7 +204,7 @@ export function artifactForEvent(event: SSEEvent): string | undefined {
 }
 
 export const eventDetail = (event: SSEEvent) =>
-  [event.payload.message, event.payload.error_summary, event.payload.error]
+  [event.payload.message, event.payload.text, event.payload.error_summary, event.payload.error]
     .find((value): value is string => typeof value === "string" && value.length > 0) ?? "";
 
 export function describeEvent(event: SSEEvent, tasks: TaskDAGItem[] = []): { title: string; tone: Tone } | null {
@@ -211,6 +222,7 @@ export function describeEvent(event: SSEEvent, tasks: TaskDAGItem[] = []): { tit
     case "run.cancel_requested": return { title: "已请求取消", tone: "warning" };
     case "run.cancel_pending_cleanup": return { title: "等待确认清理", tone: "warning" };
     case "run.cross_stage_rollback": return { title: "流程回退 · 进入新一轮", tone: "warning" };
+    case "run.reverify_started": return { title: "开始新一轮验收复核", tone: "active" };
     case "run.rollback_cap_exceeded": return { title: "流程已达到回退上限", tone: "danger" };
     case "wave.failed": return { title: "任务波次失败", tone: "danger" };
     case "task.merged": return { title: step + " · 已合入", tone: "good" };
@@ -224,6 +236,20 @@ export function describeEvent(event: SSEEvent, tasks: TaskDAGItem[] = []): { tit
         ? "（第 " + event.payload.attempt + " 次）" : "";
       return { title: step + " · " + info.label + attempt, tone: info.tone };
     }
+    case "requirement.created": return { title: "创建需求", tone: "neutral" };
+    case "requirement.analysis_started": return { title: "开始分析资料与仓库", tone: "active" };
+    case "requirement.impact_selected": return { title: "已筛选候选仓库", tone: "good" };
+    case "requirement.plan_generated": return { title: "已生成交付计划", tone: "good" };
+    case "requirement.analysis_failed": return { title: "资料分析失败", tone: "danger" };
+    case "requirement.plan_approved": return { title: "已批准交付计划", tone: "good" };
+    case "requirement.repo_dispatched": return { title: (step || "派发仓库运行"), tone: "active" };
+    case "requirement.integration_checked":
+      return {
+        title: event.payload.passed === false ? "跨仓联调失败" : "跨仓联调通过",
+        tone: event.payload.passed === false ? "danger" : "good",
+      };
+    case "invocation.started":
+      return event.step_key?.startsWith("R-") ? { title: (step || "分析") + " · Agent 执行中", tone: "active" } : null;
     case "invocation.finished":
       return event.payload.exit_reason === "succeeded" ? null : { title: step + " · Agent 调用未完成", tone: "warning" };
     default: return null;
@@ -270,6 +296,7 @@ export const entryModeLabel: Record<string, string> = {
   standard: "完整流程",
   lite: "快车模式",
   manual: "手写方案",
+  requirement: "来自需求",
   design: "仅规格设计",
   verify: "仅审查验收",
 };

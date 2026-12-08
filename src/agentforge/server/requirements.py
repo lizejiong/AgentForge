@@ -1,0 +1,153 @@
+"""Local console API for business projects and requirement delivery."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import StreamingResponse
+
+from agentforge.requirements.controller import RequirementController
+from agentforge.requirements.models import (
+    BusinessProject,
+    DeliveryPlan,
+    IntegrationEvidence,
+    RequirementRequest,
+)
+from agentforge.server.sse import stream_run_events
+
+
+@contextmanager
+def _errors() -> Iterator[None]:
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def build_requirement_router(controller: RequirementController) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/business-projects")
+    def projects():
+        return controller.projects_with_readiness()
+
+    @router.put("/business-projects")
+    def save_project(project: BusinessProject):
+        with _errors():
+            return controller.save_project(project)
+
+    @router.post("/business-projects/default")
+    def ensure_default_project():
+        with _errors():
+            project, repo_id = controller.ensure_default_project()
+            return {"project": project, "repo_id": repo_id}
+
+    @router.get("/requirements")
+    def list_requirements():
+        with _errors():
+            return {"requirements": controller.list_summaries()}
+
+    @router.post("/requirements")
+    async def create_requirement(
+        spec: Annotated[str, Form()],
+        files: Annotated[list[UploadFile] | None, File()] = None,
+        auto_start: bool = True,
+    ):
+        with _errors():
+            request = RequirementRequest.model_validate_json(spec)
+            sources = [(file.filename or "document", await file.read()) for file in files or []]
+            requirement = controller.create(request, sources)
+            if auto_start and requirement.entry_mode != "standard" and requirement.approved_at:
+                controller.launch(requirement.requirement_id)
+            return controller.status(requirement.requirement_id)
+
+    @router.get("/requirements/{requirement_id}")
+    def status(requirement_id: str):
+        with _errors():
+            return controller.status(requirement_id)
+
+    @router.get("/requirements/{requirement_id}/events")
+    async def requirement_events(
+        requirement_id: str,
+        request: Request,
+        after_seq: int = 0,
+        envelope: bool = True,
+    ):
+        with _errors():
+            controller.store.get(requirement_id)
+        header_id = request.headers.get("last-event-id")
+        cursor = after_seq
+        if header_id and header_id.isdigit():
+            cursor = max(cursor, int(header_id))
+        events_path = controller.event_log_path(requirement_id)
+        return StreamingResponse(
+            stream_run_events(
+                events_path,
+                run_id=requirement_id,
+                last_event_id=cursor,
+                event_name="run.event" if envelope else None,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @router.post("/requirements/{requirement_id}/analyze")
+    async def analyze(requirement_id: str):
+        with _errors():
+            await controller.analyze(requirement_id)
+            return controller.status(requirement_id)
+
+    @router.put("/requirements/{requirement_id}/plan")
+    def save_plan(requirement_id: str, plan: DeliveryPlan):
+        with _errors():
+            controller.save_plan(requirement_id, plan)
+            return controller.status(requirement_id)
+
+    @router.post("/requirements/{requirement_id}/approve")
+    def approve(requirement_id: str, plan: DeliveryPlan):
+        with _errors():
+            controller.approve(requirement_id, plan)
+            return controller.status(requirement_id)
+
+    @router.post("/requirements/{requirement_id}/revise")
+    def revise(requirement_id: str, auto_start: bool = True):
+        with _errors():
+            draft = controller.revise(requirement_id)
+            if auto_start and draft.entry_mode != "standard" and draft.approved_at:
+                controller.launch(draft.requirement_id)
+            return controller.status(draft.requirement_id)
+
+    @router.post("/requirements/{requirement_id}/run")
+    async def dispatch(requirement_id: str, sync: bool = False):
+        with _errors():
+            if not controller.store.get(requirement_id).approved_at:
+                raise ValueError("Approve the plan before dispatching repository Runs.")
+            if sync:
+                await controller.advance(requirement_id)
+            else:
+                controller.launch(requirement_id)
+            return controller.status(requirement_id)
+
+    @router.post("/requirements/{requirement_id}/evidence")
+    def evidence(requirement_id: str, body: IntegrationEvidence):
+        with _errors():
+            return controller.record_evidence(requirement_id, body)
+
+    @router.post("/requirements/{requirement_id}/checks/{ac_id}")
+    async def test(requirement_id: str, ac_id: str):
+        with _errors():
+            return await controller.test_integration(requirement_id, ac_id)
+
+    @router.post("/requirements/{requirement_id}/repos/{repo_id}/reverify")
+    async def reverify_repo(requirement_id: str, repo_id: str, sync: bool = False):
+        with _errors():
+            return await controller.reverify_repository(requirement_id, repo_id, background=not sync)
+
+    return router

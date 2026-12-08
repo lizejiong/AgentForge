@@ -68,6 +68,7 @@ class StageContext:
     skip_plan_approval: bool = False
     requirement_text: str = ""
     manual_spec_text: str = ""
+    reference_paths: dict[str, str] = field(default_factory=dict)
     ro_seq: int = 0
     # Optional test hook for crash injection right after git commit and before SQLite UPDATE
     post_merge_commit_hook: Callable[[str, str], None] | None = None
@@ -217,6 +218,7 @@ async def invoke_readonly_isolated(
         workspace_path=ro_wt,
         workspace_commit_sha=integ_head,
         output_dir=output_dir,
+        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         session_id_to_resume=session_id_to_resume,
         output_schema=schema,
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
@@ -481,7 +483,7 @@ def build_plan_dag_prompt(
         "- 每个任务使用 `TASK-001`、`TASK-002` 等递增编号。\n"
         "- 预计修改文件（`expected_files`）存在交集的任务，必须通过 `depends_on` 声明串行依赖，严禁同波次并行修改同一文件。\n"
         "- 任务依赖图必须为有向无环图（DAG），不能存在循环依赖。\n"
-        "- 为每个任务声明清晰的目标、验收点及建议的自检命令（`self_check_cmd`）。\n"
+        "- 为每个任务声明清晰的目标与行为验收点（`acceptance_criteria`）；任务自检由引擎统一使用仓库配置的测试入口执行，请将 `self_check_cmd` 留空。\n"
         f"- {ac_instr}\n"
         f"{existing_note}"
         f"\n规格与上下文：\n{spec_summary[:10000]}\n{fb}"

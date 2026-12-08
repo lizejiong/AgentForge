@@ -78,7 +78,7 @@ class TDVerificationArtifact(BaseModel):
 
 class SpecBundleArtifact(BaseModel):
     header: ArtifactHeader
-    source: Literal["stage1", "lite", "manual"]
+    source: Literal["stage1", "lite", "manual", "requirement"]
     ac_source: Literal["prd.md", "tasks.yaml"]
     requirement_summary: str
     required_acs: list[str] = Field(default_factory=list)

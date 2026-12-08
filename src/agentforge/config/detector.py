@@ -27,10 +27,13 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
 
     if (repo_root / "pnpm-lock.yaml").exists():
         pm = "pnpm"
+        profile = "js-pnpm"
     elif (repo_root / "yarn.lock").exists():
         pm = "yarn"
+        profile = "js-yarn"
     else:
         pm = "npm run"
+        profile = "js-npm"
 
     def _run(name: str) -> str:
         return f"{pm} {name}"
@@ -58,6 +61,7 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
     env_files = [f for f in (".env", ".env.local") if (repo_root / f).is_file()]
 
     return ProjectCommandsConfig(
+        profile=profile,
         build=build_cmd,
         lint=lint_cmd,
         test=test_cmd,
@@ -91,6 +95,7 @@ def _detect_python(repo_root: Path) -> ProjectCommandsConfig | None:
     env_files = [f for f in (".env",) if (repo_root / f).is_file()]
 
     return ProjectCommandsConfig(
+        profile="python",
         build=None,
         lint=lint_cmd,
         test=test_cmd,
@@ -107,6 +112,7 @@ def _detect_go(repo_root: Path) -> ProjectCommandsConfig | None:
 
     env_files = [f for f in (".env",) if (repo_root / f).is_file()]
     return ProjectCommandsConfig(
+        profile="go",
         build="go build ./...",
         lint="go vet ./...",
         test="go test ./...",
@@ -117,12 +123,33 @@ def _detect_go(repo_root: Path) -> ProjectCommandsConfig | None:
     )
 
 
+def _detect_java(repo_root: Path) -> ProjectCommandsConfig | None:
+    if (repo_root / "pom.xml").is_file():
+        return ProjectCommandsConfig(
+            profile="java-maven",
+            build="mvn -q -DskipTests compile",
+            test="mvn -q test",
+            protected_paths=list(DEFAULT_PROTECTED_PATHS),
+            test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
+        )
+    if (repo_root / "build.gradle").is_file() or (repo_root / "build.gradle.kts").is_file():
+        gradle = "./gradlew" if (repo_root / "gradlew").is_file() else "gradle"
+        return ProjectCommandsConfig(
+            profile="java-gradle",
+            build=f"{gradle} compileJava",
+            test=f"{gradle} test",
+            protected_paths=list(DEFAULT_PROTECTED_PATHS),
+            test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
+        )
+    return None
+
+
 def detect_project_config(repo_root: Path) -> ProjectCommandsConfig:
     """Auto-detect project build/lint/test commands and worktree bootstrap defaults.
 
-    Priority: Python, JS/TS, Go (matching common monorepo/single-repo layouts).
+    Priority: Python, JS/TS, Go, Java (matching common monorepo/single-repo layouts).
     """
-    for detector in (_detect_python, _detect_js_ts, _detect_go):
+    for detector in (_detect_python, _detect_js_ts, _detect_go, _detect_java):
         detected = detector(repo_root)
         if detected is not None:
             return detected

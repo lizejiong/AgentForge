@@ -162,7 +162,14 @@ async def _run_baseline(ctx: StageContext) -> RepoBaselineArtifact:
 
     failed = [c for c in checks if not c.passed]
     healthy = len(failed) == 0
-    failure_summary = "; ".join(f"{c.name} exited {c.exit_code}: {c.excerpt[:200]}" for c in failed) if failed else None
+    failure_summary = (
+        "; ".join(
+            f"[{ctx.repo_root.name}] {c.name} (`{c.command}`) exited {c.exit_code}: {c.excerpt[:200]}"
+            for c in failed
+        )
+        if failed
+        else None
+    )
 
     baseline = RepoBaselineArtifact(
         header=ArtifactHeader(
@@ -195,6 +202,12 @@ async def _run_baseline(ctx: StageContext) -> RepoBaselineArtifact:
 
 def _build_spec_summary(ctx: StageContext, bundle: SpecBundleArtifact) -> str:
     parts = [f"Requirement: {bundle.requirement_summary}"]
+    if bundle.source == "requirement":
+        spec_path = ctx.artifacts.rel_path("spec", "prd.md")
+        context_path = ctx.artifacts.rel_path("spec", "context.md")
+        parts.append(f"Read the complete approved specification at `{spec_path}` and its source excerpts and contracts at `{context_path}`. Follow the frozen AC identifiers from the specification.")
+    if ctx.reference_paths:
+        parts.append("Read-only repository snapshots:\n" + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items()))
     for fname in ("prd.md", "td.md", "manual-spec.md", "decisions.yaml"):
         p = ctx.artifacts.abs_path("spec", fname)
         if p.is_file():
@@ -267,7 +280,7 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
                 summary=payload.summary,
                 ac_frozen=False,
                 acceptance_criteria=payload.acceptance_criteria,
-                tasks=payload.tasks,
+                tasks=[t.model_copy(update={"self_check_cmd": None}) for t in payload.tasks],
             )
             gate_res = run_plan_gate(
                 dag,
@@ -432,6 +445,7 @@ async def _execute_single_task(
             workspace_path=wt_dir,
             workspace_commit_sha=from_sha,
             output_dir=wt_dir,
+            read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
             session_id_to_resume=sid,
             timeout_sec=ctx.config.guardrails.step_timeout_sec,
             max_budget_usd=ctx.config.guardrails.max_budget_usd,
@@ -494,11 +508,15 @@ async def _execute_single_task(
 
 
 async def _run_task_self_check(ctx: StageContext, task: TaskItem, wt_dir: Path) -> tuple[bool, str]:
-    cmd = task.self_check_cmd or ctx.config.project.test
+    # Deterministic engineering rule: always use repository/org configured test entry, never AI-suggested overrides.
+    cmd = ctx.config.project.effective_self_check()
     if not cmd:
         return True, ""
     res = await ctx.cmd_runner.run_check(f"self_check:{task.id}", cmd, cwd=wt_dir)
-    return res.passed, res.excerpt
+    if not res.passed:
+        header = f"[{ctx.repo_root.name}] 自检命令失败：`{cmd}` (exit_code={res.exit_code})\n"
+        return False, header + res.excerpt
+    return True, ""
 
 
 async def _merge_task_into_integration(
@@ -781,6 +799,7 @@ async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
+        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
     res = await ctx.runner.invoke(adapter, delegation)

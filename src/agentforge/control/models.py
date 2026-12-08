@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -20,6 +21,26 @@ class RunRequest(BaseModel):
     skip_plan_approval: bool = False
     include_stage3: bool = True
     slug_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class FrozenRunSpec:
+    """Repository-specific input from a requirement across all unified entry modes."""
+
+    requirement_id: str
+    version: int
+    run_id: str
+    base_ref: str
+    base_commit_sha: str
+    entry_mode: Literal["requirement", "lite", "manual", "verify"] = "requirement"
+    branch_start_sha: str | None = None
+    submitted_commit_sha: str | None = None
+    prd: str = ""
+    context: str = ""
+    provenance: str = ""
+    required_acs: list[str] = field(default_factory=list)
+    optional_acs: list[str] = field(default_factory=list)
+    reference_paths: dict[str, str] = field(default_factory=dict)
 
 
 class ClarifyAnswer(BaseModel):

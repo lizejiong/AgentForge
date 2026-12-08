@@ -1,0 +1,104 @@
+"""Local SQLite storage for requirement records and business projects."""
+
+import os
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from agentforge.requirements.models import BusinessProject, RequirementRecord
+
+
+class RequirementStore:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = (
+            (root or Path(os.environ.get("AGENTFORGE_HUB", Path.home() / ".agentforge" / "hub")))
+            .expanduser()
+            .resolve()
+        )
+        self.db_path = self.root / "requirements.db"
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self.connect() as conn:
+            conn.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            """)
+
+    @contextmanager
+    def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.db_path, timeout=5)) as conn, conn:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def projects(self) -> list[BusinessProject]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT payload FROM business_projects ORDER BY id").fetchall()
+        return [BusinessProject.model_validate_json(row[0]) for row in rows]
+
+    def get_project(self, project_id: str) -> BusinessProject:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM business_projects WHERE id = ?", (project_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown business project: {project_id}")
+        return BusinessProject.model_validate_json(row[0])
+
+    def save_project(self, project: BusinessProject) -> BusinessProject:
+        with self.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO business_projects VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+                (project.project_id, project.model_dump_json()),
+            )
+        return project
+
+    def create(self, record: RequirementRecord) -> RequirementRecord:
+        with self.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO requirements VALUES (?, ?)",
+                (record.requirement_id, record.model_dump_json()),
+            )
+        return record
+
+    def get(self, requirement_id: str) -> RequirementRecord:
+        with self.connect() as conn:
+            return self._load(conn, requirement_id)
+
+    def list(self) -> list[RequirementRecord]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM requirements ORDER BY json_extract(payload, '$.created_at') DESC"
+            ).fetchall()
+        return [RequirementRecord.model_validate_json(row[0]) for row in rows]
+
+    def update(
+        self, requirement_id: str, update: Callable[[RequirementRecord], None]
+    ) -> RequirementRecord:
+        with self.connect(write=True) as conn:
+            record = self._load(conn, requirement_id)
+            update(record)
+            conn.execute(
+                "UPDATE requirements SET payload = ? WHERE id = ?",
+                (record.model_dump_json(), requirement_id),
+            )
+        return record
+
+    @staticmethod
+    def _load(conn: sqlite3.Connection, requirement_id: str) -> RequirementRecord:
+        row = conn.execute(
+            "SELECT payload FROM requirements WHERE id = ?", (requirement_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Requirement not found: {requirement_id}")
+        return RequirementRecord.model_validate_json(row[0])
+
+    def find_run(self, run_id: str) -> tuple[RequirementRecord, str] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """SELECT requirements.payload, child.key FROM requirements,
+                   json_each(requirements.payload, '$.run_ids') AS child WHERE child.value = ?""",
+                (run_id,),
+            ).fetchone()
+        return (RequirementRecord.model_validate_json(row[0]), row[1]) if row else None

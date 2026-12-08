@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { api, ArtifactResponse } from "../api/client";
 import { CopyChip } from "../components/CopyChip";
 import { IconCheck, IconCode, IconCopy, IconFileText } from "../components/Icons";
+import { MarkdownContent } from "../components/MarkdownContent";
 
 interface Props {
   runId: string;
@@ -137,27 +136,7 @@ export function ArtifactDocument({ runId, path, title, revision, draft, onEdit, 
       {!artifact && !readError && <p className="empty-state">正在读取产物…</p>}
       {artifact &&
         (markdown && !sourceMode ? (
-          <div className="markdown">
-            <Markdown
-              skipHtml
-              remarkPlugins={[remarkGfm]}
-              disallowedElements={["img"]}
-              components={{
-                table: ({ children }) => (
-                  <div className="table-wrap">
-                    <table>{children}</table>
-                  </div>
-                ),
-                a: ({ children, href }) => (
-                  <a href={href} target="_blank" rel="noreferrer">
-                    {children}
-                  </a>
-                ),
-              }}
-            >
-              {content}
-            </Markdown>
-          </div>
+          <MarkdownContent content={content} />
         ) : artifact.editable ? (
           <textarea
             rows={16}

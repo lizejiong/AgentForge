@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -21,8 +23,13 @@ class ArtifactUpdateBody(BaseModel):
     content: str
 
 
-def build_api_router(controller: WorkflowController) -> APIRouter:
+def build_api_router(
+    controller: WorkflowController, for_run: Callable[[str], WorkflowController] | None = None
+) -> APIRouter:
     router = APIRouter(prefix="/api")
+
+    def _controller_for_run(run_id: str) -> WorkflowController:
+        return for_run(run_id) if for_run else controller
 
     @router.get("/doctor")
     async def get_doctor(project_id: str | None = None):
@@ -57,13 +64,17 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.get("/runs/{run_id}")
     def get_run(run_id: str):
         try:
-            return controller.get_status(run_id).model_dump(mode="json")
+            return _controller_for_run(run_id).get_status(run_id).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/runs/{run_id}/events")
     async def get_run_events(run_id: str, request: Request, after_seq: int = 0, envelope: bool = False):
-        run = controller.store.get_run(run_id)
+        try:
+            ctrl = _controller_for_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        run = ctrl.store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
 
@@ -72,7 +83,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         if header_id and header_id.isdigit():
             cursor = max(cursor, int(header_id))
 
-        engine = controller._engine_for_run(run)
+        engine = ctrl._engine_for_run(run)
         events_path = engine.event_log_path(run.run_slug)
 
         return StreamingResponse(
@@ -90,11 +101,12 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/clarify")
     async def post_clarify(run_id: str, body: ClarifySubmission, sync: bool = False):
         try:
-            controller.submit_clarify(run_id, body)
+            ctrl = _controller_for_run(run_id)
+            ctrl.submit_clarify(run_id, body)
             if sync:
-                updated = await controller.execute_run(run_id, proceed_from_hitl=True)
+                updated = await ctrl.execute_run(run_id, proceed_from_hitl=True)
                 return {"ok": True, "run_id": run_id, "status": updated.status}
-            controller.launch_background(run_id, proceed_from_hitl=True)
+            ctrl.launch_background(run_id, proceed_from_hitl=True)
             return {"ok": True, "run_id": run_id, "status": "RUNNING"}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -102,7 +114,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.get("/runs/{run_id}/artifacts/{rel_path:path}")
     def get_artifact(run_id: str, rel_path: str):
         try:
-            return controller.get_artifact(run_id, rel_path).model_dump(mode="json")
+            return _controller_for_run(run_id).get_artifact(run_id, rel_path).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ArtifactPathError as exc:
@@ -113,7 +125,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.put("/runs/{run_id}/artifacts/{rel_path:path}")
     def put_artifact(run_id: str, rel_path: str, body: ArtifactUpdateBody):
         try:
-            return controller.put_artifact(run_id, rel_path, body.content).model_dump(mode="json")
+            return _controller_for_run(run_id).put_artifact(run_id, rel_path, body.content).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ArtifactPathError as exc:
@@ -122,7 +134,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.get("/runs/{run_id}/diff")
     def get_diff(run_id: str, include_run_artifacts: bool = True):
         try:
-            return controller.get_diff(run_id, include_run_artifacts=include_run_artifacts).model_dump(mode="json")
+            return _controller_for_run(run_id).get_diff(run_id, include_run_artifacts=include_run_artifacts).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -133,7 +145,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         from agentforge.contracts.spec import QuestionsArtifact
 
         try:
-            art = controller.get_artifact(run_id, "spec/questions.yaml")
+            art = _controller_for_run(run_id).get_artifact(run_id, "spec/questions.yaml")
             parsed = QuestionsArtifact.model_validate(yaml.safe_load(art.content))
             return parsed.model_dump(mode="json")
         except KeyError as exc:
@@ -148,7 +160,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         from agentforge.contracts.impl import TaskDAGArtifact
 
         try:
-            art = controller.get_artifact(run_id, "impl/tasks.yaml")
+            art = _controller_for_run(run_id).get_artifact(run_id, "impl/tasks.yaml")
             parsed = TaskDAGArtifact.model_validate(yaml.safe_load(art.content))
             return parsed.model_dump(mode="json")
         except KeyError as exc:
@@ -163,7 +175,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
         from agentforge.contracts.verify import FindingsArtifact
 
         try:
-            art = controller.get_artifact(run_id, "verify/findings.yaml")
+            art = _controller_for_run(run_id).get_artifact(run_id, "verify/findings.yaml")
             parsed = FindingsArtifact.model_validate(yaml.safe_load(art.content))
             return parsed.model_dump(mode="json")
         except KeyError as exc:
@@ -174,7 +186,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/findings/{fnd_id}/waive")
     def waive_finding(run_id: str, fnd_id: str, body: WaiveFindingRequest):
         try:
-            res = controller.waive_finding(run_id, fnd_id, body.waiver_reason)
+            res = _controller_for_run(run_id).waive_finding(run_id, fnd_id, body.waiver_reason)
             if not res.ok:
                 raise HTTPException(status_code=400, detail=res.message)
             return res.model_dump(mode="json")
@@ -184,7 +196,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/approve")
     async def post_approve(run_id: str, sync: bool = False):
         try:
-            res = await controller.approve(run_id, background=not sync)
+            res = await _controller_for_run(run_id).approve(run_id, background=not sync)
             if not res.ok:
                 raise HTTPException(status_code=422, detail={"message": res.message, "validation_errors": res.validation_errors})
             return res.model_dump(mode="json")
@@ -196,7 +208,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/reject")
     async def post_reject(run_id: str, body: RejectRequest, sync: bool = False):
         try:
-            res = await controller.reject(run_id, body.feedback, background=not sync)
+            res = await _controller_for_run(run_id).reject(run_id, body.feedback, background=not sync)
             if not res.ok:
                 raise HTTPException(status_code=400, detail=res.message)
             return res.model_dump(mode="json")
@@ -208,7 +220,19 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/resume")
     async def post_resume(run_id: str, sync: bool = False):
         try:
-            res = await controller.resume(run_id, background=not sync)
+            res = await _controller_for_run(run_id).resume(run_id, background=not sync)
+            return res.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RunLockBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/runs/{run_id}/reverify")
+    async def post_reverify(run_id: str, sync: bool = False):
+        try:
+            res = await _controller_for_run(run_id).reverify_run(run_id, background=not sync)
+            if not res.ok:
+                raise HTTPException(status_code=400, detail=res.message)
             return res.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -218,7 +242,7 @@ def build_api_router(controller: WorkflowController) -> APIRouter:
     @router.post("/runs/{run_id}/cancel")
     async def post_cancel(run_id: str):
         try:
-            res = await controller.request_cancel(run_id)
+            res = await _controller_for_run(run_id).request_cancel(run_id)
             return res.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

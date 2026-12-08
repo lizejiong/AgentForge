@@ -155,6 +155,9 @@ class ClaudeCodeAdapter(AgentAdapter):
             if delegation.max_budget_usd is not None:
                 args.extend(["--max-budget-usd", str(delegation.max_budget_usd)])
 
+        for ro_dir in delegation.read_only_dirs:
+            args.extend(["--add-dir", str(ro_dir)])
+
         resumed = False
         if delegation.session_id_to_resume:
             args.extend(["--resume", delegation.session_id_to_resume])

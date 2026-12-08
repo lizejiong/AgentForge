@@ -1,26 +1,34 @@
 import { useEffect, useState } from "react";
 import { BrandMark, IconArrowLeft, IconMoon, IconSun } from "./components/Icons";
-import { OverviewPage } from "./pages/OverviewPage";
+import { RequirementsPage } from "./pages/RequirementsPage";
+import { RequirementWorkspace } from "./pages/RequirementWorkspace";
 import { RunWorkspace } from "./pages/RunWorkspace";
 
 type Theme = "light" | "dark";
 
-function selectedRun(): string | null {
-  return new URLSearchParams(window.location.search).get("run") || null;
+interface Selection {
+  runId: string | null;
+  requirementId: string | null;
+}
+
+function selectionFromUrl(): Selection {
+  const params = new URLSearchParams(window.location.search);
+  return { runId: params.get("run"), requirementId: params.get("requirement") };
 }
 
 function initialTheme(): Theme {
   try {
-    const stored = window.localStorage.getItem("af-theme");
-    if (stored === "light" || stored === "dark") return stored;
+    const saved = window.localStorage.getItem("af-theme");
+    if (saved === "light" || saved === "dark") return saved;
   } catch {
-    // Ignore storage access errors.
+    // Ignore storage restriction.
   }
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 export function App() {
-  const [runId, setRunId] = useState(selectedRun);
+  const [selection, setSelection] = useState(selectionFromUrl);
+  const { runId, requirementId } = selection;
   const [theme, setTheme] = useState<Theme>(initialTheme);
 
   useEffect(() => {
@@ -28,35 +36,41 @@ export function App() {
     try {
       window.localStorage.setItem("af-theme", theme);
     } catch {
-      // Ignore storage access errors.
+      // Ignore storage restriction.
     }
   }, [theme]);
 
   useEffect(() => {
-    const update = () => setRunId(selectedRun());
+    const update = () => setSelection(selectionFromUrl());
     window.addEventListener("popstate", update);
     return () => window.removeEventListener("popstate", update);
   }, []);
 
-  const navigate = (id: string | null) => {
-    if (id === runId) return;
+  const navigate = (next: Selection) => {
     const url = new URL(window.location.href);
-    if (id) url.searchParams.set("run", id);
-    else url.searchParams.delete("run");
+    url.searchParams.delete("view");
+    for (const [param, value] of [
+      ["run", next.runId],
+      ["requirement", next.requirementId],
+    ] as const) {
+      if (value) url.searchParams.set(param, value);
+      else url.searchParams.delete(param);
+    }
     url.hash = "";
     window.history.pushState(null, "", url);
-    setRunId(id);
+    setSelection(next);
     window.scrollTo(0, 0);
   };
+
+  const showHome = () => navigate({ runId: null, requirementId: null });
+  const openRequirement = (id: string) => navigate({ runId: null, requirementId: id });
 
   const toggleTheme = () => {
     const root = document.documentElement;
     root.classList.add("theme-switching");
-    setTheme((current) => (current === "light" ? "dark" : "light"));
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        root.classList.remove("theme-switching");
-      });
+      window.requestAnimationFrame(() => root.classList.remove("theme-switching"));
     });
   };
 
@@ -70,19 +84,26 @@ export function App() {
               href="/"
               onClick={(event) => {
                 event.preventDefault();
-                navigate(null);
+                showHome();
               }}
             >
               <BrandMark size={22} />
               <span>AgentForge</span>
               <span className="brand-tag">LOCAL</span>
             </a>
-            {runId && (
+            {(runId || requirementId) && (
               <>
                 <span className="crumb-sep" aria-hidden="true">/</span>
-                <button type="button" className="back-link" onClick={() => navigate(null)}>
+                <button
+                  type="button"
+                  className="back-link"
+                  onClick={() => {
+                    if (runId && requirementId) openRequirement(requirementId);
+                    else showHome();
+                  }}
+                >
                   <IconArrowLeft size={14} />
-                  <span>运行列表</span>
+                  <span>{runId && requirementId ? "返回需求" : "工作台"}</span>
                 </button>
               </>
             )}
@@ -92,16 +113,26 @@ export function App() {
               type="button"
               className="ghost icon-btn"
               onClick={toggleTheme}
-              title={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
-              aria-label={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
+              title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+              aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
             >
-              {theme === "light" ? <IconMoon size={16} /> : <IconSun size={16} />}
+              {theme === "dark" ? <IconSun size={17} /> : <IconMoon size={17} />}
             </button>
           </div>
         </div>
       </header>
       <main className="app-main">
-        {runId ? <RunWorkspace key={runId} runId={runId} /> : <OverviewPage onSelectRun={navigate} />}
+        {runId ? (
+          <RunWorkspace key={runId} runId={runId} />
+        ) : requirementId ? (
+          <RequirementWorkspace
+            key={requirementId}
+            id={requirementId}
+            openRequirement={openRequirement}
+          />
+        ) : (
+          <RequirementsPage onSelectRequirement={openRequirement} />
+        )}
       </main>
     </>
   );

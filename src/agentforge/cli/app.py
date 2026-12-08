@@ -12,6 +12,7 @@ import uvicorn
 import yaml
 
 from agentforge.cli.interactive import prompt_clarification_questions, prompt_hitl_decision
+from agentforge.cli.requirements import app as requirement_app
 from agentforge.cli.views import (
     console,
     render_cost,
@@ -31,6 +32,7 @@ from agentforge.kernel.lock import RunLockBusyError
 from agentforge.server.app import create_app
 
 app = typer.Typer(name="agentforge", help="AgentForge：协议驱动的 AI 原生软件工程平台（外部 Coding Agent + 确定性工程内核）。")
+app.add_typer(requirement_app, name="requirement")
 
 
 def _controller(repo: Path | None = None) -> WorkflowController:

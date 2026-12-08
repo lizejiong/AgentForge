@@ -27,7 +27,7 @@ def planned_stages(entry_mode: str, include_stage3: bool) -> list[str]:
         return ["stage1"]
     if entry_mode == "verify":
         return ["stage3"]
-    if entry_mode in ("lite", "manual"):
+    if entry_mode in ("lite", "manual", "requirement"):
         return ["stage2", "stage3"] if include_stage3 else ["stage2"]
     return ["stage1", "stage2", "stage3"]
 
@@ -196,6 +196,7 @@ class WorkflowEngine:
                 skip_plan_approval=bool(meta.get("skip_plan_approval", False)),
                 requirement_text=str(meta.get("requirement_text", "")),
                 manual_spec_text=str(meta.get("manual_spec_text", "")),
+                reference_paths=meta.get("reference_paths", {}),
                 post_merge_commit_hook=self.post_merge_commit_hook,
                 extra_state=extra,
             )

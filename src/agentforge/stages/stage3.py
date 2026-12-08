@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import yaml
 
 from agentforge.adapters.base import ExitReason, TaskDelegation
@@ -49,7 +51,15 @@ from agentforge.stages.prompts import (
 def _load_spec_and_acs(ctx: StageContext) -> tuple[str, list[str], list[str], int | None, str]:
     """Return (ac_source, required_acs, optional_acs, spec_version, spec_summary)."""
     if ctx.run.entry_mode == "verify":
-        return "none", [], [], None, "Independent branch verification (no SpecBundle)."
+        parts = ["Independent branch verification (no SpecBundle)."]
+        if ctx.requirement_text.strip():
+            parts.append(f"Verification Context:\n{ctx.requirement_text.strip()[:4000]}")
+        if ctx.reference_paths:
+            parts.append(
+                "Read-only repository snapshots:\n"
+                + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items())
+            )
+        return "none", [], [], None, "\n\n".join(parts)
 
     bundle_path = ctx.artifacts.abs_path("spec", "spec-bundle.yaml")
     if not bundle_path.is_file():
@@ -57,6 +67,12 @@ def _load_spec_and_acs(ctx: StageContext) -> tuple[str, list[str], list[str], in
 
     bundle = ctx.artifacts.read_yaml("spec", "spec-bundle.yaml", SpecBundleArtifact)
     parts = [f"Requirement: {bundle.requirement_summary}"]
+    if bundle.source == "requirement":
+        spec_path = ctx.artifacts.rel_path("spec", "prd.md")
+        context_path = ctx.artifacts.rel_path("spec", "context.md")
+        parts.append(f"Use the full approved specification at `{spec_path}` and its source excerpts and contracts at `{context_path}`.")
+    if ctx.reference_paths:
+        parts.append("Read-only repository snapshots:\n" + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items()))
     for fname in ("prd.md", "td.md", "manual-spec.md"):
         p = ctx.artifacts.abs_path("spec", fname)
         if p.is_file():
@@ -96,7 +112,7 @@ async def _freeze_rules(ctx: StageContext) -> tuple[VerificationRulesArtifact, s
             status="frozen",
             producer="engine:kernel",
         ),
-        entry_mode=ctx.run.entry_mode if ctx.run.entry_mode in ("standard", "lite", "manual", "verify") else "standard",  # type: ignore[arg-type]
+        entry_mode=ctx.run.entry_mode if ctx.run.entry_mode in ("standard", "lite", "manual", "verify", "requirement") else "standard",  # type: ignore[arg-type]
         ac_source=ac_source,  # type: ignore[arg-type]
         base_commit_sha=ctx.run.base_commit_sha,
         submitted_commit_sha=submitted_sha,
@@ -232,6 +248,8 @@ async def _run_code_review_and_fix_loop(
                 f"Code Review finding {f.id} flagged REQUIREMENT_AMBIGUITY: {f.title} - {f.description}",
             )
         if f.root_cause == RootCause.DESIGN_OR_PLAN_DEFECT and rules.entry_mode != "verify":
+            if rules.entry_mode == "requirement":
+                ctx.escalate("S3-CR", "ESCALATED_REQUIREMENT", f"Review finding {f.id} requires revising the approved requirement or plan: {f.title}")
             target = "stage1" if rules.entry_mode == "standard" else "stage2"
             raise CrossStageRollbackSignal(target, f"CR finding {f.id} ({f.title}) has root cause DESIGN_OR_PLAN_DEFECT")
 
@@ -302,6 +320,7 @@ async def _apply_fix_in_worktree(
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
+        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
     res = await ctx.runner.invoke(adapter, delegation)
@@ -376,6 +395,7 @@ async def _run_testgen_step(
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
+        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         session_id_to_resume=None,
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
@@ -576,6 +596,8 @@ async def _run_tests_and_triage_loop(
                 # Re-review still blocked after retry cap; stop re-running tests so acceptance gate blocks cleanly
                 return test_report
         elif triage.root_cause == RootCause.DESIGN_OR_PLAN_DEFECT and rules.entry_mode != "verify":
+            if rules.entry_mode == "requirement":
+                ctx.escalate(f"S3-Triage:{t_round + 1}", "ESCALATED_REQUIREMENT", f"Test triage requires revising the approved requirement or plan: {triage.summary}")
             target = "stage1" if rules.entry_mode == "standard" else "stage2"
             raise CrossStageRollbackSignal(target, f"Test triage identified DESIGN_OR_PLAN_DEFECT: {triage.summary}")
         else:

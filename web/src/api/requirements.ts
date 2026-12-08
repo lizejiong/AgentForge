@@ -1,0 +1,240 @@
+import { apiFetch, type SSEEvent, type StreamStatus } from "./client";
+
+export interface Repository {
+  repo_id: string;
+  path: string;
+  base_ref: string;
+  description: string;
+}
+
+export interface IntegrationPreset {
+  id: string;
+  name: string;
+  command: string;
+  repo_ids: string[];
+  description: string;
+}
+
+export interface RepoCommandReadiness {
+  ready: boolean;
+  profile: string | null;
+  org_profile_applied: boolean;
+  has_repo_config: boolean;
+  build: string | null;
+  lint: string | null;
+  self_check: string | null;
+  test: string | null;
+  warning: string | null;
+}
+
+export interface BusinessProject {
+  project_id: string;
+  name: string;
+  repositories: Repository[];
+  integration_presets?: IntegrationPreset[];
+}
+
+export interface ProjectsResponse {
+  projects: BusinessProject[];
+  repo_readiness?: Record<string, RepoCommandReadiness>;
+  default_repo_readiness?: RepoCommandReadiness | null;
+  org_config_path?: string | null;
+}
+
+export type CandidateRole = "suggest" | "write" | "reference";
+export type RequirementEntryMode = "standard" | "lite" | "manual" | "verify";
+
+export interface CandidateRequest {
+  repo_id: string;
+  role: CandidateRole;
+  base_ref?: string;
+  target_ref?: string;
+}
+
+export interface Candidate {
+  repo_id: string;
+  role: CandidateRole;
+  base_ref: string;
+  base_commit_sha: string;
+  target_ref?: string | null;
+  target_commit_sha?: string | null;
+  path: string;
+  description?: string;
+}
+
+export interface RequirementRequest {
+  project_id: string;
+  title: string;
+  description: string;
+  entry_mode: RequirementEntryMode;
+  manual_spec_text?: string;
+  authority: "draft" | "approved";
+  hitl_mode: "standard" | "auto";
+  candidates: CandidateRequest[];
+  integration_preset_ids?: string[];
+}
+
+export type RequirementLifecycleStatus =
+  | "draft"
+  | "ready"
+  | "running"
+  | "waiting"
+  | "blocked"
+  | "integration"
+  | "retest"
+  | "accepted";
+
+export interface RequirementInfo {
+  requirement_id: string;
+  title: string;
+  project_id: string;
+  project_name: string;
+  entry_mode?: RequirementEntryMode;
+  version: number;
+  created_at: string;
+  approved_at: string | null;
+  status: RequirementLifecycleStatus;
+  current_stage: "stage1" | "stage2" | "stage3";
+  stage_states: Record<string, string>;
+  next_action: string;
+  repo_ids: string[];
+  writable_count: number;
+  run_ids: Record<string, string>;
+}
+
+export interface SourceDocument {
+  source_id: string;
+  name: string;
+  sha256: string;
+  blocks: { ref: string; text: string }[];
+  notes: string[];
+}
+
+export interface Acceptance {
+  id: string;
+  description: string;
+  scope: "repository" | "integration";
+  repo_ids: string[];
+  req_ids: string[];
+  source_refs: string[];
+  required: boolean;
+  command: string;
+}
+
+export interface DeliveryPlan {
+  repositories: { repo_id: string; role: "write" | "reference"; scope: string }[];
+  requirements: { id: string; description: string; source_refs: string[] }[];
+  acceptance: Acceptance[];
+  contracts: { id: string; repo_ids: string[]; content: string }[];
+  dependencies: { producer: string; consumer: string; needs: "contract" | "verified_commit"; contract_id?: string }[];
+  clarifications: { question: string; decision: string }[];
+}
+
+export interface RequirementRecord {
+  requirement_id: string;
+  title: string;
+  project_id: string;
+  entry_mode?: RequirementEntryMode;
+  manual_spec_text?: string;
+  integration_preset_ids?: string[];
+  version: number;
+  created_at: string;
+  approved_at: string | null;
+  authority: "draft" | "approved";
+  hitl_mode: "standard" | "auto";
+  description: string;
+  candidates: Candidate[];
+  sources: SourceDocument[];
+  primary_source_id: string | null;
+  plan: DeliveryPlan | null;
+  previous_requirement_id: string | null;
+  run_ids: Record<string, string>;
+  dispatch_error: string | null;
+}
+
+export interface RepositoryProgress {
+  repo_id: string;
+  run_id: string | null;
+  status: string;
+  branch: string | null;
+  verified_commit_sha: string | null;
+  current_stage: string | null;
+  current_step: string | null;
+  pause_kind: string | null;
+  detail: string;
+}
+
+export interface IntegrationEvidence {
+  ac_id: string;
+  versions: Record<string, string>;
+  passed: boolean;
+  details: string;
+}
+
+export interface IntegrationProgress {
+  ac_id: string;
+  status: "pending" | "stale" | "passed" | "failed";
+  expected_versions: Record<string, string>;
+  evidence: (IntegrationEvidence & { origin: "automatic" | "external"; recorded_at: string }) | null;
+}
+
+export interface RequirementStatus {
+  requirement: RequirementRecord;
+  status: RequirementLifecycleStatus;
+  repositories: RepositoryProgress[];
+  integration: IntegrationProgress[];
+}
+
+const urlFor = (id: string, path = "") => `/api/requirements/${encodeURIComponent(id)}${path}`;
+const post = (id: string, path: string, body?: object) =>
+  apiFetch<RequirementStatus>(urlFor(id, path), { method: "POST", body: body && JSON.stringify(body) });
+
+export const requirementsApi = {
+  projects: (signal?: AbortSignal) => apiFetch<ProjectsResponse>("/api/business-projects", { signal }),
+  saveProject: (project: BusinessProject) => apiFetch<BusinessProject>("/api/business-projects", {
+    method: "PUT", body: JSON.stringify(project),
+  }),
+  ensureDefaultProject: () =>
+    apiFetch<{ project: BusinessProject; repo_id: string }>("/api/business-projects/default", {
+      method: "POST",
+    }),
+  list: (signal?: AbortSignal) => apiFetch<{ requirements: RequirementInfo[] }>("/api/requirements", { signal }),
+  status: (id: string, signal?: AbortSignal) => apiFetch<RequirementStatus>(urlFor(id), { signal }),
+  create: (spec: RequirementRequest, files: File[]) => {
+    const body = new FormData();
+    body.set("spec", JSON.stringify(spec));
+    files.forEach((file) => body.append("files", file));
+    return apiFetch<RequirementStatus>("/api/requirements", { method: "POST", body });
+  },
+  analyze: (id: string) => post(id, "/analyze"),
+  savePlan: (id: string, plan: DeliveryPlan) => apiFetch<RequirementStatus>(urlFor(id, "/plan"), {
+    method: "PUT", body: JSON.stringify(plan),
+  }),
+  approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
+  dispatch: (id: string) => post(id, "/run"),
+  revise: (id: string) => post(id, "/revise"),
+  evidence: (id: string, evidence: IntegrationEvidence) => post(id, "/evidence", evidence),
+  test: (id: string, acId: string) => post(id, `/checks/${encodeURIComponent(acId)}`),
+  reverifyRepo: (id: string, repoId: string) => post(id, `/repos/${encodeURIComponent(repoId)}/reverify`),
+  subscribeEvents: (
+    id: string,
+    afterSeq: number,
+    onEvent: (event: SSEEvent) => void,
+    onStatus: (status: StreamStatus) => void,
+  ): EventSource => {
+    const es = new EventSource(`${urlFor(id, "/events")}?envelope=true&after_seq=${afterSeq}`);
+    es.onopen = () => onStatus("connected");
+    es.onerror = () => onStatus(es.readyState === EventSource.CLOSED ? "offline" : "reconnecting");
+    const receive = (message: MessageEvent<string>) => {
+      try {
+        const event = JSON.parse(message.data) as SSEEvent;
+        if (event?.run_id === id && Number.isSafeInteger(event.seq)) onEvent(event);
+      } catch {
+        // Ignore malformed events.
+      }
+    };
+    es.onmessage = receive;
+    es.addEventListener("run.event", receive);
+    return es;
+  },
+};

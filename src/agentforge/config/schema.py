@@ -69,14 +69,19 @@ class WorktreeBootstrapConfig(BaseModel):
 
 
 class ProjectCommandsConfig(BaseModel):
+    profile: str | None = None
     build: str | None = None
     lint: str | None = None
+    self_check: str | None = None
     test: str | None = None
     e2e: str | None = None
     test_report: TestReportConfig = Field(default_factory=TestReportConfig)
     protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
     test_file_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_TEST_FILE_PATTERNS))
     worktree_bootstrap: WorktreeBootstrapConfig = Field(default_factory=WorktreeBootstrapConfig)
+
+    def effective_self_check(self) -> str | None:
+        return self.self_check or self.test
 
 
 class AgentForgeConfig(BaseModel):

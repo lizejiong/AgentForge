@@ -31,6 +31,7 @@ from agentforge.control.models import (
     CostSummaryDTO,
     DiffSnapshot,
     DoctorSnapshot,
+    FrozenRunSpec,
     LockStatusDTO,
     RunRequest,
     RunSnapshot,
@@ -66,6 +67,7 @@ class WorkflowController:
         adapter_factory: Callable[[str], AgentAdapter] = get_adapter,
         surface: str = "cli",
         post_merge_commit_hook: Callable[[str, str], None] | None = None,
+        on_run_finished: Callable[[str], None] | None = None,
     ) -> None:
         self.default_repo_root = repo_root.resolve()
         db_path = self.default_repo_root / ".agentforge" / "state" / "agentforge.db"
@@ -75,6 +77,7 @@ class WorkflowController:
         self.adapter_factory = adapter_factory
         self.surface = surface
         self.post_merge_commit_hook = post_merge_commit_hook
+        self.on_run_finished = on_run_finished
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
 
     def _engine_for_run(self, run: RunRecord) -> WorkflowEngine:
@@ -120,14 +123,28 @@ class WorkflowController:
             adapters=adapters,
         )
 
-    def create_run(self, req: RunRequest) -> RunRecord:
+    def create_run(self, req: RunRequest, *, frozen: FrozenRunSpec | None = None) -> RunRecord:
         """Create a RunRecord and initialize its isolated integration branch/worktree."""
         repo_root = self.resolver.resolve_repo_root(req.project_id)
         cfg = load_config(repo_root)
         git = GitManager(repo_root)
         orig_branch, head_sha = git.ensure_valid_non_empty_repo()
 
-        if req.entry_mode == "verify":
+        if frozen:
+            existing = self.store.get_run(frozen.run_id)
+            if existing:
+                return existing
+            base_sha = frozen.base_commit_sha
+            if git.get_ref_sha(f"{base_sha}^{{commit}}") != base_sha:
+                raise GitError(f"Approved base commit {base_sha} is unavailable in {repo_root.name}.")
+            branch_start_sha = frozen.branch_start_sha or base_sha
+            if git.get_ref_sha(f"{branch_start_sha}^{{commit}}") != branch_start_sha:
+                raise GitError(
+                    f"Target commit {branch_start_sha} is unavailable in {repo_root.name}."
+                )
+            orig_branch = frozen.base_ref
+            submitted_sha = frozen.submitted_commit_sha
+        elif req.entry_mode == "verify":
             if req.base_ref:
                 base_sha = git.get_ref_sha(req.base_ref)
                 if not base_sha:
@@ -142,26 +159,27 @@ class WorkflowController:
             submitted_sha = None
 
         hint = req.slug_hint or req.requirement_text[:40] or req.entry_mode
-        run_slug = make_run_slug(hint)
-        run_id = new_id("run")
+        run_id = frozen.run_id if frozen else new_id("run")
+        run_slug = f"requirement-{run_id.removeprefix('run_')}" if frozen else make_run_slug(hint)
         hitl_mode = req.hitl_mode or cfg.guardrails.hitl_mode
-        integ_branch, _ = git.create_integration_worktree(
+        integ_branch, integration_dir = git.create_integration_worktree(
             run_slug,
             branch_start_sha,
             bootstrap=cfg.project.worktree_bootstrap,
         )
 
         now = utc_now_iso()
+        entry_mode = frozen.entry_mode if frozen else req.entry_mode
         start_stage = (
             "stage1"
-            if req.entry_mode in ("standard", "design")
-            else ("stage3" if req.entry_mode == "verify" else "stage2")
+            if entry_mode in ("standard", "design")
+            else ("stage3" if entry_mode == "verify" else "stage2")
         )
         run = RunRecord(
             run_id=run_id,
             project_id=req.project_id,
             run_slug=run_slug,
-            entry_mode=req.entry_mode,
+            entry_mode=entry_mode,
             hitl_mode=hitl_mode,
             status="INIT",
             current_cycle=1,
@@ -174,9 +192,9 @@ class WorkflowController:
             created_at=now,
             updated_at=now,
         )
-        self.store.create_run(run)
-
         engine = self._engine_for_run(run)
+        if frozen and frozen.entry_mode == "requirement":
+            self._write_frozen_run_spec(run, frozen, git, integration_dir, req.requirement_text)
         engine.save_run_meta(
             run_slug,
             {
@@ -184,19 +202,59 @@ class WorkflowController:
                 "manual_spec_text": req.manual_spec_text,
                 "skip_plan_approval": req.skip_plan_approval,
                 "include_stage3": req.include_stage3,
+                **({"reference_paths": frozen.reference_paths} if frozen else {}),
             },
         )
+        self.store.create_run(run)
         event_log = EventLog(engine.event_log_path(run_slug), run_id=run_id)
         event_log.append(
             "run.created",
             payload={
-                "entry_mode": req.entry_mode,
+                "entry_mode": entry_mode,
                 "hitl_mode": hitl_mode,
                 "base_commit_sha": base_sha,
                 "integration_branch": integ_branch,
             },
         )
         return run
+
+    @staticmethod
+    def _write_frozen_run_spec(
+        run: RunRecord, frozen: FrozenRunSpec, git: GitManager, integration_dir: Path, title: str
+    ) -> None:
+        validation = validate_prd_markdown(frozen.prd)
+        if not validation.valid:
+            raise ValueError("Invalid repository specification: " + " / ".join(validation.errors))
+        artifacts = ArtifactManager(integration_dir, run.run_slug)
+        names = ("prd.md", "context.md", "requirement.json")
+        paths = [artifacts.rel_path("spec", name) for name in names]
+        for name, content in zip(names, (frozen.prd, frozen.context, frozen.provenance), strict=True):
+            artifacts.write_text("spec", name, content)
+        bundle = SpecBundleArtifact(
+            header=ArtifactHeader(
+                artifact_id="REQ-SPEC-REPOSITORY",
+                artifact_type="spec_bundle",
+                run_id=run.run_id,
+                stage="stage2",
+                version=frozen.version,
+                status="frozen",
+                producer="engine:requirement",
+                derived_from=paths,
+            ),
+            source="requirement",
+            ac_source="prd.md",
+            requirement_summary=title,
+            required_acs=frozen.required_acs,
+            optional_acs=frozen.optional_acs,
+            files=artifacts.compute_digests(paths),
+        )
+        artifacts.write_yaml("spec", "spec-bundle.yaml", bundle)
+        git.commit_all(
+            integration_dir,
+            subject="docs(af): freeze approved repository specification",
+            trailers={"AgentForge-Run": run.run_id, "AgentForge-Requirement": frozen.requirement_id},
+            paths=[*paths, artifacts.rel_path("spec", "spec-bundle.yaml")],
+        )
 
     async def execute_run(
         self,
@@ -242,6 +300,9 @@ class WorkflowController:
                         status="FAILED",
                         pause_context={"error": str(exc)},
                     )
+            finally:
+                if self.on_run_finished:
+                    self.on_run_finished(run_id)
 
         self._bg_tasks[run_id] = asyncio.create_task(_runner())
 
@@ -538,6 +599,99 @@ class WorkflowController:
             run_id=run_id,
             status=updated.status,
             message=updated.pause_context.get("reconcile_message") or updated.pause_context.get("message") or updated.status,
+        )
+
+    async def reverify_run(self, run_id: str, background: bool = False) -> ControlResult:
+        """Start a fresh Stage 3 verification cycle on the current integration branch HEAD (e.g. after manual fixes made a COMPLETED run STALE)."""
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if run.status not in ("COMPLETED", "ESCALATED", "FAILED"):
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message=f"Run in status '{run.status}' cannot start a fresh verification cycle.",
+            )
+        if run.current_stage != "stage3" or not run.submitted_commit_sha:
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="Only runs that have completed implementation and entered Stage 3 can be reverified.",
+            )
+        engine = self._engine_for_run(run)
+        meta = engine.load_run_meta(run.run_slug)
+        if "stage3" not in planned_stages(run.entry_mode, bool(meta.get("include_stage3", True))):
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="This run does not include Stage 3 verification.",
+            )
+        insp = inspect_run_lock(engine.run_lock_file(run.run_slug), self.store, run_id)
+        if insp.locked:
+            raise RunLockBusyError(run_id=run_id, owner_pid=insp.owner_pid, possibly_stuck=insp.possibly_stuck)
+
+        integ_dir = engine.git.integration_dir(run.run_slug)
+        if not integ_dir.exists():
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="Integration worktree does not exist; cannot reverify.",
+            )
+        if run.entry_mode != "verify":
+            spec_bundle = integ_dir / ".agentforge" / "runs" / run.run_slug / "spec" / "spec-bundle.yaml"
+            if not spec_bundle.is_file():
+                return ControlResult(
+                    ok=False,
+                    run_id=run_id,
+                    status=run.status,
+                    message="Frozen specification bundle is missing; cannot reverify without Stage 1/2 artifacts.",
+                )
+        if not engine.git.is_clean(integ_dir):
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="Integration worktree has uncommitted changes. Commit or revert them before reverifying.",
+            )
+
+        head_sha = engine.git.get_head_sha(integ_dir)
+        new_cycle = run.current_cycle + 1
+        self.store.update_run(
+            run_id,
+            status="INIT",
+            current_cycle=new_cycle,
+            current_stage="stage3",
+            current_step="reverify",
+            submitted_commit_sha=head_sha,
+            verified_commit_sha=None,
+            pause_reason=None,
+            pause_context={},
+        )
+        event_log = EventLog(engine.event_log_path(run.run_slug), run_id=run_id)
+        event_log.append(
+            "run.reverify_started",
+            payload={"cycle": new_cycle, "submitted_commit_sha": head_sha},
+        )
+
+        if background:
+            self.launch_background(run_id)
+            return ControlResult(
+                ok=True,
+                run_id=run_id,
+                status="RUNNING",
+                message=f"Starting Stage 3 verification cycle {new_cycle} on {head_sha[:8]}.",
+            )
+
+        updated = await self.execute_run(run_id)
+        return ControlResult(
+            ok=True,
+            run_id=run_id,
+            status=updated.status,
+            message=updated.pause_context.get("message") or updated.status,
         )
 
     async def request_cancel(self, run_id: str) -> ControlResult:

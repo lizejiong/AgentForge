@@ -10,6 +10,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agentforge.control.controller import WorkflowController
+from agentforge.requirements.controller import RequirementController
+from agentforge.requirements.store import RequirementStore
+from agentforge.server.requirements import build_requirement_router
 from agentforge.server.routes import build_api_router
 
 UI_DIST_DIR = Path(__file__).resolve().parent.parent / "ui_dist"
@@ -20,6 +23,7 @@ def create_app(
     controller: WorkflowController,
     port: int = 8765,
     session_token: str | None = None,
+    requirement_store: RequirementStore | None = None,
 ) -> FastAPI:
     token = session_token or secrets.token_urlsafe(32)
     allowed_origins = {
@@ -49,7 +53,9 @@ def create_app(
                 )
         return await call_next(request)
 
-    app.include_router(build_api_router(controller))
+    requirements = RequirementController(controller, requirement_store)
+    app.include_router(build_api_router(controller, requirements.for_run))
+    app.include_router(build_requirement_router(requirements))
 
     assets_dir = UI_DIST_DIR / "assets"
     if assets_dir.is_dir():

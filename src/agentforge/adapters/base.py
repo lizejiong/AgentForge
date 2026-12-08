@@ -75,6 +75,7 @@ class TaskDelegation:
     output_dir: Path
     task_id: str | None = None
     context_files: list[str] = field(default_factory=list)
+    read_only_dirs: list[Path] = field(default_factory=list)
     session_id_to_resume: str | None = None
     output_schema: dict[str, Any] | None = None
     timeout_sec: int = 900

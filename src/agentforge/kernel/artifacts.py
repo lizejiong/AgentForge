@@ -196,10 +196,14 @@ class ArtifactManager:
         (`本次检查`, `本次结果`) accurately reflecting entry_mode, pass/fail, and Unverifiable coexistence.
         """
         not_configured = test_report.parse_mode == "not_configured"
-        if entry_mode == "standard":
-            check_line = "代码审查、自动化测试与需求验收（基于 PRD / TD）"
+        if entry_mode in ("standard", "requirement"):
+            check_line = (
+                "代码审查、自动化测试与本仓验收（基于冻结需求规格）"
+                if entry_mode == "requirement"
+                else "代码审查、自动化测试与需求验收（基于 PRD / TD）"
+            )
             if passed:
-                result_line = "通过：需求已验收"
+                result_line = "通过：本仓已验收" if entry_mode == "requirement" else "通过：需求已验收"
             else:
                 parts: list[str] = []
                 if not_configured:

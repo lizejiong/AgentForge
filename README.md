@@ -91,6 +91,57 @@ af clean                   # 清理无占用的残留 Worktree
 af ui --port 8765
 ```
 
+### 用一条需求交付多个仓库
+
+在本地控制台打开「需求」，通过「项目仓库」登记业务项目及其本地 Git 仓库。新建需求时，可以粘贴正文，也可以导入 Markdown、Word、PDF 和文本契约。已有批准文档时，将主文档放在资料列表首位。图片和流程图附件随原件归档，关键业务规则可补入需求说明。
+
+为本次需求选择改动仓、只读参考仓和基准分支，或让 Agent 从候选仓中分析影响范围。基准分支在建档时解析为具体提交。分析会生成带原文引用的需求、验收标准、共享契约和仓间依赖。审核并批准计划后，系统会按依赖启动各仓的 Run。人工审批模式下可以从需求详情进入子 Run 审批。
+
+仓内验收完成后，在需求页执行跨仓验收。配置了联调命令时，命令在临时目录运行，各仓对应的受验提交位于 `repos/<repo_id>/`，完整组合记录在 `commit-matrix.json`。也可以提交外部环境的实测结果和实际运行提交。每条必选联调都有有效证据后，需求才显示「已验收」。
+
+原始资料、批准计划和跨仓证据存放在 `~/.agentforge/hub/`，可用 `AGENTFORGE_HUB` 指定目录。每仓的 Run 继续由各自的仓库状态库管理，交付分支包含本仓冻结规格、相关资料摘录和源文档摘要。
+
+CLI 示例在本地业务仓库中运行。项目文件中的相对仓库路径以项目文件目录为基准。
+
+```yaml
+# project.yaml
+project_id: sales
+name: 订单系统
+repositories:
+  - repo_id: orders
+    path: ../orders
+    base_ref: main
+    description: 订单状态和订单 API
+  - repo_id: payment
+    path: ../payment
+    base_ref: main
+    description: 支付退款和回调
+```
+
+```yaml
+# requirement.yaml
+project_id: sales
+title: 后台发起订单退款
+authority: approved
+candidates:
+  - repo_id: orders
+    role: write
+  - repo_id: payment
+    role: write
+```
+
+```bash
+af requirement project project.yaml
+af requirement create requirement.yaml --doc 退款需求.docx --doc openapi.yaml
+af requirement analyze <requirement-id> > plan.json
+af requirement approve <requirement-id> --plan plan.json
+af requirement run <requirement-id>
+af requirement status <requirement-id>
+af requirement test <requirement-id> AC-FLOW
+```
+
+按 `analyze` 的输出审阅并编辑计划。CLI 中可以用 `af approve <run-id> --repo <仓库路径>` 处理仓内审批，再运行 `af requirement run` 推进后续仓库。外部联调在 YAML 或 JSON 中提供 `ac_id`、`versions`（仓库标识到实测提交的映射）、`passed` 和 `details`，然后执行 `af requirement evidence <requirement-id> <结果文件>`。公共规格需要调整时，用 `af requirement revise <requirement-id>` 新建修订草稿。
+
 ---
 
 ## 配置说明（`.agentforge/config.yaml`）

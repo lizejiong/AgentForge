@@ -187,9 +187,9 @@ function getToken(): string {
   return meta?.getAttribute("content") ?? "";
 }
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
     ...(init?.headers as Record<string, string> | undefined),
   };
   if (init?.method && init.method !== "GET") {
@@ -256,6 +256,7 @@ export const api = {
       body: JSON.stringify({ feedback }),
     }),
   resume: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),
+  reverify: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/reverify`, { method: "POST" }),
   cancel: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
   waiveFinding: (runId: string, fndId: string, waiver_reason: string) =>
     apiFetch(`/api/runs/${encodeURIComponent(runId)}/findings/${encodeURIComponent(fndId)}/waive`, {

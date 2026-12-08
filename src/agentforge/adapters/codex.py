@@ -133,6 +133,9 @@ class CodexAdapter(AgentAdapter):
             args.extend(["-c", "mcp_servers={}"])
 
         args.extend(["exec", "-C", str(delegation.workspace_path), "--sandbox", sandbox, "--json"])
+        if not (can_resume and delegation.session_id_to_resume):
+            for ro_dir in delegation.read_only_dirs:
+                args.extend(["--add-dir", str(ro_dir)])
 
         if can_resume and delegation.session_id_to_resume:
             args.extend(["resume", delegation.session_id_to_resume, "-"])
