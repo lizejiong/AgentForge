@@ -1,7 +1,4 @@
-"""Mandatory live CLI verification tests (@pytest.mark.live) from TD §9.5.
-
-Run explicitly with `pytest -m live` on a machine where `claude` and/or `codex` CLIs are installed and logged in.
-"""
+"""Live CLI verification tests (@pytest.mark.live); run explicitly via `pytest -m live`."""
 
 from __future__ import annotations
 
@@ -18,23 +15,22 @@ from agentforge.adapters.runner import InvocationRunner
 from agentforge.contracts.base import to_strict_json_schema
 from agentforge.contracts.verify import FindingsPayload
 from agentforge.control.controller import WorkflowController
-from agentforge.control.models import RunRequest
 from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import find_processes_using_dir
-from tests.integration.helpers import init_sample_git_repo
+from tests.integration.helpers import create_run, init_sample_git_repo
 
 
-@pytest.mark.live
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cli_name", ["claude-code", "codex"])
-async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
-    """TD §9.5 必测 ①: Run real read-only structured review; assert report returned AND
-    temp worktree, main repo, and protected branches are 100% untouched.
-    """
+def _require_adapter(cli_name: str):
     binary = "claude" if cli_name == "claude-code" else "codex"
     if not shutil.which(binary):
         pytest.skip(f"{binary} CLI not installed on PATH")
+    return ClaudeCodeAdapter() if cli_name == "claude-code" else CodexAdapter()
 
+
+@pytest.mark.live
+@pytest.mark.parametrize("cli_name", ["claude-code", "codex"])
+async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
+    adapter = _require_adapter(cli_name)
     repo = init_sample_git_repo(tmp_path)
     git = GitManager(repo)
     orig_branch, base_sha = git.ensure_valid_non_empty_repo()
@@ -43,10 +39,8 @@ async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
     before = git.capture_main_repo_snapshot(orig_branch)
 
     ctrl = WorkflowController(repo_root=repo)
-    run = ctrl.create_run(RunRequest(project_id=ctrl.default_project.project_id, entry_mode="verify", hitl_mode="auto"))
+    run = create_run(ctrl, "verify")
     runner = InvocationRunner(ctrl.store, repo / ".agentforge" / "state", run.run_slug)
-    adapter = ClaudeCodeAdapter() if cli_name == "claude-code" else CodexAdapter()
-
     res = await runner.invoke(
         adapter,
         TaskDelegation(
@@ -70,23 +64,14 @@ async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
 @pytest.mark.parametrize("cli_name", ["claude-code", "codex"])
 async def test_live_cancel_leaves_zero_orphan_processes(tmp_path: Path, cli_name: str) -> None:
-    """TD §9.5 必测 ②: Ask agent to spawn a background test process inside task worktree,
-    issue cooperative cancel, and assert zero orphan processes remain and worktree is cleaned.
-    """
-    binary = "claude" if cli_name == "claude-code" else "codex"
-    if not shutil.which(binary):
-        pytest.skip(f"{binary} CLI not installed on PATH")
-
+    adapter = _require_adapter(cli_name)
     repo = init_sample_git_repo(tmp_path)
     ctrl = WorkflowController(repo_root=repo)
-    run = ctrl.create_run(RunRequest(project_id=ctrl.default_project.project_id, entry_mode="verify", hitl_mode="auto"))
-    git = GitManager(repo)
-    _, task_wt = git.create_task_worktree(run.run_slug, "TASK-LIVE", from_sha=run.base_commit_sha)
+    run = create_run(ctrl, "verify")
+    _, task_wt = GitManager(repo).create_task_worktree(run.run_slug, "TASK-LIVE", from_sha=run.base_commit_sha)
     runner = InvocationRunner(ctrl.store, repo / ".agentforge" / "state", run.run_slug)
-    adapter = ClaudeCodeAdapter() if cli_name == "claude-code" else CodexAdapter()
 
     task = asyncio.create_task(
         runner.invoke(
@@ -108,5 +93,4 @@ async def test_live_cancel_leaves_zero_orphan_processes(tmp_path: Path, cli_name
     await asyncio.sleep(5)
     await ctrl.request_cancel(run.run_id)
     res = await asyncio.wait_for(task, timeout=20)
-    assert res.cleanup_confirmed is True
-    assert find_processes_using_dir(task_wt) == []
+    assert res.cleanup_confirmed is True and find_processes_using_dir(task_wt) == []

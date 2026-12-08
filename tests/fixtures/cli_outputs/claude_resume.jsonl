@@ -1,3 +1,0 @@
-{"type":"system","subtype":"init","session_id":"sess_claude_001"}
-{"type":"assistant","session_id":"sess_claude_001","message":{"content":[{"type":"text","text":"Revising based on feedback..."}]}}
-{"type":"result","subtype":"success","session_id":"sess_claude_001","is_error":false,"result":"# Updated PRD\n\n- REQ-001\n- AC-001: Works","total_cost_usd":0.0255,"usage":{"input_tokens":2100,"output_tokens":500}}

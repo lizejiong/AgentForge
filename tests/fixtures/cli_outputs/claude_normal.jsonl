@@ -1,3 +1,0 @@
-{"type":"system","subtype":"init","session_id":"sess_claude_001","tools":["Read","Glob","Grep"]}
-{"type":"assistant","session_id":"sess_claude_001","message":{"content":[{"type":"text","text":"Analyzing repository files..."}]}}
-{"type":"result","subtype":"success","session_id":"sess_claude_001","is_error":false,"result":"{\"summary\":\"ok\",\"findings\":[]}","structured_output":{"summary":"ok","findings":[]},"total_cost_usd":0.0123,"usage":{"input_tokens":1200,"output_tokens":350}}
