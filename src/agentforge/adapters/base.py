@@ -29,6 +29,7 @@ class CapabilityMatrix(BaseModel):
     authenticated: bool
     auth_detail: str
     read_only_enforced: bool
+    sandbox_error: str | None = None
     structured_output: bool
     session_resume: bool
     stream_progress: bool

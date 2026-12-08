@@ -95,6 +95,8 @@ class InvocationRunner:
     ) -> InvocationResult:
         caps = await self.get_capabilities(adapter)
 
+        if caps.sandbox_error:
+            raise ReadOnlyCapabilityError(caps.sandbox_error)
         # TD §3.1: Pre-flight read-only check — NEVER silently downgrade to read-write!
         if delegation.mode == "read_only" and not caps.read_only_enforced:
             raise ReadOnlyCapabilityError(

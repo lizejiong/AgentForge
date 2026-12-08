@@ -37,6 +37,7 @@ from agentforge.requirements.models import (
     IntegrationProgress,
     PlannedRepository,
     Repository,
+    RepositoryDependency,
     RepositoryProgress,
     RequirementItem,
     RequirementRecord,
@@ -45,14 +46,33 @@ from agentforge.requirements.models import (
     RequirementSummary,
     SourceDocument,
 )
-from agentforge.requirements.plan import repository_acceptance, verify_plan
+from agentforge.requirements.plan import (
+    repository_acceptance,
+    verify_plan,
+    verify_repository_dependencies,
+)
 from agentforge.requirements.sources import read_source, render_blocks
 from agentforge.requirements.store import RequirementStore
-from agentforge.requirements.workspace import export_commit, make_writable_and_remove, repository_root
+from agentforge.requirements.workspace import (
+    export_commit,
+    make_writable_and_remove,
+    repository_root,
+)
+
+DEPENDENCY_RULES = (
+    "dependencies 的每条关系连接两个不同的改动仓（role=write），两端都填仓库的 repo_id。"
+    "共享接口约定写入 contracts，跨仓联调写入 acceptance。"
+    "仅在下游确实要等上游受验提交时使用 verified_commit。"
+    "通过已冻结契约协作的仓库可以并行，也可以使用空依赖列表。"
+)
 
 
 class CandidateSelection(BaseModel):
     repo_ids: list[str]
+
+
+class DependencyRepair(BaseModel):
+    dependencies: list[RepositoryDependency]
 
 
 class RequirementController:
@@ -471,10 +491,23 @@ class RequirementController:
                     "把明确选择的仓库和角色列入计划，对候选仓库给出修改或参考的理由。"
                     "为每条需求提供 REQ 编号，每条验收提供唯一 AC 编号。每个改动仓有必选的仓内验收，"
                     "跨仓业务场景分配给 integration 验收，关联参与仓库和 REQ。"
-                    "冻结需要共享的接口契约。依赖区分已冻结的 contract 和启动前需要的 verified_commit。"
+                    f"{DEPENDENCY_RULES}"
                     "联调命令留空，由审阅者提供。仅返回结构化计划。",
                     DeliveryPlan,
                 )
+                try:
+                    verify_repository_dependencies(plan)
+                except ValueError as exc:
+                    context = plan.model_dump(mode="json", include={"repositories", "contracts", "dependencies"})
+                    repaired = await invoke(
+                        "R-RepairDependencies",
+                        f"只修正交付计划的 dependencies，输出修正后的列表。{DEPENDENCY_RULES}\n"
+                        f"校验错误：{exc}\n"
+                        f"仓库、契约和待修正依赖：{json.dumps(context, ensure_ascii=False)}",
+                        DependencyRepair,
+                    )
+                    plan = plan.model_copy(update={"dependencies": repaired.dependencies})
+                    verify_repository_dependencies(plan)
         except Exception as exc:
             event_log.append(
                 "requirement.analysis_failed",
@@ -482,11 +515,10 @@ class RequirementController:
                 payload={"stage": "stage1", "message": str(exc)},
             )
             raise
-        parsed_plan = DeliveryPlan.model_validate(plan)
-        sanitized_plan = parsed_plan.model_copy(
+        sanitized_plan = plan.model_copy(
             update={
                 "acceptance": [
-                    ac.model_copy(update={"command": ""}) for ac in parsed_plan.acceptance
+                    ac.model_copy(update={"command": ""}) for ac in plan.acceptance
                 ]
             }
         )

@@ -1231,7 +1231,8 @@ export function RequirementsPage({
     });
   }, [items, filter, query]);
 
-  const readyAdapters = doctor?.adapters.filter((a) => a.installed && a.authenticated).length ?? 0;
+  const readyAdapters =
+    doctor?.adapters.filter((a) => a.installed && a.authenticated && a.read_only_enforced).length ?? 0;
   const totalAdapters = doctor?.adapters.length ?? 0;
   const envHealthy = Boolean(doctor?.git_ok && readyAdapters > 0);
 
@@ -1507,7 +1508,7 @@ export function RequirementsPage({
                               <IconCheck size={14} /> 支持
                             </span>
                           ) : (
-                            <span className="cap-no">—</span>
+                            <span className="cap-no">{agent.sandbox_error || "—"}</span>
                           )}
                         </td>
                         <td>

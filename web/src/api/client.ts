@@ -5,6 +5,7 @@ export interface CapabilityMatrix {
   authenticated: boolean;
   auth_detail: string;
   read_only_enforced: boolean;
+  sandbox_error?: string | null;
   structured_output: boolean;
   session_resume: boolean;
   stream_progress: boolean;

@@ -91,6 +91,21 @@ af clean                   # 清理无占用的残留 Worktree
 af ui --port 8765
 ```
 
+### Docker 本机控制台
+
+```bash
+docker compose up -d --build
+docker compose exec agentforge codex login --device-auth
+```
+
+打开 [本机工作台](http://127.0.0.1:8767/)。镜像包含 Codex CLI 和同版本的运行组件。环境检查会在文件沙箱里读取一份本地探测文件，启动失败时在工作台显示原因。
+
+`AGENTFORGE_WORKSPACE` 可指定宿主机的仓库目录，容器内入口为 `/workspace`。在同一目录下放置多个仓库时，可以用 `AGENTFORGE_REPO_ROOT` 指定默认仓库的容器路径，并在工作台登记其他仓库。需求记录和 Codex 登录分别保存在命名卷，`AGENTFORGE_DATA_VOLUME` 和 `AGENTFORGE_CODEX_VOLUME` 可指定已有卷。
+
+构建环境已有官方 Codex 下载包时，可执行 `docker build --build-context codex_archives=/path/to/archives -t agentforge-console:local .`，然后用 `docker compose up -d --no-build` 启动。镜像构建时会校验三个归档的 SHA-256。
+
+容器以普通用户运行。沙箱用的系统调用配置基于 Moby 默认规则，补充了创建嵌套隔离环境所需的调用。[原始配置](https://github.com/moby/profiles/blob/9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae/seccomp/default.json) · [Apache 2.0 许可](docker/seccomp-LICENSE)
+
 ### 用一条需求交付多个仓库
 
 在本地控制台打开「需求」，通过「项目仓库」登记业务项目及其本地 Git 仓库。新建需求时，可以粘贴正文，也可以导入 Markdown、Word、PDF 和文本契约。已有批准文档时，将主文档放在资料列表首位。图片和流程图附件随原件归档，关键业务规则可补入需求说明。

@@ -132,7 +132,7 @@ def inspect_repo_commands(repo_root: Path) -> dict[str, Any]:
     warning = (
         None
         if has_test
-        else f"未检测到测试入口（project.test）；请在仓库 .agentforge/config.yaml 或公司 org-config.yaml 中配置。"
+        else "未检测到测试入口（project.test）；请在仓库 .agentforge/config.yaml 或公司 org-config.yaml 中配置。"
     )
     return {
         "ready": has_test,

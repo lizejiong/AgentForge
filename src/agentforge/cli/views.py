@@ -47,7 +47,7 @@ def render_doctor(snap: DoctorSnapshot) -> None:
             a.cli_version,
             "[green]是[/green]" if a.installed else "[red]否[/red]",
             f"{'[green]已登录[/green]' if a.authenticated else '[red]未登录[/red]'} ({a.auth_detail[:28]})",
-            _yn(a.read_only_enforced),
+            a.sandbox_error or _yn(a.read_only_enforced),
             _yn(a.structured_output),
             _yn(a.session_resume),
             _yn(a.stream_progress),

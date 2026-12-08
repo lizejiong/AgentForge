@@ -30,6 +30,10 @@ async def test_requirement_runs_use_frozen_spec_and_check_the_observed_commit_ma
         for key, path in {"payment": payment, "orders": orders}.items()
     }
     executions: list[str] = []
+    fix_dependencies = False
+    invalid_dependencies = [
+        {"producer": "payment", "consumer": "AC-FLOW", "needs": "verified_commit"},
+    ]
 
     def reply(delegation):
         if delegation.step_key == "R-Plan":
@@ -38,7 +42,17 @@ async def test_requirement_runs_use_frozen_spec_and_check_the_observed_commit_ma
             assert "Late refund condition" in (
                 delegation.workspace_path / "sources/S1.md"
             ).read_text(encoding="utf-8")
-            return MockResponse(structured_output=plan)
+            return MockResponse(structured_output={
+                **plan,
+                "dependencies": invalid_dependencies,
+                "clarifications": [{"question": "Confirm refund approval", "decision": ""}],
+            })
+        if delegation.step_key == "R-RepairDependencies":
+            assert "payment → AC-FLOW" in delegation.prompt
+            assert "writable repositories" in delegation.prompt
+            return MockResponse(structured_output={
+                "dependencies": plan["dependencies"] if fix_dependencies else invalid_dependencies,
+            })
         if delegation.step_key == "S2-Plan":
             identifier = "AC-PAYMENT" if "AC-PAYMENT" in delegation.prompt else "AC-ORDERS"
             if identifier == "AC-ORDERS":
@@ -186,10 +200,19 @@ async def test_requirement_runs_use_frozen_spec_and_check_the_observed_commit_ma
         assert record["primary_source_id"] == "S1"
         assert (hub.root / "sources" / record["sources"][0]["sha256"]).read_text() == document
         assert (await api.post(f"{req}/run?sync=true")).status_code == 422
+        failed_analysis = await api.post(f"{req}/analyze")
+        assert failed_analysis.status_code == 422, failed_analysis.text
+        assert "payment → AC-FLOW" in failed_analysis.json()["detail"]
+        assert (await api.get(req)).json()["requirement"]["plan"] is None
+
+        fix_dependencies = True
         analyzed = await api.post(f"{req}/analyze")
         assert analyzed.status_code == 200, analyzed.text
-        assert analyzed.json()["requirement"]["plan"]["acceptance"][2]["id"] == "AC-FLOW"
-        assert analyzed.json()["requirement"]["plan"]["acceptance"][2]["command"] == ""
+        stored_plan = analyzed.json()["requirement"]["plan"]
+        assert stored_plan["acceptance"][2]["id"] == "AC-FLOW"
+        assert stored_plan["acceptance"][2]["command"] == ""
+        assert stored_plan["dependencies"] == [{**plan["dependencies"][0], "contract_id": None}]
+        assert stored_plan["clarifications"] == [{"question": "Confirm refund approval", "decision": ""}]
         changed = subprocess.run(
             [
                 "git",

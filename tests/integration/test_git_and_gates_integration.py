@@ -43,16 +43,14 @@ async def test_wave_first_completed_first_merged_keeps_succeeded_task_and_blocks
                             "ac_refs": ["AC-001"],
                             "expected_files": ["src/a.py"],
                             "depends_on": [],
-                            "self_check_cmd": "true",
                         },
                         {
                             "id": "TASK-002",
-                            "title": "Add module B (fails)",
-                            "objective": "Write src/b.py",
+                            "title": "Change order creation (fails repository tests)",
+                            "objective": "Change the initial order status in src/orders.py",
                             "ac_refs": ["AC-002"],
-                            "expected_files": ["src/b.py"],
+                            "expected_files": ["src/orders.py"],
                             "depends_on": [],
-                            "self_check_cmd": "false",
                         },
                         {
                             "id": "TASK-003",
@@ -61,7 +59,6 @@ async def test_wave_first_completed_first_merged_keeps_succeeded_task_and_blocks
                             "ac_refs": ["AC-001", "AC-002"],
                             "expected_files": ["src/c.py"],
                             "depends_on": ["TASK-001", "TASK-002"],
-                            "self_check_cmd": "true",
                         },
                     ],
                 }
@@ -71,7 +68,9 @@ async def test_wave_first_completed_first_merged_keeps_succeeded_task_and_blocks
             return MockResponse(files_to_write={"src/a.py": "VALUE_A = 42\n"})
         if d.step_key == "S2-Task:TASK-002":
             started_tasks.append("TASK-002")
-            return MockResponse(files_to_write={"src/b.py": "VALUE_B = 0\n"})
+            return MockResponse(files_to_write={
+                "src/orders.py": "def create_order(amount):\n    return {'amount': amount, 'status': 'unpaid'}\n",
+            })
         if d.step_key == "S2-Task:TASK-003":
             started_tasks.append("TASK-003")
             return MockResponse(files_to_write={"src/c.py": "VALUE_C = 1\n"})

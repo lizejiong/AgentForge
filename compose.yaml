@@ -1,0 +1,27 @@
+services:
+  agentforge:
+    build: .
+    image: agentforge-console:local
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:${AGENTFORGE_PORT:-8767}:8767"
+    environment:
+      AGENTFORGE_PORT: "${AGENTFORGE_PORT:-8767}"
+      AGENTFORGE_REPO_ROOT: "${AGENTFORGE_REPO_ROOT:-/workspace}"
+    volumes:
+      - type: bind
+        source: "${AGENTFORGE_WORKSPACE:-.}"
+        target: /workspace
+      - delivery:/tmp/af-demo
+      - codex:/home/agentforge/.codex
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./docker/seccomp.json
+
+volumes:
+  delivery:
+    name: "${AGENTFORGE_DATA_VOLUME:-agentforge-console-data}"
+  codex:
+    name: "${AGENTFORGE_CODEX_VOLUME:-agentforge-console-codex}"

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from agentforge.adapters.base import (
@@ -17,6 +19,31 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
+from agentforge.kernel.command_runner import run_shell_command
+
+
+async def _probe_bundled_sandbox(binary: Path) -> str | None:
+    for name in ("codex-code-mode-host", "codex-exec-server"):
+        if not os.access(binary.with_name(name), os.X_OK):
+            return f"Codex 运行组件缺失或不可执行：{name}"
+
+    with TemporaryDirectory(prefix="af-codex-probe-") as directory:
+        workspace = Path(directory)
+        expected = "agentforge-sandbox-probe\n"
+        (workspace / "probe.txt").write_text(expected, encoding="utf-8")
+        command = shlex.join([
+            str(binary), "--sandbox", "read-only", "sandbox", "--", "/bin/cat", "probe.txt",
+        ])
+        try:
+            result = await run_shell_command(command, cwd=workspace, timeout_sec=5)
+        except OSError as exc:
+            return f"Codex 文件沙箱无法启动：{exc}"
+        if result.exit_code == 0 and result.stdout == expected:
+            return None
+        detail = result.stderr.strip()[:300] or "未能读取探测文件"
+        if result.timed_out:
+            detail = "读取探测文件超时"
+        return f"Codex 文件沙箱检查失败：{detail}"
 
 
 class CodexAdapter(AgentAdapter):
@@ -99,6 +126,11 @@ class CodexAdapter(AgentAdapter):
         except Exception:
             pass
 
+        sandbox_error = None
+        if os.environ.get("AGENTFORGE_CODEX_BUNDLED") == "1":
+            sandbox_error = await _probe_bundled_sandbox(Path(resolved).resolve())
+            read_only_ok = sandbox_error is None
+
         return CapabilityMatrix(
             cli_name=self.cli_name,
             cli_version=version,
@@ -106,6 +138,7 @@ class CodexAdapter(AgentAdapter):
             authenticated=authenticated,
             auth_detail=auth_detail,
             read_only_enforced=read_only_ok,
+            sandbox_error=sandbox_error,
             structured_output=structured_ok,
             session_resume=True,
             stream_progress=True,

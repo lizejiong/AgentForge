@@ -13,6 +13,46 @@ from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.runner import read_stream_chunked_lines
 
+
+@pytest.mark.asyncio
+async def test_bundled_codex_readiness_requires_a_working_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTFORGE_CODEX_BUNDLED", "1")
+    codex = tmp_path / "codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'codex-cli test' ;;\n"
+        "  login) echo 'Logged in' ;;\n"
+        "  exec) echo '--sandbox --output-schema' ;;\n"
+        "  --sandbox)\n"
+        "    if [ \"$AF_TEST_SANDBOX_FAIL\" = 1 ]; then echo 'sandbox unavailable' >&2; exit 1; fi\n"
+        "    shift 4\n"
+        "    exec \"$@\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    codex.chmod(0o755)
+    adapter = CodexAdapter(str(codex))
+
+    missing = await adapter.detect_capabilities()
+    assert missing.authenticated and not missing.read_only_enforced
+    assert missing.sandbox_error and "codex-code-mode-host" in missing.sandbox_error
+
+    for name in ("codex-code-mode-host", "codex-exec-server"):
+        helper = tmp_path / name
+        helper.touch()
+        helper.chmod(0o755)
+    monkeypatch.setenv("AF_TEST_SANDBOX_FAIL", "1")
+    denied = await adapter.detect_capabilities()
+    assert not denied.read_only_enforced
+    assert denied.sandbox_error and "sandbox unavailable" in denied.sandbox_error
+
+    monkeypatch.delenv("AF_TEST_SANDBOX_FAIL")
+    ready = await adapter.detect_capabilities()
+    assert ready.read_only_enforced and ready.sandbox_error is None
+
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "cli_outputs"
 
 

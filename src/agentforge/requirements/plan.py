@@ -75,15 +75,24 @@ def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
                 f"Resolve the clarification before approving: {clarification.question}"
             )
 
-    contracts = {contract.id: set(contract.repo_ids) for contract in plan.contracts}
     _unique([contract.id for contract in plan.contracts], "contract ID")
-    if any(not teams <= roles.keys() for teams in contracts.values()):
+    if any(not set(contract.repo_ids) <= roles.keys() for contract in plan.contracts):
         raise ValueError("A shared contract references a repository outside the plan.")
-    graph: dict[str, set[str]] = {repo: set() for repo in writable}
+    verify_repository_dependencies(plan)
+
+
+def verify_repository_dependencies(plan: DeliveryPlan) -> None:
+    """Check repository edges independently of unresolved business questions."""
+    contracts = {contract.id: set(contract.repo_ids) for contract in plan.contracts}
+    graph: dict[str, set[str]] = {
+        repo.repo_id: set() for repo in plan.repositories if repo.role == "write"
+    }
     for dependency in plan.dependencies:
         participants = {dependency.producer, dependency.consumer}
-        if len(participants) != 2 or not participants <= writable:
-            raise ValueError("Dependencies must link two different writable repositories.")
+        if len(participants) != 2 or not participants <= graph.keys():
+            raise ValueError(
+                f"Dependency {dependency.producer} → {dependency.consumer} must link two different writable repositories."
+            )
         if dependency.needs == "verified_commit":
             graph[dependency.consumer].add(dependency.producer)
         elif not participants <= contracts.get(dependency.contract_id or "", set()):
