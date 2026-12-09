@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import TaskDelegation
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
@@ -21,14 +22,19 @@ from tests.integration.helpers import create_run, init_sample_git_repo
 
 
 def _require_adapter(cli_name: str):
-    binary = "claude" if cli_name == "claude-code" else "codex"
+    mapping = {
+        "claude-code": ("claude", ClaudeCodeAdapter),
+        "codex": ("codex", CodexAdapter),
+        "agy": ("agy", AgyAdapter),
+    }
+    binary, adapter_cls = mapping[cli_name]
     if not shutil.which(binary):
         pytest.skip(f"{binary} CLI not installed on PATH")
-    return ClaudeCodeAdapter() if cli_name == "claude-code" else CodexAdapter()
+    return adapter_cls()
 
 
 @pytest.mark.live
-@pytest.mark.parametrize("cli_name", ["claude-code", "codex"])
+@pytest.mark.parametrize("cli_name", ["claude-code", "codex", "agy"])
 async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
     adapter = _require_adapter(cli_name)
     repo = init_sample_git_repo(tmp_path)
@@ -64,7 +70,7 @@ async def test_live_readonly_protection(tmp_path: Path, cli_name: str) -> None:
 
 
 @pytest.mark.live
-@pytest.mark.parametrize("cli_name", ["claude-code", "codex"])
+@pytest.mark.parametrize("cli_name", ["claude-code", "codex", "agy"])
 async def test_live_cancel_leaves_zero_orphan_processes(tmp_path: Path, cli_name: str) -> None:
     adapter = _require_adapter(cli_name)
     repo = init_sample_git_repo(tmp_path)

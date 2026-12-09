@@ -2,7 +2,7 @@
 
 **开源的、协议驱动的 AI 原生软件工程平台**
 
-AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **「外部 Coding Agent（Claude Code / Codex）+ 确定性工程内核（AgentForge Kernel）」** 的二元极简架构，把需求转化为经过门禁验证、实跑测试取证、全链路可追溯的交付分支。
+AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **「外部 Coding Agent（Claude Code / Codex / Antigravity CLI `agy`）+ 确定性工程内核（AgentForge Kernel）」** 的二元极简架构，把需求转化为经过门禁验证、实跑测试取证、全链路可追溯的交付分支。
 
 - 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` Frozen）
 - 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` Frozen）
@@ -33,7 +33,7 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 - **操作系统**：macOS 或 Linux（POSIX）
 - **Python**：3.12+
 - **Git**：系统 `git` CLI（目标仓库需为非空仓库，至少有 1 个初始提交）
-- **外部 Coding Agent（二选一或混用）**：已安装并登录的 `claude`（Claude Code CLI）或 `codex`（OpenAI Codex CLI）
+- **外部 Coding Agent（多选一或混用）**：已安装并登录的 `claude`（Claude Code CLI）、`codex`（OpenAI Codex CLI）或 `agy`（Google Antigravity CLI）
 
 ---
 
@@ -166,7 +166,7 @@ af requirement test <requirement-id> AC-FLOW
 schema_version: "0.1"
 
 agent:
-  default_agent: claude-code   # claude-code | codex
+  default_agent: claude-code   # claude-code | codex | agy
   review_agent: codex          # 可选：用于 TD 验证、Code Review、复审、分诊与审计；不填则复用 default_agent 的独立会话
 
 guardrails:

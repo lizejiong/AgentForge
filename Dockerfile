@@ -22,6 +22,9 @@ RUN --mount=type=bind,from=codex_archives,target=/tmp/codex-release set -eu; \
         chmod 0755 "/usr/local/bin/${binary}"; \
     done
 
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+    && rm -rf /root/.cache/antigravity /root/.gemini
+
 WORKDIR /opt/agentforge
 COPY pyproject.toml ./
 COPY docs/PRD.md ./docs/
@@ -29,6 +32,7 @@ COPY src ./src
 RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' \
     && useradd --create-home --uid 1000 agentforge \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.codex \
+    && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.gemini \
     && install -d -o agentforge -g agentforge /workspace /tmp/af-demo
 
 ENV AGENTFORGE_CODEX_BUNDLED=1 \

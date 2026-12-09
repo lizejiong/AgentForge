@@ -30,11 +30,14 @@ DEFAULT_PROTECTED_PATHS: list[str] = [
 ]
 
 
-class AgentConfig(BaseModel):
-    default_agent: Literal["claude-code", "codex"] = "claude-code"
-    review_agent: Literal["claude-code", "codex"] | None = None
+AgentName = Literal["claude-code", "codex", "agy"]
 
-    def effective_review_agent(self) -> Literal["claude-code", "codex"]:
+
+class AgentConfig(BaseModel):
+    default_agent: AgentName = "claude-code"
+    review_agent: AgentName | None = None
+
+    def effective_review_agent(self) -> AgentName:
         return self.review_agent or self.default_agent
 
 

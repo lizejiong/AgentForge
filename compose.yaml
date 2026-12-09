@@ -14,6 +14,7 @@ services:
         target: /workspace
       - delivery:/tmp/af-demo
       - codex:/home/agentforge/.codex
+      - gemini:/home/agentforge/.gemini
     cap_drop:
       - ALL
     security_opt:
@@ -25,3 +26,5 @@ volumes:
     name: "${AGENTFORGE_DATA_VOLUME:-agentforge-console-data}"
   codex:
     name: "${AGENTFORGE_CODEX_VOLUME:-agentforge-console-codex}"
+  gemini:
+    name: "${AGENTFORGE_GEMINI_VOLUME:-agentforge-console-gemini}"

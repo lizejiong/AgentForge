@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import yaml
 
+from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
@@ -111,10 +112,13 @@ class WorkflowController:
             git_ok = False
             git_detail = str(exc)
 
-        adapters = [
-            await ClaudeCodeAdapter().detect_capabilities(),
-            await CodexAdapter().detect_capabilities(),
-        ]
+        adapters = list(
+            await asyncio.gather(
+                ClaudeCodeAdapter().detect_capabilities(),
+                CodexAdapter().detect_capabilities(),
+                AgyAdapter().detect_capabilities(),
+            )
+        )
         return DoctorSnapshot(
             project_id=proj.project_id,
             project_name=proj.name,

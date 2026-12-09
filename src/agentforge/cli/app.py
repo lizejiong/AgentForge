@@ -98,7 +98,7 @@ def init(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径
 
 @app.command()
 def doctor(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径")) -> None:
-    """检查 Git 仓库健康度及 Claude Code / Codex 适配器能力矩阵。"""
+    """检查 Git 仓库健康度及 Claude Code / Codex / Antigravity (`agy`) 适配器能力矩阵。"""
     ctrl = _controller(repo)
     snap = asyncio.run(ctrl.doctor())
     render_doctor(snap)

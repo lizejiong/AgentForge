@@ -46,7 +46,7 @@ pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "live: requires real local claude/codex CLI binaries",
+    "live: requires real local claude/codex/agy CLI binaries",
 ]
 
 [tool.ruff]

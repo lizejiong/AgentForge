@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
@@ -94,6 +94,7 @@ class AdapterPlan:
     schema_file: Path | None = None
     session_resumed: bool = False
     downgraded_new_session: bool = False
+    cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list)
 
 
 @dataclass
@@ -154,3 +155,11 @@ class AgentAdapter(ABC):
 
         text = text_parts[-1] if text_parts else ""
         return structured, text, usage
+
+    def cleanup_plan(self, plan: AdapterPlan) -> None:
+        """Run any plan-scoped cleanup callbacks (e.g., removing temporary hooks)."""
+        for cb in reversed(plan.cleanup_callbacks):
+            try:
+                cb()
+            except Exception:
+                pass

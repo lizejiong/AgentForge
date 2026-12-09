@@ -6,9 +6,11 @@ import asyncio
 import os
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
 
+from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import (
     AgentAdapter,
     CapabilityMatrix,
@@ -35,6 +37,8 @@ def get_adapter(name: str) -> AgentAdapter:
         return ClaudeCodeAdapter()
     if name == "codex":
         return CodexAdapter()
+    if name == "agy":
+        return AgyAdapter()
     raise ValueError(f"Unsupported agent adapter: {name}")
 
 
@@ -117,9 +121,10 @@ class InvocationRunner:
         captured_session_id: str | None = delegation.session_id_to_resume
         session_persisted = False
 
-        with tempfile.TemporaryDirectory(prefix=f"af_inv_{inv_id}_") as tmp_dir_str:
+        with tempfile.TemporaryDirectory(prefix=f"af_inv_{inv_id}_") as tmp_dir_str, ExitStack() as stack:
             tmp_dir = Path(tmp_dir_str)
             plan = adapter.build_plan(delegation, tmp_dir)
+            stack.callback(adapter.cleanup_plan, plan)
 
             if self.event_log:
                 self.event_log.append(
