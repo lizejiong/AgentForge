@@ -48,7 +48,9 @@ async def run_clarify_step(
             step_key=q_step,
             stage=stage_name,
             objective="Analyze repository context and produce clarification questions",
-            prompt=build_req_context_prompt(ctx.requirement_text, lite=lite),
+            prompt=build_req_context_prompt(
+                ctx.requirement_text, lite=lite, image_paths=ctx.image_paths
+            ),
         )
         if res.record.exit_reason != ExitReason.SUCCEEDED:
             ctx.escalate(q_step, "ESCALATED_OTHER", f"{q_step} failed: {res.record.error_summary}")

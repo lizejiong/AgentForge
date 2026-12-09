@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { api, type DoctorSnapshot } from "../api/client";
 import {
   requirementsApi,
@@ -14,6 +14,7 @@ import {
   type RequirementRequest,
 } from "../api/requirements";
 import { Drawer } from "../components/Drawer";
+import { appendUniqueFiles, extractPastedImages } from "../components/ImageAttachmentBar";
 import {
   IconCheck,
   IconChevronDown,
@@ -50,20 +51,14 @@ const REQUIREMENT_MODES: {
   {
     value: "standard",
     label: "标准交付",
-    desc: "只读分析资料与代码，审批交付计划后再实现验收",
-    hint: "创建后进入「规格设计」：只读分析并确认计划后再启动各仓隔离实现。",
+    desc: "只读分析资料（含截图）与代码，输出统一企业标准 PRD 并审批后再实现验收",
+    hint: "创建后进入「规格设计」：整理输出统一标准 PRD，审批冻结后再启动各仓隔离实现。",
   },
   {
     value: "lite",
     label: "快速交付",
-    desc: "跳过完整规格审批，快速澄清后直接拆任务实现与验收",
-    hint: "创建后自动跳过规格审批并立即启动各仓实现与验收。",
-  },
-  {
-    value: "manual",
-    label: "手写方案",
-    desc: "粘贴或上传技术方案，跳过规格设计直通实现与验收",
-    hint: "创建后自动冻结提交的技术方案并立即启动各仓拆任务与实现。",
+    desc: "跳过统一 PRD 审批，快速澄清后直接拆任务实现与验收",
+    hint: "创建后跳过需求级 PRD 审批并立即启动各仓实现与验收。",
   },
   {
     value: "verify",
@@ -76,7 +71,6 @@ const REQUIREMENT_MODES: {
 const requirementModeLabel: Record<RequirementEntryMode, string> = {
   standard: "标准交付",
   lite: "快速交付",
-  manual: "手写方案",
   verify: "独立验收",
 };
 
@@ -575,8 +569,6 @@ function NewRequirementDrawer({
   );
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [manualSpecText, setManualSpecText] = useState("");
-  const [authority, setAuthority] = useState<RequirementRequest["authority"]>("draft");
   const [hitl, setHitl] = useState<RequirementRequest["hitl_mode"]>("standard");
   const [files, setFiles] = useState<File[]>([]);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -589,36 +581,39 @@ function NewRequirementDrawer({
   const [error, setError] = useState("");
   const formRef = useRef<HTMLFormElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pasteSeqRef = useRef(1);
+
+  const isImageFile = (file: File) =>
+    file.type.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(file.name);
+
+  const imagePreviews = useMemo(
+    () =>
+      files.map((file) => (isImageFile(file) ? URL.createObjectURL(file) : null)),
+    [files],
+  );
+
+  useEffect(() => {
+    return () => {
+      for (const url of imagePreviews) {
+        if (url) URL.revokeObjectURL(url);
+      }
+    };
+  }, [imagePreviews]);
 
   const appendFiles = (incoming: FileList | File[] | null) => {
-    if (!incoming) return;
-    const added = Array.from(incoming);
-    if (!added.length) return;
-    setFiles((prev) => {
-      const seen = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
-      const next = [...prev];
-      for (const file of added) {
-        const key = `${file.name}:${file.size}:${file.lastModified}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          next.push(file);
-        }
-      }
-      return next;
-    });
+    setFiles((prev) => appendUniqueFiles(prev, incoming));
+  };
+
+  const handlePaste = (event: ClipboardEvent) => {
+    if (saving) return;
+    const pastedImages = extractPastedImages(event, () => pasteSeqRef.current++, "截图");
+    if (pastedImages.length > 0) {
+      appendFiles(pastedImages);
+    }
   };
 
   const removeFile = (index: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
-  };
-
-  const promoteFile = (index: number) => {
-    setFiles((prev) => {
-      if (index <= 0 || index >= prev.length) return prev;
-      const copy = [...prev];
-      const [picked] = copy.splice(index, 1);
-      return [picked, ...copy];
-    });
   };
 
   const formatFileSize = (bytes: number) => {
@@ -717,14 +712,8 @@ function NewRequirementDrawer({
         return;
       }
 
-      if (entryMode === "manual" && !manualSpecText.trim() && !files.length) {
-        setError("手写方案模式需要粘贴技术方案，或至少上传一份方案文档。");
-        setSaving(false);
-        return;
-      }
-
-      if ((entryMode === "standard" || entryMode === "lite") && !files.length && !description.trim()) {
-        setError("请至少导入一份需求文档，或在下方填写需求说明。");
+      if (entryMode !== "verify" && !files.length && !description.trim()) {
+        setError("请填写需求说明、上传文档或直接 Ctrl+V 粘贴截图。");
         setSaving(false);
         return;
       }
@@ -735,9 +724,7 @@ function NewRequirementDrawer({
           title,
           description,
           entry_mode: entryMode,
-          manual_spec_text: entryMode === "manual" ? manualSpecText : "",
           candidates,
-          authority,
           hitl_mode: hitl,
           integration_preset_ids: entryMode !== "standard" ? selectedPresetIds : [],
         },
@@ -809,7 +796,13 @@ function NewRequirementDrawer({
           </div>
         </div>
       ) : (
-        <form id="new-requirement-form" ref={formRef} className="form-stack" onSubmit={submitRequirement}>
+        <form
+          id="new-requirement-form"
+          ref={formRef}
+          className="form-stack"
+          onSubmit={submitRequirement}
+          onPaste={handlePaste}
+        >
           <div className="field-label">
             <span>启动方式</span>
             <div className="mode-grid" role="group" aria-label="启动方式">
@@ -970,21 +963,35 @@ function NewRequirementDrawer({
             </div>
           )}
 
+          <label className="field-label">
+            <span>
+              {entryMode === "verify"
+                ? "验收关注点或背景说明（可选，支持直接 Ctrl+V 粘贴截图）"
+                : "需求说明（直接写要求、贴方案，或 Ctrl+V 直接粘贴页面截图）"}
+            </span>
+            <textarea
+              rows={entryMode === "verify" ? 3 : 5}
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              placeholder={
+                entryMode === "verify"
+                  ? "可选：补充本次变更的业务背景、重点排查项或风险点…"
+                  : "描述想要做的改动、业务规则，或直接 Ctrl+V 粘贴截图说明“把图里 XX 改成 XX”…"
+              }
+            />
+          </label>
+
           <div className="req-input-grid">
             <div className="field-label">
               <span>
-                {entryMode === "manual"
-                  ? "技术方案文档与附件（可选）"
-                  : entryMode === "verify"
-                    ? "验收参考文档（可选）"
-                    : "需求文档与附件"}
+                {entryMode === "verify" ? "验收参考文档或截图（可选）" : "需求文档与截图附件（可选）"}
               </span>
               <input
                 ref={fileInputRef}
                 type="file"
                 multiple
                 hidden
-                accept=".md,.txt,.docx,.pdf,.yaml,.yml,.json,.proto,.sql,.mmd,.csv,.png,.jpg,.jpeg,.svg,.vsdx"
+                accept=".md,.txt,.docx,.pdf,.yaml,.yml,.json,.proto,.sql,.mmd,.png,.jpg,.jpeg,.webp"
                 onChange={(event) => {
                   appendFiles(event.target.files);
                   event.target.value = "";
@@ -1013,110 +1020,82 @@ function NewRequirementDrawer({
                 }}
               >
                 <IconPlus size={15} />
-                <span>点击选择或拖拽文件到此处（支持追加多个文件）</span>
+                <span>点击选择、拖拽文件，或直接 Ctrl+V 粘贴截图</span>
               </div>
               {files.length > 0 && (
-                <ul className="upload-file-list">
-                  {files.map((file, idx) => (
-                    <li key={`${file.name}-${file.size}-${idx}`} className="upload-file-chip">
-                      <IconFileText size={13} className="muted" />
-                      <span className="upload-file-name" title={file.name}>
-                        {file.name}
-                      </span>
-                      <span className="muted tabular">{formatFileSize(file.size)}</span>
-                      {entryMode === "standard" && authority === "approved" && idx === 0 && (
-                        <span className="meta-tag accent">主文档</span>
-                      )}
-                      {entryMode === "standard" && authority === "approved" && idx > 0 && (
-                        <button
-                          type="button"
-                          className="text-button"
-                          style={{ minHeight: 20, padding: "0 4px", fontSize: 11.5 }}
-                          onClick={() => promoteFile(idx)}
-                        >
-                          设为主文档
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="upload-file-remove"
-                        aria-label={`移除 ${file.name}`}
-                        onClick={() => removeFile(idx)}
-                      >
-                        <IconClose size={12} />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <div className="form-stack" style={{ gap: 8 }}>
+                  {files.some((f) => isImageFile(f)) && (
+                    <div className="upload-image-strip">
+                      {files.map((file, idx) => {
+                        const preview = imagePreviews[idx];
+                        if (!preview) return null;
+                        return (
+                          <div key={`${file.name}-${file.size}-${idx}`} className="upload-image-card">
+                            <img src={preview} alt={file.name} />
+                            <button
+                              type="button"
+                              className="upload-image-remove"
+                              aria-label={`移除 ${file.name}`}
+                              onClick={() => removeFile(idx)}
+                            >
+                              <IconClose size={11} />
+                            </button>
+                            <span className="upload-image-name" title={file.name}>
+                              {file.name}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {files.some((f) => !isImageFile(f)) && (
+                    <ul className="upload-file-list">
+                      {files.map((file, idx) => {
+                        if (isImageFile(file)) return null;
+                        return (
+                          <li key={`${file.name}-${file.size}-${idx}`} className="upload-file-chip">
+                            <IconFileText size={13} className="muted" />
+                            <span className="upload-file-name" title={file.name}>
+                              {file.name}
+                            </span>
+                            <span className="muted tabular">{formatFileSize(file.size)}</span>
+                            <button
+                              type="button"
+                              className="upload-file-remove"
+                              aria-label={`移除 ${file.name}`}
+                              onClick={() => removeFile(idx)}
+                            >
+                              <IconClose size={12} />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
               )}
               <span className="field-hint">
-                支持 Markdown、Word、PDF、OpenAPI/YAML、SQL、Proto 及流程图附件。
+                支持 Markdown、Word、PDF、接口定义（YAML/JSON/Proto/SQL）及 PNG/JPG/WebP 截图（AI 直接看图）。
               </span>
             </div>
 
-            <div className="form-stack" style={{ marginTop: 0, gap: 12 }}>
-              {entryMode === "standard" && (
-                <label className="field-label">
-                  <span>资料权威度</span>
-                  <select
-                    value={authority}
-                    onChange={(event) => setAuthority(event.target.value as RequirementRequest["authority"])}
-                  >
-                    <option value="draft">需求草稿（分析并补全规格）</option>
-                    <option value="approved">已有批准文档（以主文档原文为准）</option>
-                  </select>
-                </label>
-              )}
-              <div className="field-label">
-                <span>仓内审批方式</span>
-                <div className="segmented" role="group" aria-label="流转方式" style={{ justifySelf: "start" }}>
-                  <button type="button" aria-pressed={hitl === "standard"} onClick={() => setHitl("standard")}>
-                    人工审批
-                  </button>
-                  <button type="button" aria-pressed={hitl === "auto"} onClick={() => setHitl("auto")}>
-                    自动流转
-                  </button>
-                </div>
-                <span className="field-hint">
-                  {hitl === "standard"
-                    ? "关键步骤（如任务计划、澄清问题）将暂停等待确认"
-                    : "各阶段通过门禁后将自动推进至验收"}
-                </span>
+            <div className="field-label">
+              <span>仓内审批方式</span>
+              <div className="segmented" role="group" aria-label="流转方式" style={{ justifySelf: "start" }}>
+                <button type="button" aria-pressed={hitl === "standard"} onClick={() => setHitl("standard")}>
+                  人工审批
+                </button>
+                <button type="button" aria-pressed={hitl === "auto"} onClick={() => setHitl("auto")}>
+                  自动流转
+                </button>
               </div>
+              <span className="field-hint">
+                {hitl === "standard"
+                  ? "关键步骤（如任务计划、澄清问题）将暂停等待确认"
+                  : "各阶段通过门禁后将自动推进至验收"}
+              </span>
             </div>
           </div>
-
-          {entryMode === "manual" && (
-            <label className="field-label">
-              <span>手写技术方案（可直接粘贴正文，或通过上方上传方案文件）</span>
-              <textarea
-                rows={6}
-                value={manualSpecText}
-                onChange={(event) => setManualSpecText(event.target.value)}
-                placeholder="粘贴或编写实施规格、接口定义、改动文件及验收点…"
-              />
-            </label>
-          )}
-
-          <label className="field-label">
-            <span>
-              {entryMode === "manual"
-                ? "补充说明（可选）"
-                : entryMode === "verify"
-                  ? "验收关注点或背景说明（可选）"
-                  : "需求说明（可直接粘贴正文，或补充附件中的关键规则）"}
-            </span>
-            <textarea
-              rows={entryMode === "manual" || entryMode === "verify" ? 3 : 5}
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-              placeholder={
-                entryMode === "verify"
-                  ? "可选：补充本次变更的业务背景、重点排查项或风险点…"
-                  : "描述业务目标、关键规则、兼容要求或验收关注点…"
-              }
-            />
-          </label>
         </form>
       )}
     </Drawer>

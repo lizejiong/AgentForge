@@ -197,6 +197,7 @@ class WorkflowEngine:
                 requirement_text=str(meta.get("requirement_text", "")),
                 manual_spec_text=str(meta.get("manual_spec_text", "")),
                 reference_paths=meta.get("reference_paths", {}),
+                image_paths=[str(p) for p in meta.get("image_paths", [])],
                 post_merge_commit_hook=self.post_merge_commit_hook,
                 extra_state=extra,
             )
@@ -257,6 +258,7 @@ class WorkflowEngine:
                     current_cycle=new_cycle,
                     current_stage=rb.target_stage,
                     cross_stage_rollbacks=new_rollbacks,
+                    verified_commit_sha=None,
                 )
                 if rb.target_stage == "stage1":
                     ctx.extra_state["td_reject_feedback"] = f"跨阶段回退原因：{rb.reason}"

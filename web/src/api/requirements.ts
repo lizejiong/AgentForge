@@ -42,7 +42,7 @@ export interface ProjectsResponse {
 }
 
 export type CandidateRole = "suggest" | "write" | "reference";
-export type RequirementEntryMode = "standard" | "lite" | "manual" | "verify";
+export type RequirementEntryMode = "standard" | "lite" | "verify";
 
 export interface CandidateRequest {
   repo_id: string;
@@ -67,8 +67,6 @@ export interface RequirementRequest {
   title: string;
   description: string;
   entry_mode: RequirementEntryMode;
-  manual_spec_text?: string;
-  authority: "draft" | "approved";
   hitl_mode: "standard" | "auto";
   candidates: CandidateRequest[];
   integration_preset_ids?: string[];
@@ -105,8 +103,10 @@ export interface RequirementInfo {
 export interface SourceDocument {
   source_id: string;
   name: string;
+  kind: "text" | "image";
+  media_type: string;
   sha256: string;
-  blocks: { ref: string; text: string }[];
+  content: string;
   notes: string[];
 }
 
@@ -116,18 +116,26 @@ export interface Acceptance {
   scope: "repository" | "integration";
   repo_ids: string[];
   req_ids: string[];
-  source_refs: string[];
   required: boolean;
   command: string;
 }
 
+export interface Clarification {
+  id: string;
+  question: string;
+  recommended: string;
+  decision: string;
+}
+
 export interface DeliveryPlan {
+  goal: string;
+  non_goals: string[];
   repositories: { repo_id: string; role: "write" | "reference"; scope: string }[];
-  requirements: { id: string; description: string; source_refs: string[] }[];
+  requirements: { id: string; title: string; description: string; repo_ids: string[] }[];
   acceptance: Acceptance[];
   contracts: { id: string; repo_ids: string[]; content: string }[];
-  dependencies: { producer: string; consumer: string; needs: "contract" | "verified_commit"; contract_id?: string }[];
-  clarifications: { question: string; decision: string }[];
+  dependencies: { producer: string; consumer: string }[];
+  clarifications: Clarification[];
 }
 
 export interface RequirementRecord {
@@ -135,17 +143,14 @@ export interface RequirementRecord {
   title: string;
   project_id: string;
   entry_mode?: RequirementEntryMode;
-  manual_spec_text?: string;
   integration_preset_ids?: string[];
   version: number;
   created_at: string;
   approved_at: string | null;
-  authority: "draft" | "approved";
   hitl_mode: "standard" | "auto";
   description: string;
   candidates: Candidate[];
   sources: SourceDocument[];
-  primary_source_id: string | null;
   plan: DeliveryPlan | null;
   previous_requirement_id: string | null;
   run_ids: Record<string, string>;
@@ -181,6 +186,7 @@ export interface IntegrationProgress {
 export interface RequirementStatus {
   requirement: RequirementRecord;
   status: RequirementLifecycleStatus;
+  prd_markdown: string;
   repositories: RepositoryProgress[];
   integration: IntegrationProgress[];
 }
@@ -191,25 +197,39 @@ const post = (id: string, path: string, body?: object) =>
 
 export const requirementsApi = {
   projects: (signal?: AbortSignal) => apiFetch<ProjectsResponse>("/api/business-projects", { signal }),
-  saveProject: (project: BusinessProject) => apiFetch<BusinessProject>("/api/business-projects", {
-    method: "PUT", body: JSON.stringify(project),
-  }),
+  saveProject: (project: BusinessProject) =>
+    apiFetch<BusinessProject>("/api/business-projects", {
+      method: "PUT",
+      body: JSON.stringify(project),
+    }),
   ensureDefaultProject: () =>
     apiFetch<{ project: BusinessProject; repo_id: string }>("/api/business-projects/default", {
       method: "POST",
     }),
   list: (signal?: AbortSignal) => apiFetch<{ requirements: RequirementInfo[] }>("/api/requirements", { signal }),
   status: (id: string, signal?: AbortSignal) => apiFetch<RequirementStatus>(urlFor(id), { signal }),
+  sourceRawUrl: (id: string, sourceId: string) =>
+    urlFor(id, `/sources/${encodeURIComponent(sourceId)}/raw`),
   create: (spec: RequirementRequest, files: File[]) => {
     const body = new FormData();
     body.set("spec", JSON.stringify(spec));
     files.forEach((file) => body.append("files", file));
     return apiFetch<RequirementStatus>("/api/requirements", { method: "POST", body });
   },
-  analyze: (id: string) => post(id, "/analyze"),
-  savePlan: (id: string, plan: DeliveryPlan) => apiFetch<RequirementStatus>(urlFor(id, "/plan"), {
-    method: "PUT", body: JSON.stringify(plan),
-  }),
+  analyze: (id: string, feedback?: string, images?: File[]) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      if (feedback?.trim()) body.set("feedback", feedback.trim());
+      images.forEach((img) => body.append("images", img));
+      return apiFetch<RequirementStatus>(urlFor(id, "/analyze"), { method: "POST", body });
+    }
+    return post(id, "/analyze", feedback?.trim() ? { feedback: feedback.trim() } : undefined);
+  },
+  savePlan: (id: string, plan: DeliveryPlan) =>
+    apiFetch<RequirementStatus>(urlFor(id, "/plan"), {
+      method: "PUT",
+      body: JSON.stringify(plan),
+    }),
   approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
   dispatch: (id: string) => post(id, "/run"),
   revise: (id: string) => post(id, "/revise"),

@@ -208,6 +208,11 @@ def _build_spec_summary(ctx: StageContext, bundle: SpecBundleArtifact) -> str:
         parts.append(f"Read the complete approved specification at `{spec_path}` and its source excerpts and contracts at `{context_path}`. Follow the frozen AC identifiers from the specification.")
     if ctx.reference_paths:
         parts.append("Read-only repository snapshots:\n" + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items()))
+    if ctx.image_paths:
+        parts.append(
+            "Reference screenshots/images (inspect directly via Read tool or multimodal input):\n"
+            + "\n".join(f"- {path}" for path in ctx.image_paths)
+        )
     for fname in ("prd.md", "td.md", "manual-spec.md", "decisions.yaml"):
         p = ctx.artifacts.abs_path("spec", fname)
         if p.is_file():
@@ -446,6 +451,7 @@ async def _execute_single_task(
             workspace_commit_sha=from_sha,
             output_dir=wt_dir,
             read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
+            image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
             session_id_to_resume=sid,
             timeout_sec=ctx.config.guardrails.step_timeout_sec,
             max_budget_usd=ctx.config.guardrails.max_budget_usd,
@@ -800,6 +806,7 @@ async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
+        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
     res = await ctx.runner.invoke(adapter, delegation)

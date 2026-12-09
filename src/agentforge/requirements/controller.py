@@ -49,9 +49,15 @@ from agentforge.requirements.models import (
 from agentforge.requirements.plan import (
     repository_acceptance,
     verify_plan,
+    verify_plan_structure,
     verify_repository_dependencies,
 )
-from agentforge.requirements.sources import read_source, render_blocks
+from agentforge.requirements.prd import (
+    render_enterprise_prd,
+    render_repo_context,
+    render_repo_prd,
+)
+from agentforge.requirements.sources import image_filename, read_source
 from agentforge.requirements.store import RequirementStore
 from agentforge.requirements.workspace import (
     export_commit,
@@ -60,10 +66,9 @@ from agentforge.requirements.workspace import (
 )
 
 DEPENDENCY_RULES = (
-    "dependencies 的每条关系连接两个不同的改动仓（role=write），两端都填仓库的 repo_id。"
-    "共享接口约定写入 contracts，跨仓联调写入 acceptance。"
-    "仅在下游确实要等上游受验提交时使用 verified_commit。"
-    "通过已冻结契约协作的仓库可以并行，也可以使用空依赖列表。"
+    "dependencies 仅用于声明必须串行的跨仓执行顺序（consumer 需等待 producer 产出受验提交后才能启动），"
+    "producer 和 consumer 必须是两个不同的改动仓（role=write）的 repo_id。"
+    "共享接口约定写入 contracts，通过共享契约可并行的仓库无需写入 dependencies，留空列表即可。"
 )
 
 
@@ -173,16 +178,10 @@ class RequirementController:
     def _build_lightweight_plan(
         request: RequirementRequest,
         candidates: list[Candidate],
-        sources: list[SourceDocument],
         project: BusinessProject,
     ) -> DeliveryPlan:
-        first_ref = next(
-            (block.ref for source in sources for block in source.blocks),
-            "S1#L1",
-        )
         mode_desc = {
             "lite": "快速交付：跳过完整规格审批，仓内直接拆任务实现与验收",
-            "manual": "手写方案：按提交的技术方案直通仓内实现与验收",
             "verify": "独立验收：直接对目标分支提交执行代码审查、补测与验收",
         }.get(request.entry_mode, "需求交付")
         planned_repos = [
@@ -204,7 +203,6 @@ class RequirementController:
                     else f"{repo_id} 完成实现并通过仓内审查与测试验收"
                 ),
                 req_ids=["REQ-1"],
-                source_refs=[first_ref],
                 repo_ids=[repo_id],
                 scope="repository",
                 required=True,
@@ -225,7 +223,6 @@ class RequirementController:
                     id=f"AC-INT-{int_index}",
                     description=preset.name,
                     req_ids=["REQ-1"],
-                    source_refs=[first_ref],
                     repo_ids=preset_repos,
                     scope="integration",
                     required=True,
@@ -234,12 +231,14 @@ class RequirementController:
             )
             int_index += 1
         return DeliveryPlan(
+            goal=request.title,
             repositories=planned_repos,
             requirements=[
                 RequirementItem(
                     id="REQ-1",
-                    description=request.title,
-                    source_refs=[first_ref],
+                    title=request.title,
+                    description=request.description.strip() or request.title,
+                    repo_ids=writable,
                 )
             ],
             acceptance=acceptance,
@@ -296,12 +295,7 @@ class RequirementController:
         if request.entry_mode != "standard" and not any(c.role == "write" for c in candidates):
             raise ValueError("Select at least one target repository (write role).")
 
-        if request.entry_mode == "manual" and not request.manual_spec_text.strip() and not files:
-            raise ValueError("Manual mode requires a technical specification text or uploaded document.")
-
         source_files = list(files)
-        if request.manual_spec_text.strip():
-            source_files.append(("手写技术方案.md", request.manual_spec_text.encode("utf-8")))
         if request.description.strip():
             source_files.append(("需求说明.md", request.description.encode("utf-8")))
         if request.entry_mode == "verify" and not source_files:
@@ -317,11 +311,11 @@ class RequirementController:
             read_source(f"S{index}", name, data)
             for index, (name, data) in enumerate(source_files, start=1)
         ]
-        first_text = next((source for source in sources if source.blocks), None)
-        if first_text is None:
-            raise ValueError(
-                "Provide a requirement document or enter a text description of its contents."
-            )
+        has_usable_input = any(
+            source.kind == "image" or bool(source.content.strip()) for source in sources
+        )
+        if not has_usable_input:
+            raise ValueError("请提供需求说明、上传文档或粘贴截图。")
         raw_dir = self.store.root / "sources"
         raw_dir.mkdir(exist_ok=True)
         for source, (_, data) in zip(sources, source_files, strict=True):
@@ -331,7 +325,7 @@ class RequirementController:
         approved_at: str | None = None
         run_ids: dict[str, str] = {}
         if request.entry_mode != "standard":
-            plan = self._build_lightweight_plan(request, candidates, sources, project)
+            plan = self._build_lightweight_plan(request, candidates, project)
             approved_at = utc_now_iso()
             run_ids = {c.repo_id: new_id("run") for c in candidates if c.role == "write"}
 
@@ -342,11 +336,6 @@ class RequirementController:
                 created_at=utc_now_iso(),
                 candidates=candidates,
                 sources=sources,
-                primary_source_id=(
-                    first_text.source_id
-                    if request.entry_mode == "standard" and request.authority == "approved"
-                    else None
-                ),
                 plan=plan,
                 approved_at=approved_at,
                 run_ids=run_ids,
@@ -355,13 +344,12 @@ class RequirementController:
         mode_labels = {
             "standard": "标准交付",
             "lite": "快速交付",
-            "manual": "手写方案",
             "verify": "独立验收",
         }
         start_stage = (
             "stage3"
             if created.entry_mode == "verify"
-            else ("stage2" if created.entry_mode in ("lite", "manual") else "stage1")
+            else ("stage2" if created.entry_mode == "lite" else "stage1")
         )
         self._event_log(created.requirement_id).append(
             "requirement.created",
@@ -377,6 +365,36 @@ class RequirementController:
         )
         return created
 
+    def get_source_raw(self, requirement_id: str, source_id: str) -> tuple[bytes, str, str]:
+        record = self.store.get(requirement_id)
+        source = next((s for s in record.sources if s.source_id == source_id), None)
+        if source is None:
+            raise KeyError(f"Source not found: {source_id}")
+        if source.kind != "image":
+            raise ValueError(f"Source {source_id} is not an image.")
+        raw_path = self.store.root / "sources" / source.sha256
+        if not raw_path.is_file():
+            raise KeyError(f"Raw source file missing: {source_id}")
+        return raw_path.read_bytes(), source.media_type, source.name
+
+    def _export_requirement_images(self, record: RequirementRecord) -> list[Path]:
+        images = [s for s in record.sources if s.kind == "image"]
+        if not images:
+            return []
+        image_dir = self.store.root / "requirements" / record.requirement_id / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir = self.store.root / "sources"
+        exported: list[Path] = []
+        for img in images:
+            src = raw_dir / img.sha256
+            if not src.is_file():
+                continue
+            dest = image_dir / image_filename(img)
+            if not dest.is_file():
+                dest.write_bytes(src.read_bytes())
+            exported.append(dest)
+        return exported
+
     @staticmethod
     def _require_draft(record: RequirementRecord) -> None:
         if record.approved_at:
@@ -384,20 +402,46 @@ class RequirementController:
                 "The delivery plan is approved. Create a revision to change the approved scope."
             )
 
-    async def analyze(self, requirement_id: str) -> RequirementRecord:
+    async def analyze(
+        self,
+        requirement_id: str,
+        feedback: str = "",
+        images: Sequence[tuple[str, bytes]] = (),
+    ) -> RequirementRecord:
         record = self.store.get(requirement_id)
         self._require_draft(record)
+
+        # Stage new review images in memory first; persist only after analysis succeeds.
+        pending_sources: list[tuple[SourceDocument, bytes]] = []
+        added_image_names: list[str] = []
+        if images:
+            start_idx = len(record.sources) + 1
+            for index, (name, data) in enumerate(images, start=start_idx):
+                src = read_source(f"S{index}", name, data)
+                if src.kind != "image":
+                    raise ValueError("审阅意见附件仅支持 PNG/JPG/WebP 图片截图。")
+                pending_sources.append((src, data))
+                added_image_names.append(f"`sources/images/{image_filename(src)}`（{src.name}）")
+
+        all_sources = [*record.sources, *(src for src, _ in pending_sources)]
+        pending_bytes = {src.source_id: data for src, data in pending_sources}
+
         repositories = self._frozen_repositories(record)
         config = load_config(repositories[record.candidates[0].repo_id].path)
         adapter = self.workflow.adapter_factory(config.agent.default_agent)
         plan_store = SqliteStateStore(self.store.db_path)
         event_log = self._event_log(requirement_id)
+        is_revision = bool((feedback.strip() or added_image_names) and record.plan is not None)
         event_log.append(
             "requirement.analysis_started",
             step_key="R-Analyze",
             payload={
                 "stage": "stage1",
-                "message": f"开始只读分析 {len(record.sources)} 份资料与 {len(record.candidates)} 个候选仓库",
+                "message": (
+                    f"根据审阅意见修订统一 PRD{f'（附 {len(added_image_names)} 张新截图）' if added_image_names else ''}"
+                    if is_revision
+                    else f"开始只读分析 {len(all_sources)} 份资料与 {len(record.candidates)} 个候选仓库"
+                ),
             },
         )
         runner = InvocationRunner(
@@ -412,13 +456,48 @@ class RequirementController:
                 subprocess.run(["git", "-C", str(workspace), "init", "--quiet"], check=True)
                 documents = workspace / "sources"
                 documents.mkdir()
-                for source in record.sources:
-                    notes = "\n".join(source.notes)
-                    text = f"# {source.name}\n\n{notes}\n\n{render_blocks(source.blocks)}"
-                    (documents / f"{source.source_id}.md").write_text(text, encoding="utf-8")
+                images_dir = documents / "images"
+                raw_dir = self.store.root / "sources"
+                image_paths: list[Path] = []
+                image_index_lines: list[str] = []
+
+                for source in all_sources:
+                    if source.kind == "image":
+                        raw_bytes = pending_bytes.get(source.source_id)
+                        if raw_bytes is None:
+                            raw_path = raw_dir / source.sha256
+                            if raw_path.is_file():
+                                raw_bytes = raw_path.read_bytes()
+                        if raw_bytes is not None:
+                            images_dir.mkdir(exist_ok=True)
+                            fname = image_filename(source)
+                            dest = images_dir / fname
+                            dest.write_bytes(raw_bytes)
+                            image_paths.append(dest)
+                            image_index_lines.append(
+                                f"- `sources/images/{fname}`（原始文件名：{source.name}）"
+                            )
+                        continue
+                    notes = "\n".join(f"> {n}" for n in source.notes)
+                    parts = [f"# {source.name}"]
+                    if notes:
+                        parts.append(notes)
+                    if source.content.strip():
+                        parts.append(source.content.strip())
+                    (documents / f"{source.source_id}.md").write_text(
+                        "\n\n".join(parts) + "\n", encoding="utf-8"
+                    )
+
                 profiles = [candidate.model_dump(exclude={"path"}) for candidate in record.candidates]
                 (workspace / "repositories.json").write_text(
                     json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                image_hint = (
+                    "\n附带参考截图（请务必直接用 Read 工具或多模态输入查看这些图片，提取其中的页面布局、文案、交互或流程变更要求）：\n"
+                    + "\n".join(image_index_lines)
+                    + "\n"
+                    if image_index_lines
+                    else ""
                 )
 
                 async def invoke(step: str, prompt: str, schema: type[BaseModel]):
@@ -434,6 +513,7 @@ class RequirementController:
                             workspace_path=workspace,
                             workspace_commit_sha=record.candidates[0].base_commit_sha,
                             output_dir=workspace,
+                            image_paths=image_paths,
                             output_schema=to_strict_json_schema(schema),
                             timeout_sec=config.guardrails.step_timeout_sec,
                             max_budget_usd=config.guardrails.max_budget_usd,
@@ -452,7 +532,9 @@ class RequirementController:
                 if any(repo.role == "suggest" for repo in record.candidates):
                     selection = await invoke(
                         "R-Impact",
-                        "阅读 sources/ 下的需求资料和 repositories.json 中的仓库画像。选出需要进一步查阅代码的候选仓库。只返回列表里的 repo_id。",
+                        "阅读 sources/ 下的需求资料（含附图）和 repositories.json 中的仓库画像。"
+                        f"{image_hint}"
+                        "选出需要进一步查阅代码的候选仓库，只返回列表里的 repo_id。",
                         CandidateSelection,
                     )
                     candidate_ids = {repo.repo_id for repo in record.candidates}
@@ -479,26 +561,47 @@ class RequirementController:
                             candidate.base_commit_sha,
                             workspace / "repos" / candidate.repo_id,
                         )
-                authority = (
-                    f"以 sources/{record.primary_source_id}.md 为批准的需求原文，其余资料用于参考。提取并审校原文，原文冲突和未定义规则写入 clarifications，不改写已批准的规则。"
-                    if record.authority == "approved"
-                    else "根据需求资料编制可实施的需求规格，未明确的关键决策写入 clarifications。"
-                )
+
+                revision_block = ""
+                if is_revision and record.plan is not None:
+                    prev_prd = render_enterprise_prd(record, record.plan)
+                    added_img_note = (
+                        "\n本轮审阅新附带截图（请重点查看并按图调整）：\n"
+                        + "\n".join(f"- {item}" for item in added_image_names)
+                        + "\n"
+                        if added_image_names
+                        else ""
+                    )
+                    revision_block = (
+                        f"\n上一版 PRD 草稿：\n{prev_prd}\n"
+                        f"审阅者提出的修改意见（请严格落实并保留未要求修改的已确认结论）：\n"
+                        f"{feedback.strip() or '请对照本轮新附带截图调整 PRD。'}\n"
+                        f"{added_img_note}"
+                    )
+
                 plan = await invoke(
                     "R-Plan",
-                    f"为「{record.title}」编制中文需求交付计划。{authority}\n"
-                    "阅读全文 sources/，按 repos/ 中的固定版本核对模块。使用原文块标题作为 source_refs。"
-                    "把明确选择的仓库和角色列入计划，对候选仓库给出修改或参考的理由。"
-                    "为每条需求提供 REQ 编号，每条验收提供唯一 AC 编号。每个改动仓有必选的仓内验收，"
-                    "跨仓业务场景分配给 integration 验收，关联参与仓库和 REQ。"
-                    f"{DEPENDENCY_RULES}"
-                    "联调命令留空，由审阅者提供。仅返回结构化计划。",
+                    f"为「{record.title}」编制统一的企业标准多仓中文 PRD。\n"
+                    "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
+                    "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
+                    f"{image_hint}"
+                    "输出要求：\n"
+                    "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
+                    "- repositories 列入明确选择的仓库和角色，对候选仓库给出修改或只读参考的明确范围说明（scope）。\n"
+                    "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
+                    "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；每个改动仓至少有 1 条必选（required=true）仓内验收（scope=repository），跨仓端到端场景写入 integration 验收，联调命令 command 留空。\n"
+                    "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
+                    f"- {DEPENDENCY_RULES}\n"
+                    f"{revision_block}"
+                    "仅返回符合给定 JSON Schema 的结构化 PRD 数据。",
                     DeliveryPlan,
                 )
                 try:
                     verify_repository_dependencies(plan)
                 except ValueError as exc:
-                    context = plan.model_dump(mode="json", include={"repositories", "contracts", "dependencies"})
+                    context = plan.model_dump(
+                        mode="json", include={"repositories", "contracts", "dependencies"}
+                    )
                     repaired = await invoke(
                         "R-RepairDependencies",
                         f"只修正交付计划的 dependencies，输出修正后的列表。{DEPENDENCY_RULES}\n"
@@ -508,6 +611,18 @@ class RequirementController:
                     )
                     plan = plan.model_copy(update={"dependencies": repaired.dependencies})
                     verify_repository_dependencies(plan)
+
+                try:
+                    verify_plan_structure(record, plan)
+                except ValueError as exc:
+                    plan = await invoke(
+                        "R-RepairPlan",
+                        f"刚才生成的统一 PRD 结构校验未通过：{exc}\n"
+                        "请仅针对该校验错误修正当前结构化 PRD（保持原有业务内容与澄清项不变），并返回合法的 DeliveryPlan JSON：\n"
+                        f"{plan.model_dump_json()}",
+                        DeliveryPlan,
+                    )
+                    verify_plan_structure(record, plan)
         except Exception as exc:
             event_log.append(
                 "requirement.analysis_failed",
@@ -515,20 +630,40 @@ class RequirementController:
                 payload={"stage": "stage1", "message": str(exc)},
             )
             raise
+
         sanitized_plan = plan.model_copy(
             update={
                 "acceptance": [
                     ac.model_copy(update={"command": ""}) for ac in plan.acceptance
-                ]
+                ],
+                "clarifications": [
+                    c.model_copy(update={"id": c.id.strip() or f"Q-{idx}"})
+                    for idx, c in enumerate(plan.clarifications, start=1)
+                ],
             }
         )
-        saved = self.save_plan(requirement_id, sanitized_plan)
+        if pending_sources:
+            raw_dir = self.store.root / "sources"
+            raw_dir.mkdir(exist_ok=True)
+            for src, data in pending_sources:
+                (raw_dir / src.sha256).write_bytes(data)
+
+        def _commit_analysis(row: RequirementRecord) -> None:
+            self._require_draft(row)
+            if pending_sources:
+                row.sources.extend(src for src, _ in pending_sources)
+            row.plan = sanitized_plan
+
+        saved = self.store.update(requirement_id, _commit_analysis)
         event_log.append(
             "requirement.plan_generated",
             step_key="R-Plan",
             payload={
                 "stage": "stage1",
-                "message": f"生成 {len(sanitized_plan.requirements)} 条需求、{len(sanitized_plan.acceptance)} 项验收、{len(sanitized_plan.clarifications)} 项澄清",
+                "message": (
+                    f"{'已修订' if is_revision else '已生成'}统一 PRD：{len(sanitized_plan.requirements)} 条需求、"
+                    f"{len(sanitized_plan.acceptance)} 项验收、{len(sanitized_plan.clarifications)} 项澄清"
+                ),
             },
         )
         return saved
@@ -721,7 +856,7 @@ class RequirementController:
                 dependencies = [
                     dep.producer
                     for dep in plan.dependencies
-                    if dep.consumer == scope.repo_id and dep.needs == "verified_commit"
+                    if dep.consumer == scope.repo_id
                 ]
                 if any(progress[upstream].status != "COMPLETED" for upstream in dependencies):
                     continue
@@ -734,14 +869,13 @@ class RequirementController:
                         hitl_mode=record.hitl_mode,
                     )
                 else:
-                    spec, req_text, manual_text = self._direct_repository_spec(
+                    spec, req_text = self._direct_repository_spec(
                         record, plan, scope.repo_id, progress, repositories
                     )
                     run_req = RunRequest(
                         project_id=ctrl.default_project.project_id,
                         entry_mode=record.entry_mode,
                         requirement_text=req_text,
-                        manual_spec_text=manual_text,
                         hitl_mode=record.hitl_mode,
                     )
                 run = ctrl.create_run(run_req, frozen=spec)
@@ -792,7 +926,7 @@ class RequirementController:
             )
         }
         for dependency in plan.dependencies:
-            if dependency.consumer == repo_id and dependency.needs == "verified_commit":
+            if dependency.consumer == repo_id:
                 commit = progress[dependency.producer].verified_commit_sha
                 if commit:
                     refs[dependency.producer] = commit
@@ -808,30 +942,23 @@ class RequirementController:
         repo_id: str,
         progress: dict[str, RepositoryProgress],
         repositories: dict[str, Repository],
-    ) -> tuple[FrozenRunSpec, str, str]:
+    ) -> tuple[FrozenRunSpec, str]:
         approved_repo = next(repo for repo in record.candidates if repo.repo_id == repo_id)
         _, reference_paths = self._reference_paths_for(record, plan, repo_id, progress, repositories)
+        image_paths = [str(p) for p in self._export_requirement_images(record)]
         uploaded_excerpts = [
-            f"## 附件：{source.name}\n\n{render_blocks(source.blocks)}"
+            f"## 附件：{source.name}\n\n{source.content.strip()}"
             for source in record.sources
-            if source.name not in ("需求说明.md", "手写技术方案.md", "验收说明.md") and source.blocks
+            if source.kind == "text"
+            and source.name not in ("需求说明.md", "验收说明.md")
+            and source.content.strip()
         ]
         req_parts = [f"# {record.title}"]
         if record.description.strip():
             req_parts.append(record.description.strip())
-        if record.entry_mode != "manual" and uploaded_excerpts:
+        if uploaded_excerpts:
             req_parts.extend(uploaded_excerpts)
         req_text = "\n\n".join(req_parts)
-
-        manual_parts: list[str] = []
-        if record.entry_mode == "manual":
-            if record.manual_spec_text.strip():
-                manual_parts.append(record.manual_spec_text.strip())
-            if uploaded_excerpts:
-                manual_parts.extend(uploaded_excerpts)
-            if not manual_parts:
-                manual_parts.append(req_text)
-        manual_text = "\n\n".join(manual_parts)
 
         spec = FrozenRunSpec(
             requirement_id=record.requirement_id,
@@ -843,8 +970,9 @@ class RequirementController:
             branch_start_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
             submitted_commit_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
             reference_paths=reference_paths,
+            image_paths=image_paths,
         )
-        return spec, req_text, manual_text
+        return spec, req_text
 
     def _repository_spec(
         self,
@@ -855,62 +983,10 @@ class RequirementController:
         repositories: dict[str, Repository],
     ) -> FrozenRunSpec:
         approved_repo = next(repo for repo in record.candidates if repo.repo_id == repo_id)
-        scope = next(repo.scope for repo in plan.repositories if repo.repo_id == repo_id)
         local = repository_acceptance(plan, repo_id)
-        shared = [
-            ac for ac in plan.acceptance if ac.scope == "integration" and repo_id in ac.repo_ids
-        ]
-        req_ids = {req_id for ac in [*local, *shared] for req_id in ac.req_ids}
-        items = [item for item in plan.requirements if item.id in req_ids]
-        source_refs = {ref for item in [*items, *local, *shared] for ref in item.source_refs}
-        sources = [
-            block
-            for source in record.sources
-            for block in source.blocks
-            if block.ref in source_refs
-        ]
-        contracts = [contract for contract in plan.contracts if repo_id in contract.repo_ids]
-        prd = (
-            "\n".join(
-                [
-                    f"# {record.title}",
-                    "",
-                    "## 负责范围",
-                    "",
-                    scope,
-                    "",
-                    "## 需求",
-                    "",
-                    *(
-                        f"- {item.id}: {item.description} ({', '.join(item.source_refs)})"
-                        for item in items
-                    ),
-                    "",
-                    "## 仓内验收标准",
-                    "",
-                    *(
-                        f"- {ac.id}: {ac.description}{'' if ac.required else ' [可选]'}"
-                        for ac in local
-                    ),
-                ]
-            )
-            + "\n"
-        )
-        context = (
-            "\n\n".join(
-                [
-                    "# 已确认的交付上下文",
-                    *(f"## 跨仓验收 {ac.id}\n\n{ac.description}" for ac in shared),
-                    *(f"## 共享契约 {contract.id}\n\n{contract.content}" for contract in contracts),
-                    *(
-                        f"## 澄清\n\n{answer.question}\n\n{answer.decision}"
-                        for answer in plan.clarifications
-                    ),
-                    render_blocks(sources),
-                ]
-            )
-            + "\n"
-        )
+        image_paths = [str(p) for p in self._export_requirement_images(record)]
+        prd = render_repo_prd(record, plan, repo_id)
+        context = render_repo_context(record, plan, repo_id, image_paths)
         refs, reference_paths = self._reference_paths_for(
             record, plan, repo_id, progress, repositories
         )
@@ -920,7 +996,12 @@ class RequirementController:
             "repository": approved_repo.model_dump(exclude={"path"}),
             "references": refs,
             "sources": [
-                {"name": source.name, "source_id": source.source_id, "sha256": source.sha256}
+                {
+                    "name": source.name,
+                    "source_id": source.source_id,
+                    "kind": source.kind,
+                    "sha256": source.sha256,
+                }
                 for source in record.sources
             ],
         }
@@ -936,6 +1017,7 @@ class RequirementController:
             required_acs=[ac.id for ac in local if ac.required],
             optional_acs=[ac.id for ac in local if not ac.required],
             reference_paths=reference_paths,
+            image_paths=image_paths,
         )
 
     def _snapshot(self, repo: Repository, commit: str) -> Path:
@@ -1020,9 +1102,14 @@ class RequirementController:
         return self._status_for_record(record)
 
     def _status_for_record(self, record: RequirementRecord) -> RequirementStatus:
+        prd_markdown = render_enterprise_prd(record, record.plan) if record.plan is not None else ""
         if not record.approved_at or record.plan is None:
             return RequirementStatus(
-                requirement=record, status="draft", repositories=[], integration=[]
+                requirement=record,
+                status="draft",
+                prd_markdown=prd_markdown,
+                repositories=[],
+                integration=[],
             )
         repos = self._repository_progress(record, record.plan)
         versions = {
@@ -1076,7 +1163,11 @@ class RequirementController:
         else:
             state = "accepted"
         return RequirementStatus(
-            requirement=record, status=state, repositories=repos, integration=integration
+            requirement=record,
+            status=state,
+            prd_markdown=prd_markdown,
+            repositories=repos,
+            integration=integration,
         )
 
     def list_summaries(self) -> list[RequirementSummary]:

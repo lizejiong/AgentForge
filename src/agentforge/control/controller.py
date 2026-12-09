@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -203,6 +206,7 @@ class WorkflowController:
                 "skip_plan_approval": req.skip_plan_approval,
                 "include_stage3": req.include_stage3,
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
+                **({"image_paths": frozen.image_paths} if frozen and frozen.image_paths else {}),
             },
         )
         self.store.create_run(run)
@@ -478,11 +482,47 @@ class WorkflowController:
             return run_plan_gate(dag, required_acs=req_acs, require_tasks_acs=require_tasks_acs).errors
         return []
 
+    _FEEDBACK_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def _save_feedback_images(
+        self, run: RunRecord, images: Sequence[tuple[str, bytes]]
+    ) -> list[Path]:
+        if not images:
+            return []
+        engine = self._engine_for_run(run)
+        img_dir = engine.run_state_dir(run.run_slug) / "feedback_images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        meta = engine.load_run_meta(run.run_slug)
+        existing: list[str] = [str(p) for p in meta.get("image_paths", [])]
+        saved: list[Path] = []
+        for idx, (name, data) in enumerate(images, start=1):
+            ext = Path(name).suffix.lower()
+            if ext not in self._FEEDBACK_IMAGE_EXTS:
+                raise ValueError(f"审批附件仅支持 PNG/JPG/WebP 截图，不支持：{ext or name}")
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(name).stem).strip("_")[:32] or f"shot_{idx}"
+            digest = hashlib.sha256(data).hexdigest()[:12]
+            dest = (img_dir / f"{digest}_{stem}{ext}").resolve()
+            if not dest.is_file():
+                dest.write_bytes(data)
+            saved.append(dest)
+            dest_str = str(dest)
+            if dest_str not in existing:
+                existing.append(dest_str)
+        meta["image_paths"] = existing
+        engine.save_run_meta(run.run_slug, meta)
+        return saved
+
     # -- HITL Actions: Clarify, Approve, Reject, Waive --
-    def submit_clarify(self, run_id: str, submission: ClarifySubmission) -> DecisionsArtifact:
+    def submit_clarify(
+        self,
+        run_id: str,
+        submission: ClarifySubmission,
+        images: Sequence[tuple[str, bytes]] = (),
+    ) -> DecisionsArtifact:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
+        saved_images = self._save_feedback_images(run, images)
         engine = self._engine_for_run(run)
         integ_dir = engine.git.integration_dir(run.run_slug)
         artifacts = ArtifactManager(integ_dir, run.run_slug)
@@ -492,15 +532,20 @@ class WorkflowController:
             q_art = artifacts.read_yaml("spec", "questions.yaml", QuestionsArtifact)
             q_map = {q.id: q.question for q in q_art.questions}
 
+        img_note = (
+            "\n附带参考截图：" + ", ".join(str(p) for p in saved_images)
+            if saved_images
+            else ""
+        )
         entries = [
             DecisionEntry(
                 question_id=a.question_id,
                 question=q_map.get(a.question_id, a.question_id),
                 selected_option=a.selected_option,
-                rationale=a.rationale,
+                rationale=(a.rationale + img_note).strip() if idx == 0 else a.rationale,
                 auto_selected=False,
             )
-            for a in submission.answers
+            for idx, a in enumerate(submission.answers)
         ]
         decisions = DecisionsArtifact(
             header=ArtifactHeader(
@@ -554,7 +599,13 @@ class WorkflowController:
             validation_errors=errs,
         )
 
-    async def reject(self, run_id: str, feedback: str, background: bool = False) -> ControlResult:
+    async def reject(
+        self,
+        run_id: str,
+        feedback: str,
+        background: bool = False,
+        images: Sequence[tuple[str, bytes]] = (),
+    ) -> ControlResult:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
@@ -562,15 +613,33 @@ class WorkflowController:
             return ControlResult(ok=False, run_id=run_id, status=run.status, message="Run is not in PAUSED_HITL state.")
 
         kind = run.pause_context.get("kind", "")
+        if kind == "approve_final" and run.entry_mode == "verify":
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="独立验收模式不包含实现阶段，无法打回修改。",
+            )
+        if kind not in ("approve_prd", "approve_td", "approve_plan", "approve_final"):
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
+
+        saved_images = self._save_feedback_images(run, images)
+        enriched = feedback.strip()
+        if saved_images:
+            img_block = "本轮审批新增参考截图（请直接查看图片按图调整）：\n" + "\n".join(
+                f"- {p}" for p in saved_images
+            )
+            enriched = f"{enriched}\n\n{img_block}" if enriched else img_block
+
         extra: dict[str, Any] = {}
         if kind == "approve_prd":
-            extra["prd_reject_feedback"] = feedback or "Please revise the PRD."
+            extra["prd_reject_feedback"] = enriched or "Please revise the PRD."
         elif kind == "approve_td":
-            extra["td_reject_feedback"] = feedback or "Please revise the TD."
+            extra["td_reject_feedback"] = enriched or "Please revise the TD."
         elif kind == "approve_plan":
-            extra["plan_reject_feedback"] = feedback or "Please revise the Task DAG plan."
-        else:
-            return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
+            extra["plan_reject_feedback"] = enriched or "Please revise the Task DAG plan."
+        elif kind == "approve_final":
+            extra["final_reject_feedback"] = enriched or "请根据人工审批意见补充修改并重新验收。"
 
         if background:
             self.launch_background(run_id, extra_state=extra, proceed_from_hitl=True)

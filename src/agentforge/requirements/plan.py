@@ -1,4 +1,4 @@
-"""Deterministic checks for the approved delivery plan."""
+"""Deterministic checks for the unified enterprise delivery plan."""
 
 from graphlib import CycleError, TopologicalSorter
 from typing import TypeVar
@@ -19,7 +19,8 @@ def repository_acceptance(plan: DeliveryPlan, repo_id: str) -> list[AcceptanceIt
     return [ac for ac in plan.acceptance if ac.scope == "repository" and ac.repo_ids == [repo_id]]
 
 
-def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
+def verify_plan_structure(record: RequirementRecord, plan: DeliveryPlan) -> None:
+    """Validate all structural invariants of a DeliveryPlan (excluding unresolved clarifications)."""
     candidates = {r.repo_id: r for r in record.candidates}
     roles = {r.repo_id: r.role for r in plan.repositories}
     _unique([r.repo_id for r in plan.repositories], "repository")
@@ -40,14 +41,13 @@ def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
         raise ValueError("Select at least one repository to implement the requirement.")
     requirement_ids = _unique([item.id for item in plan.requirements], "requirement ID")
     _unique([ac.id for ac in plan.acceptance], "acceptance ID")
-    references = {block.ref for source in record.sources for block in source.blocks}
+
+    for item in plan.requirements:
+        item_repos = _unique(item.repo_ids, f"repository in {item.id}")
+        if not item_repos <= roles.keys():
+            raise ValueError(f"{item.id} references a repository outside the plan.")
+
     covered: set[str] = set()
-    for item in [*plan.requirements, *plan.acceptance]:
-        unknown = set(item.source_refs) - references
-        if unknown:
-            raise ValueError(
-                f"{item.id} has unknown document references: {', '.join(sorted(unknown))}"
-            )
     for ac in plan.acceptance:
         repos = _unique(ac.repo_ids, f"repository in {ac.id}")
         if not set(ac.req_ids) <= requirement_ids:
@@ -69,11 +69,6 @@ def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
     for repo_id in writable:
         if not any(ac.required for ac in repository_acceptance(plan, repo_id)):
             raise ValueError(f"Repository {repo_id} needs a required local acceptance criterion.")
-    for clarification in plan.clarifications:
-        if not clarification.decision.strip():
-            raise ValueError(
-                f"Resolve the clarification before approving: {clarification.question}"
-            )
 
     _unique([contract.id for contract in plan.contracts], "contract ID")
     if any(not set(contract.repo_ids) <= roles.keys() for contract in plan.contracts):
@@ -81,9 +76,17 @@ def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
     verify_repository_dependencies(plan)
 
 
+def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
+    verify_plan_structure(record, plan)
+    for clarification in plan.clarifications:
+        if not clarification.decision.strip():
+            raise ValueError(
+                f"Resolve the clarification before approving: {clarification.question}"
+            )
+
+
 def verify_repository_dependencies(plan: DeliveryPlan) -> None:
-    """Check repository edges independently of unresolved business questions."""
-    contracts = {contract.id: set(contract.repo_ids) for contract in plan.contracts}
+    """Check repository execution ordering edges independently of unresolved business questions."""
     graph: dict[str, set[str]] = {
         repo.repo_id: set() for repo in plan.repositories if repo.role == "write"
     }
@@ -93,12 +96,7 @@ def verify_repository_dependencies(plan: DeliveryPlan) -> None:
             raise ValueError(
                 f"Dependency {dependency.producer} → {dependency.consumer} must link two different writable repositories."
             )
-        if dependency.needs == "verified_commit":
-            graph[dependency.consumer].add(dependency.producer)
-        elif not participants <= contracts.get(dependency.contract_id or "", set()):
-            raise ValueError(
-                f"Missing shared contract for {dependency.producer} → {dependency.consumer}."
-            )
+        graph[dependency.consumer].add(dependency.producer)
     try:
         tuple(TopologicalSorter(graph).static_order())
     except CycleError as exc:

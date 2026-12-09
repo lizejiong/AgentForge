@@ -1,4 +1,4 @@
-"""Normalize source documents while retaining references to the original text."""
+"""Ingest requirement text documents and multimodal images."""
 
 from hashlib import sha256
 from io import BytesIO
@@ -11,60 +11,95 @@ from docx.table import Table
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from agentforge.requirements.models import SourceBlock, SourceDocument
+from agentforge.requirements.models import SourceDocument
 
-TEXT_EXTENSIONS = {".md", ".txt", ".yaml", ".yml", ".json", ".proto", ".sql", ".mmd", ".csv"}
-ATTACHMENT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".vsdx"}
+TEXT_MEDIA_TYPES = {
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".json": "application/json",
+    ".proto": "text/plain",
+    ".sql": "text/plain",
+    ".mmd": "text/plain",
+}
+
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+DOCUMENT_MEDIA_TYPES = {
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pdf": "application/pdf",
+}
+
+
+def image_filename(source: SourceDocument) -> str:
+    """Return a clean, deterministic filename for exporting an image source."""
+    ext = Path(source.name).suffix.lower()
+    if ext not in IMAGE_MEDIA_TYPES:
+        ext = ".png"
+    return f"{source.source_id}{ext}"
 
 
 def read_source(source_id: str, name: str, content: bytes) -> SourceDocument:
     extension = Path(name).suffix.lower()
-    blocks: list[SourceBlock] = []
     notes: list[str] = []
-
-    def add(location: str, text: str) -> None:
-        if text.strip():
-            blocks.append(SourceBlock(ref=f"{source_id}#{location}", text=text.strip()))
+    text = ""
+    kind = "text"
+    media_type = "text/plain"
 
     try:
-        if extension in TEXT_EXTENSIONS:
-            # Source line numbers stay stable even when the same document is split for review.
-            lines = content.decode("utf-8-sig").splitlines()
-            for start in range(0, len(lines), 40):
-                section = lines[start : start + 40]
-                add(f"L{start + 1}-L{start + len(section)}", "\n".join(section))
+        if extension in TEXT_MEDIA_TYPES:
+            text = content.decode("utf-8-sig").strip()
+            media_type = TEXT_MEDIA_TYPES[extension]
         elif extension == ".docx":
+            media_type = DOCUMENT_MEDIA_TYPES[extension]
             document = Document(BytesIO(content))
-            for index, item in enumerate(document.iter_inner_content(), start=1):
+            parts: list[str] = []
+            for item in document.iter_inner_content():
                 if isinstance(item, Table):
-                    add(
-                        f"table{index}",
-                        "\n".join(" | ".join(cell.text for cell in row.cells) for row in item.rows),
-                    )
+                    table_text = "\n".join(
+                        " | ".join(cell.text.strip() for cell in row.cells) for row in item.rows
+                    ).strip()
+                    if table_text:
+                        parts.append(table_text)
                 else:
-                    add(f"paragraph{index}", item.text)
+                    paragraph_text = item.text.strip()
+                    if paragraph_text:
+                        parts.append(paragraph_text)
+            text = "\n\n".join(parts)
             if any(relation.reltype.endswith("/image") for relation in document.part.rels.values()):
-                notes.append("Word 中的内嵌图示请在需求说明中补充关键规则。")
+                notes.append("Word 文档内含嵌入图片，若涉及页面或流程细节请直接粘贴截图附件。")
         elif extension == ".pdf":
+            media_type = DOCUMENT_MEDIA_TYPES[extension]
+            pages: list[str] = []
             for index, page in enumerate(PdfReader(BytesIO(content)).pages, start=1):
-                text = page.extract_text()
-                add(f"p{index}", text)
-                if not text.strip() or page.images:
-                    notes.append(f"第 {index} 页可能含未提取的图示或扫描文字。")
-        elif extension in ATTACHMENT_EXTENSIONS:
-            notes.append("附件已归档。请在需求说明中补充其中影响实现或验收的规则。")
+                extracted = (page.extract_text() or "").strip()
+                if extracted:
+                    pages.append(f"<!-- p{index} -->\n{extracted}")
+                if not extracted or page.images:
+                    notes.append(f"PDF 第 {index} 页可能含未提取的图示或扫描内容，必要时可直接粘贴截图。")
+            text = "\n\n".join(pages)
+        elif extension in IMAGE_MEDIA_TYPES:
+            kind = "image"
+            media_type = IMAGE_MEDIA_TYPES[extension]
         else:
-            raise ValueError(f"Unsupported requirement document type: {extension or name}")
+            raise ValueError(
+                f"不支持的资料格式：{extension or name}（支持 Markdown/文本/Word/PDF/接口定义及 PNG/JPG/WebP 截图）"
+            )
     except (UnicodeError, PdfReadError, BadZipFile, PackageNotFoundError, KeyError) as exc:
-        raise ValueError(f"Cannot read requirement document {name}: {exc}") from exc
+        raise ValueError(f"无法读取需求资料 {name}: {exc}") from exc
+
     return SourceDocument(
         source_id=source_id,
         name=name,
+        kind=kind,
+        media_type=media_type,
         sha256=sha256(content).hexdigest(),
-        blocks=blocks,
+        content=text,
         notes=notes,
     )
-
-
-def render_blocks(blocks: list[SourceBlock]) -> str:
-    return "\n\n".join(f"## {block.ref}\n\n{block.text}" for block in blocks)

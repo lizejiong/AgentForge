@@ -61,10 +61,13 @@ def create(manifest: Path, doc: list[Path] = typer.Option([], "--doc", "-d")) ->
 
 
 @app.command()
-def analyze(requirement_id: str) -> None:
-    """只读分析候选仓库及需求资料，输出可编辑的 JSON 交付计划。"""
+def analyze(
+    requirement_id: str,
+    feedback: str = typer.Option("", "--feedback", "-f", help="审阅修改意见（用于修订已有 PRD 草稿）"),
+) -> None:
+    """只读分析候选仓库及需求资料，输出统一标准多仓 PRD 计划。"""
     with _errors():
-        record = asyncio.run(_controller().analyze(requirement_id))
+        record = asyncio.run(_controller().analyze(requirement_id, feedback=feedback))
         assert record.plan is not None
         _show(record.plan)
 

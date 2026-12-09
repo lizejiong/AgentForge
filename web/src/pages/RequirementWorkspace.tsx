@@ -60,7 +60,7 @@ function waitingUpstreams(
   if (!plan) return [];
   const byId = new Map(repositories.map((r) => [r.repo_id, r]));
   return plan.dependencies
-    .filter((dep) => dep.consumer === repoId && dep.needs === "verified_commit")
+    .filter((dep) => dep.consumer === repoId)
     .map((dep) => dep.producer)
     .filter((producer) => byId.get(producer)?.status !== "COMPLETED");
 }
@@ -82,7 +82,6 @@ function repoStatusLabel(
 const modeDisplayLabel: Record<RequirementEntryMode, string> = {
   standard: "标准交付",
   lite: "快速交付",
-  manual: "手写方案",
   verify: "独立验收",
 };
 
@@ -433,14 +432,18 @@ export function RequirementWorkspace({
     return pickInitialRepo(snapshot.repositories);
   }, [snapshot, selectedRepoId]);
 
-  async function act(label: string, action: () => Promise<RequirementStatus>, clearDirty = false) {
+  async function act(
+    label: string,
+    action: () => Promise<RequirementStatus>,
+    clearDirty = false,
+  ): Promise<boolean> {
     setPending(label);
     setError("");
     try {
       const next = await action();
       if (next.requirement.requirement_id !== id) {
         openRequirement(next.requirement.requirement_id);
-        return;
+        return true;
       }
       setSnapshot(next);
       if (clearDirty || next.requirement.approved_at) {
@@ -452,8 +455,10 @@ export function RequirementWorkspace({
         setSelectedRepoId(pickInitialRepo(next.repositories));
         window.requestAnimationFrame(() => window.scrollTo(0, 0));
       }
+      return true;
     } catch (cause) {
       setError((cause as Error).message);
+      return false;
     } finally {
       setPending("");
     }
@@ -906,9 +911,11 @@ export function RequirementWorkspace({
           <div className={`run-columns ${railOpen ? "" : "rail-hidden"}`.trim()}>
             {entryMode === "standard" ? (
               <PlanSpecSection
+                key={requirement.requirement_id}
                 record={requirement}
                 approved={approved}
                 plan={plan}
+                prdMarkdown={snapshot.prd_markdown}
                 integrationPresets={integrationPresets}
                 dirty={dirty}
                 pending={pending}
@@ -916,7 +923,18 @@ export function RequirementWorkspace({
                   setDraftPlan(next);
                   setDirty(true);
                 }}
-                onAnalyze={() => void act("正在分析…", () => requirementsApi.analyze(id), true)}
+                onAnalyze={(feedback, images) =>
+                  act(
+                    feedback || images?.length ? "正在修订 PRD…" : "正在分析…",
+                    async () => {
+                      if (dirty && plan) {
+                        await requirementsApi.savePlan(id, plan);
+                      }
+                      return requirementsApi.analyze(id, feedback, images);
+                    },
+                    true,
+                  )
+                }
                 onSaveDraft={() => {
                   if (!plan) return;
                   void act("正在保存…", () => requirementsApi.savePlan(id, plan), true);
@@ -943,10 +961,8 @@ export function RequirementWorkspace({
                 </div>
                 <p className="muted" style={{ margin: 0 }}>
                   {entryMode === "lite"
-                    ? "快速交付模式已跳过需求级完整规格审批，直接在各目标仓进入快速澄清、任务拆分与实现。"
-                    : entryMode === "manual"
-                      ? "手写方案模式已直接采用提交的技术方案，进入各目标仓拆任务与实现。"
-                      : "独立验收模式已跳过规格设计与隔离实现，直接对照各仓基准提交执行审查、补测与验收。"}
+                    ? "快速交付模式已跳过需求级统一 PRD 审批，直接在各目标仓进入快速澄清、任务拆分与实现。"
+                    : "独立验收模式已跳过规格设计与隔离实现，直接对照各仓基准提交执行审查、补测与验收。"}
                 </p>
                 <div className="spec-read-list">
                   {requirement.candidates.map((cand) => (
@@ -990,17 +1006,35 @@ export function RequirementWorkspace({
                     </div>
                   ))}
                 </div>
-                {requirement.manual_spec_text && (
-                  <details className="req-details" open>
-                    <summary>提交的手写技术方案</summary>
-                    <pre className="req-source">{requirement.manual_spec_text}</pre>
-                  </details>
-                )}
                 {requirement.description && (
-                  <details className="req-details" open={!requirement.manual_spec_text}>
+                  <details className="req-details" open>
                     <summary>需求 / 背景说明</summary>
                     <pre className="req-source">{requirement.description}</pre>
                   </details>
+                )}
+                {requirement.sources.some((s) => s.kind === "image") && (
+                  <div className="image-thumb-grid">
+                    {requirement.sources
+                      .filter((s) => s.kind === "image")
+                      .map((img) => {
+                        const srcUrl = requirementsApi.sourceRawUrl(
+                          requirement.requirement_id,
+                          img.source_id,
+                        );
+                        return (
+                          <a
+                            key={img.source_id}
+                            href={srcUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="image-thumb-card"
+                          >
+                            <img src={srcUrl} alt={img.name} loading="lazy" />
+                            <span className="image-thumb-caption">{img.name}</span>
+                          </a>
+                        );
+                      })}
+                  </div>
                 )}
                 {requirement.sources.length > 0 && (
                   <div className="inline-actions muted">

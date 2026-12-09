@@ -150,12 +150,15 @@ class CodexAdapter(AgentAdapter):
         out_file: Path | None = None
         schema_file: Path | None = None
 
-        # TD §3.5: `codex exec resume` does not support -o / --output-schema.
-        # For read-only structured output steps, downgrade to a fresh read-only session!
+        # TD §3.5: `codex exec resume` does not support -o / --output-schema (or attaching new -i images).
+        # Downgrade to a fresh session whenever structured output or multimodal images must be attached.
         wants_resume = bool(delegation.session_id_to_resume)
         downgraded = False
         can_resume = wants_resume
-        if wants_resume and delegation.mode == "read_only" and delegation.output_schema is not None:
+        if wants_resume and (
+            (delegation.mode == "read_only" and delegation.output_schema is not None)
+            or bool(delegation.image_paths)
+        ):
             can_resume = False
             downgraded = True
 
@@ -169,6 +172,8 @@ class CodexAdapter(AgentAdapter):
         if not (can_resume and delegation.session_id_to_resume):
             for ro_dir in delegation.read_only_dirs:
                 args.extend(["--add-dir", str(ro_dir)])
+            for img_path in delegation.image_paths:
+                args.extend(["-i", str(img_path)])
 
         if can_resume and delegation.session_id_to_resume:
             args.extend(["resume", delegation.session_id_to_resume, "-"])

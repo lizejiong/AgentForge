@@ -41,6 +41,7 @@ class FrozenRunSpec:
     required_acs: list[str] = field(default_factory=list)
     optional_acs: list[str] = field(default_factory=list)
     reference_paths: dict[str, str] = field(default_factory=dict)
+    image_paths: list[str] = field(default_factory=list)
 
 
 class ClarifyAnswer(BaseModel):

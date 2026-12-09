@@ -69,6 +69,7 @@ class StageContext:
     requirement_text: str = ""
     manual_spec_text: str = ""
     reference_paths: dict[str, str] = field(default_factory=dict)
+    image_paths: list[str] = field(default_factory=list)
     ro_seq: int = 0
     # Optional test hook for crash injection right after git commit and before SQLite UPDATE
     post_merge_commit_hook: Callable[[str, str], None] | None = None
@@ -219,6 +220,7 @@ async def invoke_readonly_isolated(
         workspace_commit_sha=integ_head,
         output_dir=output_dir,
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
+        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         session_id_to_resume=session_id_to_resume,
         output_schema=schema,
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
@@ -401,11 +403,21 @@ def extract_context_and_questions(text: str) -> tuple[str, QuestionsPayload]:
 # ---------------------------------------------------------------------------
 # 提示词模板（中文团队友好，保留协议 ID 与 Schema 英文键名）
 # ---------------------------------------------------------------------------
-def build_req_context_prompt(requirement: str, lite: bool = False) -> str:
+def build_req_context_prompt(
+    requirement: str, lite: bool = False, image_paths: list[str] | None = None
+) -> str:
     mode_hint = "轻量快速澄清（最多提出 3 个最关键的问题）" if lite else "完整的仓库上下文分析与需求澄清"
+    img_block = (
+        "\n附带参考截图（请直接用 Read 工具或多模态输入查看）：\n"
+        + "\n".join(f"- {p}" for p in image_paths)
+        + "\n"
+        if image_paths
+        else ""
+    )
     return (
         f"你当前以【只读模式】为 AgentForge 执行：{mode_hint}。\n"
-        f"用户需求描述：\n{requirement}\n\n"
+        f"用户需求描述：\n{requirement}\n"
+        f"{img_block}\n"
         "请先阅读仓库结构、技术栈、项目约定文件（如 CLAUDE.md / AGENTS.md）以及与本次需求相关的模块代码。\n"
         "请用中文输出一份清晰的 Markdown 格式仓库上下文说明（`repo-context.md`），然后换行输出精确分隔符：\n"
         "===QUESTIONS_JSON===\n"

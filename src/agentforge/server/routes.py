@@ -99,10 +99,24 @@ def build_api_router(
         )
 
     @router.post("/runs/{run_id}/clarify")
-    async def post_clarify(run_id: str, body: ClarifySubmission, sync: bool = False):
+    async def post_clarify(run_id: str, request: Request, sync: bool = False):
         try:
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    body = ClarifySubmission.model_validate_json(str(form.get("payload") or "{}"))
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
+                finally:
+                    await form.close()
+            else:
+                body = ClarifySubmission.model_validate_json(await request.body())
             ctrl = _controller_for_run(run_id)
-            ctrl.submit_clarify(run_id, body)
+            ctrl.submit_clarify(run_id, body, images=images)
             if sync:
                 updated = await ctrl.execute_run(run_id, proceed_from_hitl=True)
                 return {"ok": True, "run_id": run_id, "status": updated.status}
@@ -110,6 +124,8 @@ def build_api_router(
             return {"ok": True, "run_id": run_id, "status": "RUNNING"}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/runs/{run_id}/artifacts/{rel_path:path}")
     def get_artifact(run_id: str, rel_path: str):
@@ -206,14 +222,35 @@ def build_api_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/runs/{run_id}/reject")
-    async def post_reject(run_id: str, body: RejectRequest, sync: bool = False):
+    async def post_reject(run_id: str, request: Request, sync: bool = False):
         try:
-            res = await _controller_for_run(run_id).reject(run_id, body.feedback, background=not sync)
+            feedback = ""
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    feedback = str(form.get("feedback") or "")
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
+                finally:
+                    await form.close()
+            else:
+                raw_body = await request.body()
+                if raw_body.strip():
+                    feedback = RejectRequest.model_validate_json(raw_body).feedback
+            res = await _controller_for_run(run_id).reject(
+                run_id, feedback, background=not sync, images=images
+            )
             if not res.ok:
                 raise HTTPException(status_code=400, detail=res.message)
             return res.model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except RunLockBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

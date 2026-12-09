@@ -5,7 +5,8 @@ from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
 
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
@@ -15,6 +16,10 @@ from agentforge.requirements.models import (
     RequirementRequest,
 )
 from agentforge.server.sse import stream_run_events
+
+
+class AnalyzeRequest(BaseModel):
+    feedback: str = ""
 
 
 @contextmanager
@@ -69,6 +74,19 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
         with _errors():
             return controller.status(requirement_id)
 
+    @router.get("/requirements/{requirement_id}/sources/{source_id}/raw")
+    def source_raw(requirement_id: str, source_id: str):
+        with _errors():
+            data, media_type, _ = controller.get_source_raw(requirement_id, source_id)
+            return Response(
+                content=data,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
     @router.get("/requirements/{requirement_id}/events")
     async def requirement_events(
         requirement_id: str,
@@ -99,9 +117,27 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
         )
 
     @router.post("/requirements/{requirement_id}/analyze")
-    async def analyze(requirement_id: str):
+    async def analyze(requirement_id: str, request: Request):
         with _errors():
-            await controller.analyze(requirement_id)
+            feedback = ""
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    feedback = str(form.get("feedback") or "")
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
+                finally:
+                    await form.close()
+            else:
+                raw_body = await request.body()
+                if raw_body.strip():
+                    parsed = AnalyzeRequest.model_validate_json(raw_body)
+                    feedback = parsed.feedback
+            await controller.analyze(requirement_id, feedback=feedback, images=images)
             return controller.status(requirement_id)
 
     @router.put("/requirements/{requirement_id}/plan")

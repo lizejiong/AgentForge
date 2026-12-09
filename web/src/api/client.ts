@@ -245,17 +245,35 @@ export const api = {
     apiFetch<TaskDAGResponse>(`/api/runs/${encodeURIComponent(runId)}/tasks`, { signal }),
   getFindings: (runId: string, signal?: AbortSignal) =>
     apiFetch<FindingsResponse>(`/api/runs/${encodeURIComponent(runId)}/findings`, { signal }),
-  submitClarify: (runId: string, answers: { question_id: string; selected_option: string; rationale?: string }[]) =>
-    apiFetch(`/api/runs/${encodeURIComponent(runId)}/clarify`, {
+  submitClarify: (
+    runId: string,
+    answers: { question_id: string; selected_option: string; rationale?: string }[],
+    images?: File[],
+  ) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      body.set("payload", JSON.stringify({ answers }));
+      images.forEach((img) => body.append("images", img));
+      return apiFetch(`/api/runs/${encodeURIComponent(runId)}/clarify`, { method: "POST", body });
+    }
+    return apiFetch(`/api/runs/${encodeURIComponent(runId)}/clarify`, {
       method: "POST",
       body: JSON.stringify({ answers }),
-    }),
+    });
+  },
   approve: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/approve`, { method: "POST" }),
-  reject: (runId: string, feedback: string) =>
-    apiFetch(`/api/runs/${encodeURIComponent(runId)}/reject`, {
+  reject: (runId: string, feedback: string, images?: File[]) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      body.set("feedback", feedback);
+      images.forEach((img) => body.append("images", img));
+      return apiFetch(`/api/runs/${encodeURIComponent(runId)}/reject`, { method: "POST", body });
+    }
+    return apiFetch(`/api/runs/${encodeURIComponent(runId)}/reject`, {
       method: "POST",
       body: JSON.stringify({ feedback }),
-    }),
+    });
+  },
   resume: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),
   reverify: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/reverify`, { method: "POST" }),
   cancel: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),

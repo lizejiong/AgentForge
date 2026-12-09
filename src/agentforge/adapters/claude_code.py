@@ -155,7 +155,13 @@ class ClaudeCodeAdapter(AgentAdapter):
             if delegation.max_budget_usd is not None:
                 args.extend(["--max-budget-usd", str(delegation.max_budget_usd)])
 
-        for ro_dir in delegation.read_only_dirs:
+        extra_dirs: list[Path] = list(delegation.read_only_dirs)
+        ws_resolved = delegation.workspace_path.resolve()
+        for img in delegation.image_paths:
+            parent = img.resolve().parent
+            if parent != ws_resolved and not parent.is_relative_to(ws_resolved) and parent not in extra_dirs:
+                extra_dirs.append(parent)
+        for ro_dir in extra_dirs:
             args.extend(["--add-dir", str(ro_dir)])
 
         resumed = False

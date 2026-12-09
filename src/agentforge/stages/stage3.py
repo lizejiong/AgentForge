@@ -59,6 +59,11 @@ def _load_spec_and_acs(ctx: StageContext) -> tuple[str, list[str], list[str], in
                 "Read-only repository snapshots:\n"
                 + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items())
             )
+        if ctx.image_paths:
+            parts.append(
+                "Reference screenshots/images (inspect directly via Read tool or multimodal input):\n"
+                + "\n".join(f"- {path}" for path in ctx.image_paths)
+            )
         return "none", [], [], None, "\n\n".join(parts)
 
     bundle_path = ctx.artifacts.abs_path("spec", "spec-bundle.yaml")
@@ -73,6 +78,11 @@ def _load_spec_and_acs(ctx: StageContext) -> tuple[str, list[str], list[str], in
         parts.append(f"Use the full approved specification at `{spec_path}` and its source excerpts and contracts at `{context_path}`.")
     if ctx.reference_paths:
         parts.append("Read-only repository snapshots:\n" + "\n".join(f"- {repo}: {path}" for repo, path in ctx.reference_paths.items()))
+    if ctx.image_paths:
+        parts.append(
+            "Reference screenshots/images (inspect directly via Read tool or multimodal input):\n"
+            + "\n".join(f"- {path}" for path in ctx.image_paths)
+        )
     for fname in ("prd.md", "td.md", "manual-spec.md"):
         p = ctx.artifacts.abs_path("spec", fname)
         if p.is_file():
@@ -321,6 +331,7 @@ async def _apply_fix_in_worktree(
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
+        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
     res = await ctx.runner.invoke(adapter, delegation)
@@ -396,6 +407,7 @@ async def _run_testgen_step(
         workspace_commit_sha=from_sha,
         output_dir=wt_dir,
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
+        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         session_id_to_resume=None,
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
     )
@@ -687,6 +699,10 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
     """Execute Stage 3: FreezeRules -> CodeReview -> Fix/ReReview -> TestGen -> AutoTests/E2E -> Triage -> Audit -> ReportArchive."""
     ctx.run = ctx.store.update_run(ctx.run.run_id, current_stage="stage3")
     ctx.event_log.append("stage.started", payload={"stage": "stage3", "cycle": ctx.run.current_cycle})
+
+    final_reject_feedback = ctx.extra_state.pop("final_reject_feedback", "")
+    if final_reject_feedback:
+        raise CrossStageRollbackSignal("stage2", final_reject_feedback)
 
     # If resuming from S3-FinalApproval, validate the already-approved report instead of re-running tests & audit
     approved_report, stale_reason = _try_complete_final_approval(ctx)

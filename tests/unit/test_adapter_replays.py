@@ -187,3 +187,50 @@ async def test_chunked_stream_reader_handles_over_64kb_single_line() -> None:
     await read_stream_chunked_lines(reader, captured.append)
     assert len(captured) == 1
     assert len(json.loads(captured[0])["blob"]) == 150_000
+
+
+def test_adapters_pass_multimodal_image_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    img = img_dir / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    delegation = TaskDelegation(
+        run_id="run_img",
+        cycle=1,
+        step_key="R-Plan",
+        mode="read_only",
+        objective="Plan",
+        prompt="Inspect shot.png",
+        workspace_path=ws,
+        workspace_commit_sha="a" * 40,
+        output_dir=ws,
+        image_paths=[img],
+    )
+
+    codex_plan = CodexAdapter().build_plan(delegation, tmp_path / "codex_tmp")
+    assert "-i" in codex_plan.args and str(img) in codex_plan.args
+
+    resumed_with_img = TaskDelegation(
+        run_id="run_img",
+        cycle=1,
+        step_key="S2-Task:TASK-001",
+        mode="workspace_write",
+        objective="Implement",
+        prompt="Inspect shot.png",
+        workspace_path=ws,
+        workspace_commit_sha="a" * 40,
+        output_dir=ws,
+        session_id_to_resume="thr_codex_001",
+        image_paths=[img],
+    )
+    codex_downgraded = CodexAdapter().build_plan(resumed_with_img, tmp_path / "codex_tmp2")
+    assert codex_downgraded.downgraded_new_session is True
+    assert "resume" not in codex_downgraded.args
+    assert "-i" in codex_downgraded.args and str(img) in codex_downgraded.args
+
+    claude_plan = ClaudeCodeAdapter().build_plan(delegation, tmp_path / "claude_tmp")
+    assert "--add-dir" in claude_plan.args and str(img_dir.resolve()) in claude_plan.args
+

@@ -1,4 +1,4 @@
-"""Requirements, frozen plans and evidence shared by the CLI and console."""
+"""Requirements, unified enterprise PRD plans, and evidence shared by CLI and console."""
 
 from pathlib import Path
 from typing import Annotated, Literal
@@ -33,7 +33,7 @@ class BusinessProject(BaseModel):
     integration_presets: list[IntegrationPreset] = Field(default_factory=list)
 
 
-RequirementEntryMode = Literal["standard", "lite", "manual", "verify"]
+RequirementEntryMode = Literal["standard", "lite", "verify"]
 
 
 class CandidateRequest(BaseModel):
@@ -57,23 +57,18 @@ class RequirementRequest(BaseModel):
     title: Text
     description: str = ""
     entry_mode: RequirementEntryMode = "standard"
-    manual_spec_text: str = ""
-    authority: Literal["approved", "draft"] = "draft"
     hitl_mode: Literal["standard", "auto"] = "standard"
     candidates: list[CandidateRequest] = Field(default_factory=list)
     integration_preset_ids: list[Identifier] = Field(default_factory=list)
 
 
-class SourceBlock(BaseModel):
-    ref: str
-    text: str
-
-
 class SourceDocument(BaseModel):
     source_id: str
     name: str
+    kind: Literal["text", "image"] = "text"
+    media_type: str = "text/plain"
     sha256: str
-    blocks: list[SourceBlock]
+    content: str = ""
     notes: list[str] = Field(default_factory=list)
 
 
@@ -85,15 +80,15 @@ class PlannedRepository(BaseModel):
 
 class RequirementItem(BaseModel):
     id: RequirementID
+    title: Text
     description: Text
-    source_refs: list[str] = Field(min_length=1)
+    repo_ids: list[Identifier] = Field(min_length=1)
 
 
 class AcceptanceItem(BaseModel):
     id: AcceptanceID
     description: Text
     req_ids: list[RequirementID] = Field(min_length=1)
-    source_refs: list[str] = Field(min_length=1)
     repo_ids: list[Identifier] = Field(min_length=1)
     scope: Literal["repository", "integration"]
     required: bool = True
@@ -107,18 +102,24 @@ class Contract(BaseModel):
 
 
 class RepositoryDependency(BaseModel):
+    """Strict execution ordering: consumer waits for producer's verified commit."""
+
     producer: Identifier
     consumer: Identifier
-    needs: Literal["contract", "verified_commit"]
-    contract_id: Identifier | None = None
 
 
 class Clarification(BaseModel):
+    id: str = ""
     question: Text
+    recommended: str = ""
     decision: str = ""
 
 
 class DeliveryPlan(BaseModel):
+    """Canonical structured model rendered into the unified enterprise multi-repo PRD."""
+
+    goal: Text
+    non_goals: list[str] = Field(default_factory=list)
     repositories: list[PlannedRepository] = Field(min_length=1)
     requirements: list[RequirementItem] = Field(min_length=1)
     acceptance: list[AcceptanceItem] = Field(min_length=1)
@@ -144,7 +145,6 @@ class RequirementRecord(RequirementRequest):
     created_at: str
     candidates: list[Candidate]
     sources: list[SourceDocument]
-    primary_source_id: str | None = None
     version: int = 1
     previous_requirement_id: str | None = None
     plan: DeliveryPlan | None = None
@@ -181,6 +181,7 @@ RequirementLifecycleStatus = Literal[
 class RequirementStatus(BaseModel):
     requirement: RequirementRecord
     status: RequirementLifecycleStatus
+    prd_markdown: str = ""
     repositories: list[RepositoryProgress]
     integration: list[IntegrationProgress]
 
