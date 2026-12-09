@@ -234,3 +234,69 @@ def test_adapters_pass_multimodal_image_paths(tmp_path: Path) -> None:
     claude_plan = ClaudeCodeAdapter().build_plan(delegation, tmp_path / "claude_tmp")
     assert "--add-dir" in claude_plan.args and str(img_dir.resolve()) in claude_plan.args
 
+
+def test_claude_code_passes_max_budget_in_readonly_and_write_modes(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter()
+    for mode in ("read_only", "workspace_write"):
+        plan = adapter.build_plan(
+            TaskDelegation(
+                run_id="run_budget",
+                cycle=1,
+                step_key="S3-CR",
+                mode=mode,
+                objective="Check budget flag",
+                prompt="Inspect",
+                workspace_path=tmp_path,
+                workspace_commit_sha="a" * 40,
+                output_dir=tmp_path,
+                max_budget_usd=1.25,
+            ),
+            tmp_path,
+        )
+        assert "--max-budget-usd" in plan.args
+        idx = plan.args.index("--max-budget-usd")
+        assert plan.args[idx + 1] == "1.25"
+
+
+async def test_runner_marks_failed_when_final_event_is_error_despite_zero_exit(tmp_path: Path) -> None:
+    from agentforge.adapters.base import ExitReason
+    from agentforge.adapters.runner import InvocationRunner
+    from agentforge.kernel.store import SqliteStateStore
+
+    fake_claude = tmp_path / "fake_claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) echo '2.0.0 (Claude Code)'; exit 0 ;;\n"
+        "  auth) echo '{\"loggedIn\":true}'; exit 0 ;;\n"
+        "  --help) echo '--allowedTools --disallowedTools --json-schema'; exit 0 ;;\n"
+        "esac\n"
+        'echo \'{"type":"system","subtype":"init","session_id":"sess_err_0"}\'\n'
+        'echo \'{"type":"result","subtype":"error","session_id":"sess_err_0","is_error":true,"result":"Budget limit exceeded"}\'\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    store = SqliteStateStore(tmp_path / "state.db")
+    runner = InvocationRunner(store=store, state_root=tmp_path / "state", run_slug="slug_err")
+    adapter = ClaudeCodeAdapter(binary=str(fake_claude))
+    res = await runner.invoke(
+        adapter,
+        TaskDelegation(
+            run_id="run_err_0",
+            cycle=1,
+            step_key="S3-CR",
+            mode="read_only",
+            objective="Review",
+            prompt="Review code",
+            workspace_path=tmp_path,
+            workspace_commit_sha="a" * 40,
+            output_dir=tmp_path,
+        ),
+    )
+    assert res.record.exit_code == 0
+    assert res.record.exit_reason == ExitReason.FAILED
+    assert res.record.error_summary and "Budget limit exceeded" in res.record.error_summary
+
+

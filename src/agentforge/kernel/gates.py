@@ -223,21 +223,30 @@ def _extract_test_func_name(line: str) -> str | None:
 
 
 def parse_unified_diff_by_file(diff_text: str) -> dict[str, tuple[list[str], list[str]]]:
-    """Parse `git diff -M -U0` into {new_file_path: (added_lines, removed_lines)}."""
+    """Parse `git diff -M -U0` into {file_path: (added_lines, removed_lines)}."""
     result: dict[str, tuple[list[str], list[str]]] = {}
+    old_file: str | None = None
     current_file: str | None = None
     in_hunk = False
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
+            old_file = None
             current_file = None
             in_hunk = False
+        elif line.startswith("--- "):
+            raw = line[4:].strip()
+            if raw == "/dev/null":
+                old_file = None
+            else:
+                old_file = raw[2:] if raw.startswith("a/") else raw
         elif line.startswith("+++ "):
             raw = line[4:].strip()
             if raw == "/dev/null":
-                current_file = None
+                current_file = old_file
             else:
                 current_file = raw[2:] if raw.startswith("b/") else raw
+            if current_file is not None:
                 result.setdefault(current_file, ([], []))
         elif line.startswith("@@ "):
             in_hunk = True

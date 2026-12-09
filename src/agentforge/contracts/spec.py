@@ -102,7 +102,7 @@ class MarkdownValidationResult(BaseModel):
 
 _REQ_RE = re.compile(r"\b(REQ-[A-Za-z0-9][A-Za-z0-9._-]*)\b")
 _AC_LINE_RE = re.compile(r"(AC-[A-Za-z0-9][A-Za-z0-9._-]*)\s*[:：]?\s*(.*)")
-_OPTIONAL_MARKER_RE = re.compile(r"(\[optional\]|\(optional\)|\[可选\]|（可选）|optional)", re.IGNORECASE)
+_OPTIONAL_MARKER_RE = re.compile(r"(\[optional\]|\(optional\)|\[可选\]|（可选）)", re.IGNORECASE)
 _CODE_PATH_RE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 
 

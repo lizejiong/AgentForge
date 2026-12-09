@@ -157,6 +157,55 @@ def _blocking_open_findings(findings: list[FindingItem]) -> list[FindingItem]:
     ]
 
 
+def _normalize_new_findings(findings: list[FindingItem]) -> list[FindingItem]:
+    """Force newly reported review findings to start as open without model-supplied waivers."""
+    return [
+        f.model_copy(
+            update={
+                "status": "open",
+                "waiver_reason": None,
+                "fixed_in_commit": None,
+                "verified_in_round": None,
+            }
+        )
+        for f in findings
+    ]
+
+
+def _format_compact_findings_for_audit(findings_art: FindingsArtifact) -> str:
+    if not findings_art.findings:
+        return f"summary: {findings_art.summary or '无发现问题'}\nfindings: []"
+    lines = [f"summary: {findings_art.summary}", "findings:"]
+    for f in findings_art.findings:
+        waiver = f" | waiver: {f.waiver_reason}" if f.waiver_reason else ""
+        lines.append(f"- {f.id} [{f.severity}] status={f.status} file={f.file}: {f.title}{waiver}")
+    return "\n".join(lines)
+
+
+def _format_compact_test_evidence_for_audit(test_report: TestReportArtifact) -> str:
+    s = test_report.summary
+    lines = [
+        f"parse_mode: {test_report.parse_mode}",
+        f"command: {test_report.command}",
+        f"exit_code: {test_report.exit_code}",
+        f"e2e_status: {test_report.e2e_status}",
+        f"summary: total={s.total}, passed={s.passed}, failed={s.failed}, skipped={s.skipped}",
+    ]
+    if test_report.cases:
+        lines.append(f"cases ({len(test_report.cases)}):")
+        for c in test_report.cases:
+            suffix = f" ({c.name})" if c.name and c.name != c.id and not c.id.endswith(f"::{c.name}") else ""
+            detail = f" | {c.assertion_summary[:200]}" if c.status != "passed" and c.assertion_summary else ""
+            lines.append(f"- {c.id} | {c.status}{suffix}{detail}")
+    else:
+        lines.append("cases: []")
+    if (test_report.parse_mode == "raw_output" or test_report.exit_code != 0) and test_report.redacted_excerpt:
+        lines.append(f"redacted_excerpt:\n{test_report.redacted_excerpt}")
+    if test_report.e2e_status == "Failed" and test_report.e2e_summary:
+        lines.append(f"e2e_summary:\n{test_report.e2e_summary}")
+    return "\n".join(lines)
+
+
 async def _run_rereview_step(
     ctx: StageContext,
     step_key: str,
@@ -192,7 +241,7 @@ async def _run_rereview_step(
     added_new: list[FindingItem] = []
     if rr_payload.new_findings:
         existing_ids = {x.id for x in findings_art.findings}
-        for nf in rr_payload.new_findings:
+        for nf in _normalize_new_findings(rr_payload.new_findings):
             if nf.id not in existing_ids:
                 findings_art.findings.append(nf)
                 existing_ids.add(nf.id)
@@ -242,7 +291,7 @@ async def _run_code_review_and_fix_loop(
                 producer=f"agent:{review_adapter.cli_name}:S3-CR",
             ),
             summary=payload.summary,
-            findings=payload.findings,
+            findings=_normalize_new_findings(payload.findings),
         )
         ctx.artifacts.write_yaml("verify", "findings.yaml", findings_art)
         ctx.artifacts.write_text("verify", "code-review-report.md", ctx.artifacts.render_code_review_md(findings_art))
@@ -333,6 +382,7 @@ async def _apply_fix_in_worktree(
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
+        max_budget_usd=ctx.config.guardrails.max_budget_usd,
     )
     res = await ctx.runner.invoke(adapter, delegation)
     if res.record.exit_reason != ExitReason.SUCCEEDED:
@@ -410,6 +460,7 @@ async def _run_testgen_step(
         image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         session_id_to_resume=None,
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
+        max_budget_usd=ctx.config.guardrails.max_budget_usd,
     )
     res = await ctx.runner.invoke(adapter, delegation)
     if res.record.exit_reason != ExitReason.SUCCEEDED:
@@ -772,8 +823,8 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
 
         if rules.entry_mode != "verify":
             review_adapter = ctx.get_agent("review")
-            findings_yaml = yaml.safe_dump(findings_art.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
-            test_yaml = yaml.safe_dump(test_report.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+            findings_summary = _format_compact_findings_for_audit(findings_art)
+            test_evidence = _format_compact_test_evidence_for_audit(test_report)
             audit_draft, _ = await invoke_structured_with_self_heal(
                 ctx=ctx,
                 adapter=review_adapter,
@@ -784,8 +835,8 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
                     required_acs=rules.required_acs,
                     optional_acs=rules.optional_acs,
                     spec_summary=spec_summary,
-                    findings_yaml=findings_yaml,
-                    test_report_yaml=test_yaml,
+                    findings_yaml=findings_summary,
+                    test_report_yaml=test_evidence,
                 ),
                 payload_model=AuditDraft,
                 session_id=None,

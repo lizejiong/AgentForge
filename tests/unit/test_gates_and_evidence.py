@@ -72,6 +72,19 @@ def test_test_regression_guard_ignores_prod_code_and_blocks_test_skips_and_delet
     for marker in ("js_skip_only", "go_t_skip", "pytest_skip_xfail", "test_refund_edge_case"):
         assert marker in joined
 
+    deleted_file_diff = (
+        "diff --git a/tests/test_deleted_suite.py b/tests/test_deleted_suite.py\n"
+        "deleted file mode 100644\n"
+        "--- a/tests/test_deleted_suite.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,3 +0,0 @@\n"
+        "-def test_must_not_disappear():\n"
+        "-    assert True\n"
+    )
+    del_res = run_test_regression_guard(deleted_file_diff, DEFAULT_TEST_FILE_PATTERNS)
+    assert not del_res.passed
+    assert any("test_deleted_suite.py" in e and "test_must_not_disappear" in e for e in del_res.errors)
+
 
 def test_test_scope_guard_allows_same_dir_test_and_blocks_prod_file() -> None:
     assert run_test_scope_guard(["pkg/order/service_test.go", "tests/test_order.py"], DEFAULT_TEST_FILE_PATTERNS, "run").passed
@@ -227,3 +240,64 @@ async def test_explicit_report_ignores_stale_file_and_accepts_fresh_file(tmp_pat
     rep_tracked = await runner.run_tests_with_evidence("run_tracked", "c" * 40, "echo ok", git_repo, report_cfg=cfg)
     assert tracked.is_file()
     assert rep_tracked.exit_code == 0 and rep_tracked.parse_mode == "raw_output" and rep_tracked.cases == []
+
+
+def test_diff_prompt_truncation_notice_and_compact_audit_evidence() -> None:
+    from agentforge.contracts.verify import FindingItem
+    from agentforge.stages.prompts import build_audit_prompt, build_code_review_prompt
+    from agentforge.stages.stage3 import (
+        _format_compact_test_evidence_for_audit,
+        _normalize_new_findings,
+    )
+
+    # 1. Overlong diff must warn explicitly and include the complete changed-file manifest
+    big_body = "\n".join(f"+line_{i} = {'x' * 80}" for i in range(220))
+    big_diff = (
+        f"diff --git a/src/first.py b/src/first.py\n--- a/src/first.py\n+++ b/src/first.py\n@@ -1,0 +1,220 @@\n{big_body}\n"
+        "diff --git a/src/second_hidden.py b/src/second_hidden.py\n--- a/src/second_hidden.py\n+++ b/src/second_hidden.py\n@@ -1,0 +1,2 @@\n+def second():\n+    return 2\n"
+    )
+    cr_prompt = build_code_review_prompt(big_diff, "spec", "requirement")
+    assert "Diff 总长度" in cr_prompt and "Read" in cr_prompt
+    assert "`src/first.py`" in cr_prompt
+    assert "`src/second_hidden.py`" in cr_prompt and "未在下方 Diff 中展示" in cr_prompt
+
+    # 2. Compact audit evidence preserves all case IDs even with 250+ test cases (>6000 chars)
+    cases = [
+        CaseEvidence(id=f"tests/test_suite_{i // 10}.py::test_case_{i:03d}", name=f"test_case_{i:03d}", status="passed")
+        for i in range(250)
+    ]
+    report = ReportArtifact(
+        header=_header("test_report", stage="stage3"),
+        verified_commit_sha="a" * 40,
+        command="pytest",
+        exit_code=0,
+        duration_ms=1000,
+        parse_mode="pytest_junit",
+        summary=ReportSummary(total=250, passed=250, failed=0, pass_rate=100.0),
+        cases=cases,
+    )
+    compact = _format_compact_test_evidence_for_audit(report)
+    audit_prompt = build_audit_prompt(["AC-001"], [], "spec", "findings: []", compact)
+    assert "tests/test_suite_0.py::test_case_000 | passed" in audit_prompt
+    assert "tests/test_suite_24.py::test_case_249 | passed" in audit_prompt
+
+    # 3. AI-returned findings are forced back to open with waiver/fix metadata cleared
+    raw_findings = [
+        FindingItem(
+            id="FND-001",
+            severity="Critical",
+            file="src/orders.py",
+            title="Missing auth check",
+            description="No permission check",
+            status="waived",
+            waiver_reason="model self-waived",
+            fixed_in_commit="deadbeef",
+            verified_in_round=1,
+        )
+    ]
+    normalized = _normalize_new_findings(raw_findings)
+    assert normalized[0].status == "open"
+    assert normalized[0].waiver_reason is None
+    assert normalized[0].fixed_in_commit is None
+    assert normalized[0].verified_in_round is None
+

@@ -256,11 +256,12 @@ class InvocationRunner:
             duration_ms = int((time.monotonic() - start_ts) * 1000)
             exit_code = proc.returncode
 
+            has_final_error = any(e.is_final and e.error_text for e in events)
             if cancel_triggered:
                 exit_reason = ExitReason.CANCELED
             elif timeout_triggered:
                 exit_reason = ExitReason.TIMEOUT
-            elif exit_code == 0:
+            elif exit_code == 0 and not has_final_error:
                 exit_reason = ExitReason.SUCCEEDED
             else:
                 exit_reason = ExitReason.FAILED

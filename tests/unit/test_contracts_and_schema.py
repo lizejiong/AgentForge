@@ -40,9 +40,14 @@ def test_prd_and_td_markdown_anchor_validation() -> None:
         "- REQ-001: Support refund API\n"
         "- AC-001: Valid paid order can be refunded cleanly\n"
         "- AC-002 [optional]: Emit refund telemetry metric\n"
+        "- AC-003: Support optional timeout parameter with default 30s\n"
     )
     assert res.valid and res.req_ids == ["REQ-001"]
-    assert [(ac.id, ac.required) for ac in res.acs] == [("AC-001", True), ("AC-002", False)]
+    assert [(ac.id, ac.required) for ac in res.acs] == [
+        ("AC-001", True),
+        ("AC-002", False),
+        ("AC-003", True),
+    ]
 
     bad = validate_prd_markdown("# Tiny\nNo IDs here at all, even if this sentence is longer than fifty characters.")
     assert not bad.valid

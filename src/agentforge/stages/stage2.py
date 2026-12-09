@@ -640,6 +640,7 @@ async def _resolve_conflict_in_task_worktree(
             workspace_commit_sha=integ_head,
             output_dir=wt_dir,
             timeout_sec=ctx.config.guardrails.step_timeout_sec,
+            max_budget_usd=ctx.config.guardrails.max_budget_usd,
         )
         res = await ctx.runner.invoke(adapter, delegation)
         if res.record.exit_reason != ExitReason.SUCCEEDED:
@@ -808,6 +809,7 @@ async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str
         read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
         image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         timeout_sec=ctx.config.guardrails.step_timeout_sec,
+        max_budget_usd=ctx.config.guardrails.max_budget_usd,
     )
     res = await ctx.runner.invoke(adapter, delegation)
     if res.record.exit_reason != ExitReason.SUCCEEDED:

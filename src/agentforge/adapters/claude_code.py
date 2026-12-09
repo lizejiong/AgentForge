@@ -152,8 +152,9 @@ class ClaudeCodeAdapter(AgentAdapter):
                     "mcp__*",
                 ]
             )
-            if delegation.max_budget_usd is not None:
-                args.extend(["--max-budget-usd", str(delegation.max_budget_usd)])
+
+        if delegation.max_budget_usd is not None:
+            args.extend(["--max-budget-usd", str(delegation.max_budget_usd)])
 
         extra_dirs: list[Path] = list(delegation.read_only_dirs)
         ws_resolved = delegation.workspace_path.resolve()
@@ -248,7 +249,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                 text_output=result_text,
                 usage=usage,
                 is_final=True,
-                error_text=result_text if is_error else None,
+                error_text=(result_text or "Claude CLI reported is_error=true") if is_error else None,
             )
 
         # Forward compatibility: ignore unknown event types silently without raising!
