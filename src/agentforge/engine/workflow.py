@@ -17,19 +17,14 @@ from agentforge.kernel.lock import RunLock
 from agentforge.kernel.reconciler import Reconciler
 from agentforge.kernel.store import EventLog, RunRecord, StateStore
 from agentforge.stages.prompts import CrossStageRollbackSignal, StageContext, StagePauseSignal
-from agentforge.stages.stage1 import run_stage1
 from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
 
 
 def planned_stages(entry_mode: str, include_stage3: bool) -> list[str]:
-    if entry_mode == "design":
-        return ["stage1"]
     if entry_mode == "verify":
         return ["stage3"]
-    if entry_mode in ("lite", "manual", "requirement"):
-        return ["stage2", "stage3"] if include_stage3 else ["stage2"]
-    return ["stage1", "stage2", "stage3"]
+    return ["stage2", "stage3"] if include_stage3 else ["stage2"]
 
 
 class WorkflowEngine:
@@ -226,9 +221,7 @@ class WorkflowEngine:
         while idx < len(stages):
             stage_name = stages[idx]
             try:
-                if stage_name == "stage1":
-                    await run_stage1(ctx)
-                elif stage_name == "stage2":
+                if stage_name == "stage2":
                     await run_stage2(ctx)
                 elif stage_name == "stage3":
                     await run_stage3(ctx)
@@ -260,9 +253,7 @@ class WorkflowEngine:
                     cross_stage_rollbacks=new_rollbacks,
                     verified_commit_sha=None,
                 )
-                if rb.target_stage == "stage1":
-                    ctx.extra_state["td_reject_feedback"] = f"跨阶段回退原因：{rb.reason}"
-                elif rb.target_stage == "stage2":
+                if rb.target_stage == "stage2":
                     ctx.extra_state["plan_reject_feedback"] = f"跨阶段回退原因：{rb.reason}"
                 event_log.append(
                     "run.cross_stage_rollback",

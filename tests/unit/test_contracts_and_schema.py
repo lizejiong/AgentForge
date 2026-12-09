@@ -8,7 +8,7 @@ from pathlib import Path
 from agentforge.config.detector import detect_project_config
 from agentforge.contracts.base import to_strict_json_schema
 from agentforge.contracts.impl import TaskDAGPayload
-from agentforge.contracts.spec import validate_prd_markdown, validate_td_markdown
+from agentforge.contracts.spec import validate_prd_markdown
 from agentforge.contracts.verify import FindingsPayload, TriageResult
 
 
@@ -34,7 +34,7 @@ def test_strict_json_schema_sanitization() -> None:
         assert '"additionalProperties": false' in json.dumps(strict)
 
 
-def test_prd_and_td_markdown_anchor_validation() -> None:
+def test_prd_markdown_anchor_validation() -> None:
     res = validate_prd_markdown(
         "# Refund Feature PRD\n"
         "- REQ-001: Support refund API\n"
@@ -52,10 +52,6 @@ def test_prd_and_td_markdown_anchor_validation() -> None:
     bad = validate_prd_markdown("# Tiny\nNo IDs here at all, even if this sentence is longer than fifty characters.")
     assert not bad.valid
     assert any("REQ-*" in e for e in bad.errors) and any("AC-*" in e for e in bad.errors)
-
-    td_missing = validate_td_markdown("# Technical Design\nDetailed architecture without citing the required identifier.", ["AC-001"])
-    assert not td_missing.valid and any("AC-001" in e for e in td_missing.errors)
-    assert validate_td_markdown("# Technical Design\nDetailed architecture implementing AC-001 in `src/refund.py`.", ["AC-001"]).valid
 
 
 def test_project_command_detector(tmp_path: Path) -> None:

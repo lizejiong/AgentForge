@@ -20,7 +20,7 @@ class RootCause(str, Enum):
 
 class VerificationRulesArtifact(BaseModel):
     header: ArtifactHeader
-    entry_mode: Literal["standard", "lite", "manual", "verify", "requirement"]
+    entry_mode: Literal["lite", "manual", "verify", "requirement"]
     ac_source: Literal["prd.md", "tasks.yaml", "none"]
     base_commit_sha: str
     submitted_commit_sha: str
@@ -165,7 +165,7 @@ class FixTrailEntry(BaseModel):
 
 class AcceptanceReportArtifact(BaseModel):
     header: ArtifactHeader
-    entry_mode: Literal["standard", "lite", "manual", "verify", "requirement"]
+    entry_mode: Literal["lite", "manual", "verify", "requirement"]
     submitted_commit_sha: str
     verified_commit_sha: str
     fix_trail: list[FixTrailEntry] = Field(default_factory=list)

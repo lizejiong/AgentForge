@@ -26,11 +26,8 @@ from agentforge.contracts.spec import (
     QuestionOption,
     QuestionsArtifact,
     SpecBundleArtifact,
-    TDVerificationArtifact,
-    TDVerificationIssue,
     extract_acs_from_prd,
     validate_prd_markdown,
-    validate_td_markdown,
 )
 from agentforge.contracts.verify import (
     AcceptanceReportArtifact,
@@ -69,8 +66,6 @@ __all__ = [
     "RepoBaselineArtifact",
     "RootCause",
     "SpecBundleArtifact",
-    "TDVerificationArtifact",
-    "TDVerificationIssue",
     "TaskDAGArtifact",
     "TaskExecutionSummary",
     "TaskItem",
@@ -85,5 +80,4 @@ __all__ = [
     "to_strict_json_schema",
     "validate_id_prefix",
     "validate_prd_markdown",
-    "validate_td_markdown",
 ]

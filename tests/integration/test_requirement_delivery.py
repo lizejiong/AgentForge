@@ -538,3 +538,133 @@ async def test_approval_feedback_supports_screenshots_across_all_stages(tmp_path
         final_ok = await api.post(f"/api/runs/{run_id}/approve?sync=true")
         assert final_ok.status_code == 200 and final_ok.json()["status"] == "COMPLETED"
 
+
+async def test_single_repo_requirement_skips_impact_normalizes_integration_and_uses_single_repo_prd(
+    tmp_path: Path,
+) -> None:
+    orders = init_sample_git_repo(tmp_path / "orders")
+    seen_steps: list[str] = []
+
+    def reply(d):
+        seen_steps.append(d.step_key)
+        if d.step_key == "R-Impact":
+            raise AssertionError("Single-repo requirement must skip R-Impact")
+        if d.step_key == "R-Plan":
+            assert "禁止生成 scope=integration" in d.prompt
+            return MockResponse(
+                structured_output={
+                    "goal": "为订单增加取消接口",
+                    "non_goals": [],
+                    "repositories": [{"repo_id": "orders", "role": "write", "scope": "实现取消订单接口"}],
+                    "requirements": [
+                        {
+                            "id": "REQ-CANCEL",
+                            "title": "支持取消订单",
+                            "description": "待支付订单可取消并将状态置为 canceled",
+                            "repo_ids": ["orders"],
+                        }
+                    ],
+                    "acceptance": [
+                        {
+                            "id": "AC-CANCEL-1",
+                            "description": "取消订单后状态为 canceled",
+                            "req_ids": ["REQ-CANCEL"],
+                            "repo_ids": ["orders"],
+                            "scope": "repository",
+                            "required": True,
+                        },
+                        {
+                            "id": "AC-CANCEL-INT",
+                            "description": "模型误标的联调验收项应自动归并为仓内验收",
+                            "req_ids": ["REQ-CANCEL"],
+                            "repo_ids": ["orders"],
+                            "scope": "integration",
+                            "required": True,
+                        },
+                    ],
+                    "contracts": [],
+                    "dependencies": [{"producer": "orders", "consumer": "orders"}],
+                    "clarifications": [],
+                }
+            )
+        if d.step_key == "S2-Plan":
+            return plan_response(
+                planned_task("TASK-001", "src/orders.py", ac_refs=("AC-CANCEL-1", "AC-CANCEL-INT")),
+                ac_ids=("AC-CANCEL-1", "AC-CANCEL-INT"),
+            )
+        if d.step_key == "S2-Task:TASK-001":
+            original = (d.workspace_path / "src/orders.py").read_text(encoding="utf-8")
+            return MockResponse(
+                files_to_write={
+                    "src/orders.py": original + "\ndef cancel_order(o):\n    return {**o, 'status': 'canceled'}\n"
+                }
+            )
+        if d.step_key == "S3-CR":
+            return clean_review()
+        if d.step_key.startswith("S3-TestGen"):
+            return MockResponse(
+                files_to_write={
+                    "tests/test_cancel.py": (
+                        "from src.orders import create_order, cancel_order\n\n"
+                        "def test_cancel_order():\n    assert cancel_order(create_order(10))['status'] == 'canceled'\n"
+                    )
+                }
+            )
+        if d.step_key == "S3-Audit":
+            return MockResponse(
+                structured_output={
+                    "summary": "Verified",
+                    "verdicts": [
+                        {"ac_id": "AC-CANCEL-1", "status": "Verified", "evidence_case_ids": ["test_cancel_order"]},
+                        {"ac_id": "AC-CANCEL-INT", "status": "Verified", "evidence_case_ids": ["test_cancel_order"]},
+                    ],
+                }
+            )
+        raise AssertionError(f"Unexpected step {d.step_key}")
+
+    app = create_app(
+        mock_workflow(orders, reply),
+        session_token="single-tok",
+        requirement_store=RequirementStore(tmp_path / "hub"),
+    )
+    async with api_client(app, "single-tok") as api:
+        await _register_project(api, "solo", {"orders": orders})
+        created = await api.post(
+            "/api/requirements?auto_start=false",
+            data={
+                "spec": json.dumps(
+                    {
+                        "project_id": "solo",
+                        "title": "订单取消",
+                        "description": "增加取消订单功能",
+                        "entry_mode": "standard",
+                        "hitl_mode": "auto",
+                        "candidates": [{"repo_id": "orders", "role": "suggest"}],
+                    }
+                )
+            },
+        )
+        assert created.status_code == 200, created.text
+        req_data = created.json()["requirement"]
+        assert req_data["candidates"][0]["role"] == "write"
+        req_id = req_data["requirement_id"]
+
+        analyzed = (await api.post(f"/api/requirements/{req_id}/analyze")).json()
+        assert "R-Impact" not in seen_steps
+        plan = analyzed["requirement"]["plan"]
+        assert plan["dependencies"] == []
+        assert all(ac["scope"] == "repository" for ac in plan["acceptance"])
+
+        prd_md = analyzed["prd_markdown"]
+        assert "## 2. 仓库范围\n" in prd_md
+        assert "前置依赖" not in prd_md and "无（可并行）" not in prd_md
+        assert "## 4. 接口与数据契约" in prd_md and "无额外接口契约说明。" in prd_md
+
+        approved = await api.post(f"/api/requirements/{req_id}/approve", json=plan)
+        assert approved.status_code == 200, approved.text
+
+        delivered = (await api.post(f"/api/requirements/{req_id}/run?sync=true")).json()
+        assert delivered["status"] == "accepted", delivered
+        assert delivered["integration"] == []
+
+

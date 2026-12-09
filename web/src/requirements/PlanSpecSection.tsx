@@ -76,57 +76,89 @@ function renderPrdPreview(record: RequirementRecord, plan: DeliveryPlan): string
     lines.push("- **非目标（Out of Scope）**：无额外排除范围说明。");
   }
 
-  lines.push(
-    "",
-    "## 2. 仓库范围与执行顺序",
-    "",
-    "| 仓库 | 角色 | 基准分支 | 负责范围 | 前置依赖 |",
-    "| --- | --- | --- | --- | --- |",
-  );
-  for (const repo of plan.repositories) {
-    const cand = candidateById.get(repo.repo_id);
-    const baseRef = cand ? `\`${cand.base_ref}\`` : "—";
-    const roleText = repo.role === "write" ? "改动" : "只读参考";
-    const upstreams = upstreamMap.get(repo.repo_id) ?? [];
-    const depText = upstreams.length
-      ? upstreams.map((u) => `\`${u}\``).join("、")
-      : repo.role === "reference"
-        ? "—"
-        : "无（可并行）";
-    lines.push(`| \`${repo.repo_id}\` | ${roleText} | ${baseRef} | ${escapeCell(repo.scope)} | ${depText} |`);
+  const singleRepo = plan.repositories.length === 1;
+  if (singleRepo) {
+    lines.push(
+      "",
+      "## 2. 仓库范围",
+      "",
+      "| 仓库 | 角色 | 基准分支 | 负责范围 |",
+      "| --- | --- | --- | --- |",
+    );
+    for (const repo of plan.repositories) {
+      const cand = candidateById.get(repo.repo_id);
+      const baseRef = cand ? `\`${cand.base_ref}\`` : "—";
+      const roleText = repo.role === "write" ? "改动" : "只读参考";
+      lines.push(`| \`${repo.repo_id}\` | ${roleText} | ${baseRef} | ${escapeCell(repo.scope)} |`);
+    }
+  } else {
+    lines.push(
+      "",
+      "## 2. 仓库范围与执行顺序",
+      "",
+      "| 仓库 | 角色 | 基准分支 | 负责范围 | 前置依赖 |",
+      "| --- | --- | --- | --- | --- |",
+    );
+    for (const repo of plan.repositories) {
+      const cand = candidateById.get(repo.repo_id);
+      const baseRef = cand ? `\`${cand.base_ref}\`` : "—";
+      const roleText = repo.role === "write" ? "改动" : "只读参考";
+      const upstreams = upstreamMap.get(repo.repo_id) ?? [];
+      const depText = upstreams.length
+        ? upstreams.map((u) => `\`${u}\``).join("、")
+        : repo.role === "reference"
+          ? "—"
+          : "无（可并行）";
+      lines.push(`| \`${repo.repo_id}\` | ${roleText} | ${baseRef} | ${escapeCell(repo.scope)} | ${depText} |`);
+    }
   }
 
   lines.push("", "## 3. 需求清单", "");
   for (const item of plan.requirements) {
     const reposTag = item.repo_ids.map((rid) => `\`${rid}\``).join("、");
     lines.push(`### ${item.id} · ${item.title}`);
-    lines.push(`- **涉及仓库**：${reposTag}`);
+    if (!singleRepo) lines.push(`- **涉及仓库**：${reposTag}`);
     lines.push(`- **详细规则**：${item.description}`);
     lines.push("");
   }
 
-  lines.push("## 4. 接口与跨仓契约", "");
+  lines.push(singleRepo ? "## 4. 接口与数据契约" : "## 4. 接口与跨仓契约", "");
   if (plan.contracts.length > 0) {
     for (const contract of plan.contracts) {
       const reposTag = contract.repo_ids.map((rid) => `\`${rid}\``).join("、");
       lines.push(`### \`${contract.id}\`（${reposTag}）`, "", contract.content.trim(), "");
     }
   } else {
-    lines.push("无跨仓共享契约变更。", "");
+    lines.push(singleRepo ? "无额外接口契约说明。" : "无跨仓共享契约变更。", "");
   }
 
-  lines.push(
-    "## 5. 验收标准",
-    "",
-    "| 编号 | 级别 | 范围 | 涉及仓库 | 关联需求 | 验收条件 |",
-    "| --- | --- | --- | --- | --- | --- |",
-  );
-  for (const ac of plan.acceptance) {
-    const level = ac.required ? "必选" : "可选";
-    const scopeText = ac.scope === "integration" ? "跨仓联调" : "仓内";
-    const reposText = ac.repo_ids.map((rid) => `\`${rid}\``).join(", ");
-    const reqsText = ac.req_ids.map((rid) => `\`${rid}\``).join(", ");
-    lines.push(`| \`${ac.id}\` | ${level} | ${scopeText} | ${reposText} | ${reqsText} | ${escapeCell(ac.description)} |`);
+  const hasIntegration = plan.acceptance.some((ac) => ac.scope === "integration");
+  if (singleRepo && !hasIntegration) {
+    lines.push(
+      "## 5. 验收标准",
+      "",
+      "| 编号 | 级别 | 关联需求 | 验收条件 |",
+      "| --- | --- | --- | --- |",
+    );
+    for (const ac of plan.acceptance) {
+      const level = ac.required ? "必选" : "可选";
+      const reqsText = ac.req_ids.map((rid) => `\`${rid}\``).join(", ");
+      lines.push(`| \`${ac.id}\` | ${level} | ${reqsText} | ${escapeCell(ac.description)} |`);
+    }
+  } else {
+    lines.push(
+      "## 5. 验收标准",
+      "",
+      "| 编号 | 级别 | 范围 | 涉及仓库 | 关联需求 | 验收条件 |",
+      "| --- | --- | --- | --- | --- | --- |",
+    );
+    for (const ac of plan.acceptance) {
+      const level = ac.required ? "必选" : "可选";
+      const scopeText = ac.scope === "integration" ? "跨仓联调" : "仓内";
+      const reposText = ac.repo_ids.map((rid) => `\`${rid}\``).join(", ");
+      const reqsText = ac.req_ids.map((rid) => `\`${rid}\``).join(", ");
+      lines.push(`| \`${ac.id}\` | ${level} | ${scopeText} | ${reposText} | ${reqsText} | ${escapeCell(ac.description)} |`);
+    }
   }
 
   lines.push("", "## 6. 澄清与决策记录", "");

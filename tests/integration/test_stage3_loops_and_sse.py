@@ -193,7 +193,7 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
     repo = init_sample_git_repo(tmp_path)
 
     def _clarify_handler(d):
-        if d.step_key == "S1-ReqContext":
+        if d.step_key == "S2-LiteClarify":
             return MockResponse(
                 text_output=(
                     '# 仓库上下文\nPython 项目\n===QUESTIONS_JSON===\n'
@@ -201,12 +201,12 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
                     '"options": [{"key": "A", "label": "仅全额退款", "description": "简单"}, {"key": "B", "label": "部分退款", "description": "拆分"}]}]}'
                 )
             )
-        if d.step_key == "S1-PRD":
-            return MockResponse(text_output="# 订单退款 PRD\n- REQ-001: 支持全额退款\n- AC-001: 退款后状态为 refunded\n")
+        if d.step_key == "S2-Plan":
+            return plan_response(planned_task("TASK-001", "src/orders.py"))
         return MockResponse()
 
     ctrl = mock_workflow(repo, _clarify_handler)
-    run = create_run(ctrl, "design", "sse-clarify", hitl_mode="standard", requirement_text="订单退款")
+    run = create_run(ctrl, "lite", "sse-clarify", hitl_mode="standard", requirement_text="订单退款")
     paused = await ctrl.execute_run(run.run_id)
     assert paused.status == "PAUSED_HITL" and paused.pause_context.get("kind") == "clarify"
 
@@ -257,4 +257,4 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
         )
         assert c_resp.status_code == 200 and c_resp.json()["status"] == "PAUSED_HITL"
         snap = (await api.get(f"/api/runs/{run.run_id}")).json()
-        assert (snap["current_step"], snap["title"], snap["planned_stages"]) == ("S1-ApprovePRD", "订单退款", ["stage1"])
+        assert (snap["current_step"], snap["title"], snap["planned_stages"]) == ("S2-PlanGate", "订单退款", ["stage2", "stage3"])

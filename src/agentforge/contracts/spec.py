@@ -48,37 +48,9 @@ class DecisionsArtifact(BaseModel):
     decisions: list[DecisionEntry] = Field(default_factory=list)
 
 
-class TDVerificationIssue(BaseModel):
-    severity: Literal["blocker", "major", "minor"]
-    category: Literal["api_hallucination", "architecture_conflict", "ac_gap", "path_missing", "other"]
-    description: str
-    suggestion: str = ""
-
-
-class TDVerificationPayload(BaseModel):
-    """Short structured payload emitted by S1-TD-Verify."""
-
-    passed: bool
-    summary: str
-    checked_paths: list[str] = Field(default_factory=list)
-    missing_paths: list[str] = Field(default_factory=list)
-    uncovered_acs: list[str] = Field(default_factory=list)
-    issues: list[TDVerificationIssue] = Field(default_factory=list)
-
-
-class TDVerificationArtifact(BaseModel):
-    header: ArtifactHeader
-    passed: bool
-    summary: str
-    checked_paths: list[str] = Field(default_factory=list)
-    missing_paths: list[str] = Field(default_factory=list)
-    uncovered_acs: list[str] = Field(default_factory=list)
-    issues: list[TDVerificationIssue] = Field(default_factory=list)
-
-
 class SpecBundleArtifact(BaseModel):
     header: ArtifactHeader
-    source: Literal["stage1", "lite", "manual", "requirement"]
+    source: Literal["lite", "manual", "requirement"]
     ac_source: Literal["prd.md", "tasks.yaml"]
     requirement_summary: str
     required_acs: list[str] = Field(default_factory=list)
@@ -103,7 +75,6 @@ class MarkdownValidationResult(BaseModel):
 _REQ_RE = re.compile(r"\b(REQ-[A-Za-z0-9][A-Za-z0-9._-]*)\b")
 _AC_LINE_RE = re.compile(r"(AC-[A-Za-z0-9][A-Za-z0-9._-]*)\s*[:：]?\s*(.*)")
 _OPTIONAL_MARKER_RE = re.compile(r"(\[optional\]|\(optional\)|\[可选\]|（可选）)", re.IGNORECASE)
-_CODE_PATH_RE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 
 
 def extract_acs_from_prd(markdown: str) -> list[ParsedAC]:
@@ -148,36 +119,4 @@ def validate_prd_markdown(markdown: str) -> MarkdownValidationResult:
         errors=errors,
         req_ids=req_ids,
         acs=acs,
-    )
-
-
-def validate_td_markdown(
-    markdown: str,
-    required_acs: list[str] | None = None,
-    existing_repo_paths: set[str] | None = None,
-) -> MarkdownValidationResult:
-    """Validate TD Markdown for headings, AC coverage, and optionally existing paths."""
-    errors: list[str] = []
-    text = markdown.strip()
-    if len(text) < 50:
-        errors.append("TD content is too short (< 50 characters)")
-
-    headings = [line.strip() for line in text.splitlines() if line.strip().startswith("#")]
-    if not headings:
-        errors.append("TD must contain Markdown headings (# / ##)")
-
-    if required_acs:
-        missing_acs = [ac for ac in required_acs if ac not in text]
-        if missing_acs:
-            errors.append(f"TD does not reference required ACs: {', '.join(missing_acs)}")
-
-    referenced_paths = sorted(set(_CODE_PATH_RE.findall(text)))
-    if existing_repo_paths is not None:
-        # Only check paths explicitly marked as existing or matching top-level dirs if requested.
-        pass
-
-    return MarkdownValidationResult(
-        valid=len(errors) == 0,
-        errors=errors,
-        referenced_paths=referenced_paths,
     )

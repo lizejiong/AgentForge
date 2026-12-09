@@ -18,7 +18,12 @@ from agentforge.contracts.impl import (
     TaskExecutionSummary,
     TaskItem,
 )
-from agentforge.contracts.spec import SpecBundleArtifact
+from agentforge.contracts.spec import (
+    DecisionEntry,
+    DecisionsArtifact,
+    QuestionsArtifact,
+    SpecBundleArtifact,
+)
 from agentforge.kernel.gates import (
     run_diff_secret_scan,
     run_placeholder_check,
@@ -33,11 +38,119 @@ from agentforge.stages.prompts import (
     StagePauseSignal,
     build_merge_conflict_prompt,
     build_plan_dag_prompt,
+    build_req_context_prompt,
     build_rework_prompt,
     build_task_coding_prompt,
+    extract_context_and_questions,
+    invoke_readonly_isolated,
     invoke_structured_with_self_heal,
 )
-from agentforge.stages.stage1 import run_clarify_step
+
+
+async def run_clarify_step(
+    ctx: StageContext,
+    lite: bool = True,
+    stage_name: str = "stage2",
+) -> DecisionsArtifact:
+    """Lightweight clarification node used by `lite` entry mode."""
+    q_step = "S2-LiteClarify"
+    clarify_step = "S2-LiteClarifyDecision"
+
+    q_path = ctx.artifacts.abs_path("spec", "questions.yaml")
+    if not q_path.is_file():
+        adapter = ctx.get_agent("default")
+        ctx.upsert_step(q_step, stage_name, status="RUNNING")
+        res = await invoke_readonly_isolated(
+            ctx=ctx,
+            adapter=adapter,
+            step_key=q_step,
+            stage=stage_name,
+            objective="Analyze repository context and produce clarification questions",
+            prompt=build_req_context_prompt(
+                ctx.requirement_text, lite=lite, image_paths=ctx.image_paths
+            ),
+        )
+        if res.record.exit_reason != ExitReason.SUCCEEDED:
+            ctx.escalate(q_step, "ESCALATED_OTHER", f"{q_step} failed: {res.record.error_summary}")
+
+        repo_ctx_md, q_payload = extract_context_and_questions(res.text_output)
+        ctx.artifacts.write_text("spec", "repo-context.md", repo_ctx_md or "# Repository Context\n")
+        q_art = QuestionsArtifact(
+            header=ArtifactHeader(
+                artifact_id="REQ-QUESTIONS",
+                artifact_type="questions",
+                run_id=ctx.run.run_id,
+                stage="stage2",
+                producer=f"agent:{adapter.cli_name}:{q_step}",
+            ),
+            questions=q_payload.questions,
+        )
+        ctx.artifacts.write_yaml("spec", "questions.yaml", q_art)
+        ctx.upsert_step(q_step, stage_name, status="COMPLETED", session_id=res.record.session_id)
+
+    q_art = ctx.artifacts.read_yaml("spec", "questions.yaml", QuestionsArtifact)
+
+    d_path = ctx.artifacts.abs_path("spec", "decisions.yaml")
+    if d_path.is_file():
+        decisions = ctx.artifacts.read_yaml("spec", "decisions.yaml", DecisionsArtifact)
+        ctx.upsert_step(clarify_step, stage_name, status="COMPLETED")
+        return decisions
+
+    if not q_art.questions:
+        decisions = DecisionsArtifact(
+            header=ArtifactHeader(
+                artifact_id="REQ-DECISIONS",
+                artifact_type="decisions",
+                run_id=ctx.run.run_id,
+                stage="stage2",
+                producer="engine:kernel",
+            ),
+            decisions=[],
+        )
+        ctx.artifacts.write_yaml("spec", "decisions.yaml", decisions)
+        ctx.upsert_step(clarify_step, stage_name, status="COMPLETED")
+        return decisions
+
+    if ctx.run.hitl_mode == "auto":
+        unresolved_blockers = [q for q in q_art.questions if q.blocker and not q.recommended_option]
+        if unresolved_blockers:
+            ctx.pause_hitl(
+                clarify_step,
+                [ctx.artifacts.rel_path("spec", "questions.yaml")],
+                f"Blocker clarification question(s) without recommended_option: {[q.id for q in unresolved_blockers]}",
+                extra={"kind": "clarify"},
+            )
+        entries = [
+            DecisionEntry(
+                question_id=q.id,
+                question=q.question,
+                selected_option=q.recommended_option or (q.options[0].key if q.options else "default"),
+                rationale="Auto-selected recommended option in auto HITL mode",
+                auto_selected=True,
+            )
+            for q in q_art.questions
+        ]
+        decisions = DecisionsArtifact(
+            header=ArtifactHeader(
+                artifact_id="REQ-DECISIONS",
+                artifact_type="decisions",
+                run_id=ctx.run.run_id,
+                stage="stage2",
+                producer="engine:kernel",
+            ),
+            decisions=entries,
+        )
+        ctx.artifacts.write_yaml("spec", "decisions.yaml", decisions)
+        ctx.upsert_step(clarify_step, stage_name, status="COMPLETED")
+        return decisions
+
+    ctx.pause_hitl(
+        clarify_step,
+        [ctx.artifacts.rel_path("spec", "questions.yaml")],
+        "Clarification questions ready; awaiting user decisions.",
+        extra={"kind": "clarify"},
+    )
+    raise RuntimeError("Unreachable")
 
 
 async def _ingest_spec(ctx: StageContext) -> SpecBundleArtifact:

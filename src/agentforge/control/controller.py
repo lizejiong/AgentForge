@@ -24,7 +24,6 @@ from agentforge.contracts.spec import (
     QuestionsArtifact,
     SpecBundleArtifact,
     validate_prd_markdown,
-    validate_td_markdown,
 )
 from agentforge.contracts.verify import FindingsArtifact
 from agentforge.control.models import (
@@ -173,11 +172,7 @@ class WorkflowController:
 
         now = utc_now_iso()
         entry_mode = frozen.entry_mode if frozen else req.entry_mode
-        start_stage = (
-            "stage1"
-            if entry_mode in ("standard", "design")
-            else ("stage3" if entry_mode == "verify" else "stage2")
-        )
+        start_stage = "stage3" if entry_mode == "verify" else "stage2"
         run = RunRecord(
             run_id=run_id,
             project_id=req.project_id,
@@ -460,13 +455,6 @@ class WorkflowController:
         integ_dir = engine.git.integration_dir(run.run_slug)
         artifacts = ArtifactManager(integ_dir, run.run_slug)
 
-        if clean_rel == "spec/prd.md":
-            return validate_prd_markdown(content).errors
-        if clean_rel == "spec/td.md":
-            req_acs: list[str] = []
-            if artifacts.abs_path("spec", "prd.md").is_file():
-                req_acs = [a.id for a in validate_prd_markdown(artifacts.read_text("spec", "prd.md")).acs if a.required]
-            return validate_td_markdown(content, required_acs=req_acs).errors
         if clean_rel == "impl/tasks.yaml":
             try:
                 raw = yaml.safe_load(content)
@@ -552,7 +540,7 @@ class WorkflowController:
                 artifact_id="REQ-DECISIONS",
                 artifact_type="decisions",
                 run_id=run_id,
-                stage="stage1",
+                stage="stage2",
                 status="frozen",
                 producer="user:hitl",
             ),
@@ -570,11 +558,7 @@ class WorkflowController:
 
         kind = run.pause_context.get("kind", "")
         extra: dict[str, Any] = {}
-        if kind == "approve_prd":
-            extra["prd_approved"] = True
-        elif kind == "approve_td":
-            extra["td_approved"] = True
-        elif kind == "approve_plan":
+        if kind == "approve_plan":
             extra["plan_approved"] = True
         elif kind == "approve_final":
             extra["final_approved"] = True
@@ -620,7 +604,7 @@ class WorkflowController:
                 status=run.status,
                 message="独立验收模式不包含实现阶段，无法打回修改。",
             )
-        if kind not in ("approve_prd", "approve_td", "approve_plan", "approve_final"):
+        if kind not in ("approve_plan", "approve_final"):
             return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
 
         saved_images = self._save_feedback_images(run, images)
@@ -632,11 +616,7 @@ class WorkflowController:
             enriched = f"{enriched}\n\n{img_block}" if enriched else img_block
 
         extra: dict[str, Any] = {}
-        if kind == "approve_prd":
-            extra["prd_reject_feedback"] = enriched or "Please revise the PRD."
-        elif kind == "approve_td":
-            extra["td_reject_feedback"] = enriched or "Please revise the TD."
-        elif kind == "approve_plan":
+        if kind == "approve_plan":
             extra["plan_reject_feedback"] = enriched or "Please revise the Task DAG plan."
         elif kind == "approve_final":
             extra["final_reject_feedback"] = enriched or "请根据人工审批意见补充修改并重新验收。"

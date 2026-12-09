@@ -17,7 +17,7 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
   const kind = String(run.pause_context.kind ?? "");
   const clarifying = kind === "clarify";
   const canReject =
-    ["approve_prd", "approve_td", "approve_plan"].includes(kind) ||
+    kind === "approve_plan" ||
     (kind === "approve_final" && run.entry_mode !== "verify");
   const [questions, setQuestions] = useState<ClarificationQuestion[] | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});

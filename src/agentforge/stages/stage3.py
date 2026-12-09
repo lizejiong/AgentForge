@@ -122,7 +122,7 @@ async def _freeze_rules(ctx: StageContext) -> tuple[VerificationRulesArtifact, s
             status="frozen",
             producer="engine:kernel",
         ),
-        entry_mode=ctx.run.entry_mode if ctx.run.entry_mode in ("standard", "lite", "manual", "verify", "requirement") else "standard",  # type: ignore[arg-type]
+        entry_mode=ctx.run.entry_mode if ctx.run.entry_mode in ("lite", "manual", "verify", "requirement") else "requirement",  # type: ignore[arg-type]
         ac_source=ac_source,  # type: ignore[arg-type]
         base_commit_sha=ctx.run.base_commit_sha,
         submitted_commit_sha=submitted_sha,
@@ -309,8 +309,7 @@ async def _run_code_review_and_fix_loop(
         if f.root_cause == RootCause.DESIGN_OR_PLAN_DEFECT and rules.entry_mode != "verify":
             if rules.entry_mode == "requirement":
                 ctx.escalate("S3-CR", "ESCALATED_REQUIREMENT", f"Review finding {f.id} requires revising the approved requirement or plan: {f.title}")
-            target = "stage1" if rules.entry_mode == "standard" else "stage2"
-            raise CrossStageRollbackSignal(target, f"CR finding {f.id} ({f.title}) has root cause DESIGN_OR_PLAN_DEFECT")
+            raise CrossStageRollbackSignal("stage2", f"CR finding {f.id} ({f.title}) has root cause DESIGN_OR_PLAN_DEFECT")
 
     if not blocking:
         return findings_art
@@ -661,8 +660,7 @@ async def _run_tests_and_triage_loop(
         elif triage.root_cause == RootCause.DESIGN_OR_PLAN_DEFECT and rules.entry_mode != "verify":
             if rules.entry_mode == "requirement":
                 ctx.escalate(f"S3-Triage:{t_round + 1}", "ESCALATED_REQUIREMENT", f"Test triage requires revising the approved requirement or plan: {triage.summary}")
-            target = "stage1" if rules.entry_mode == "standard" else "stage2"
-            raise CrossStageRollbackSignal(target, f"Test triage identified DESIGN_OR_PLAN_DEFECT: {triage.summary}")
+            raise CrossStageRollbackSignal("stage2", f"Test triage identified DESIGN_OR_PLAN_DEFECT: {triage.summary}")
         else:
             ctx.escalate(
                 "S3-AutoTests",

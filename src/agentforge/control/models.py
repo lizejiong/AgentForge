@@ -13,7 +13,7 @@ from agentforge.kernel.store import StepStateRecord
 
 class RunRequest(BaseModel):
     project_id: str
-    entry_mode: Literal["standard", "lite", "manual", "design", "verify"] = "standard"
+    entry_mode: Literal["lite", "manual", "verify"] = "lite"
     hitl_mode: Literal["standard", "auto"] | None = None
     requirement_text: str = ""
     manual_spec_text: str = ""

@@ -45,34 +45,54 @@ def render_enterprise_prd(record: RequirementRecord, plan: DeliveryPlan) -> str:
     else:
         lines.append("- **非目标（Out of Scope）**：无额外排除范围说明。")
 
-    lines.extend(
-        [
-            "",
-            "## 2. 仓库范围与执行顺序",
-            "",
-            "| 仓库 | 角色 | 基准分支 | 负责范围 | 前置依赖 |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
-    for repo in plan.repositories:
-        cand = candidate_by_id.get(repo.repo_id)
-        base_ref = f"`{cand.base_ref}`" if cand else "—"
-        role_text = "改动" if repo.role == "write" else "只读参考"
-        upstreams = upstream_map.get(repo.repo_id, [])
-        dep_text = "、".join(f"`{u}`" for u in upstreams) if upstreams else ("—" if repo.role == "reference" else "无（可并行）")
-        lines.append(
-            f"| `{repo.repo_id}` | {role_text} | {base_ref} | {_escape_cell(repo.scope)} | {dep_text} |"
+    single_repo = len(plan.repositories) == 1
+    if single_repo:
+        lines.extend(
+            [
+                "",
+                "## 2. 仓库范围",
+                "",
+                "| 仓库 | 角色 | 基准分支 | 负责范围 |",
+                "| --- | --- | --- | --- |",
+            ]
         )
+        for repo in plan.repositories:
+            cand = candidate_by_id.get(repo.repo_id)
+            base_ref = f"`{cand.base_ref}`" if cand else "—"
+            role_text = "改动" if repo.role == "write" else "只读参考"
+            lines.append(
+                f"| `{repo.repo_id}` | {role_text} | {base_ref} | {_escape_cell(repo.scope)} |"
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "## 2. 仓库范围与执行顺序",
+                "",
+                "| 仓库 | 角色 | 基准分支 | 负责范围 | 前置依赖 |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for repo in plan.repositories:
+            cand = candidate_by_id.get(repo.repo_id)
+            base_ref = f"`{cand.base_ref}`" if cand else "—"
+            role_text = "改动" if repo.role == "write" else "只读参考"
+            upstreams = upstream_map.get(repo.repo_id, [])
+            dep_text = "、".join(f"`{u}`" for u in upstreams) if upstreams else ("—" if repo.role == "reference" else "无（可并行）")
+            lines.append(
+                f"| `{repo.repo_id}` | {role_text} | {base_ref} | {_escape_cell(repo.scope)} | {dep_text} |"
+            )
 
     lines.extend(["", "## 3. 需求清单", ""])
     for item in plan.requirements:
         repos_tag = "、".join(f"`{rid}`" for rid in item.repo_ids)
         lines.append(f"### {item.id} · {item.title}")
-        lines.append(f"- **涉及仓库**：{repos_tag}")
+        if not single_repo:
+            lines.append(f"- **涉及仓库**：{repos_tag}")
         lines.append(f"- **详细规则**：{item.description}")
         lines.append("")
 
-    lines.append("## 4. 接口与跨仓契约")
+    lines.append("## 4. 接口与数据契约" if single_repo else "## 4. 接口与跨仓契约")
     lines.append("")
     if plan.contracts:
         for contract in plan.contracts:
@@ -82,25 +102,42 @@ def render_enterprise_prd(record: RequirementRecord, plan: DeliveryPlan) -> str:
             lines.append(contract.content.strip())
             lines.append("")
     else:
-        lines.append("无跨仓共享契约变更。")
+        lines.append("无额外接口契约说明。" if single_repo else "无跨仓共享契约变更。")
         lines.append("")
 
-    lines.extend(
-        [
-            "## 5. 验收标准",
-            "",
-            "| 编号 | 级别 | 范围 | 涉及仓库 | 关联需求 | 验收条件 |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-    )
-    for ac in plan.acceptance:
-        level = "必选" if ac.required else "可选"
-        scope_text = "跨仓联调" if ac.scope == "integration" else "仓内"
-        repos_text = ", ".join(f"`{rid}`" for rid in ac.repo_ids)
-        reqs_text = ", ".join(f"`{rid}`" for rid in ac.req_ids)
-        lines.append(
-            f"| `{ac.id}` | {level} | {scope_text} | {repos_text} | {reqs_text} | {_escape_cell(ac.description)} |"
+    has_integration = any(ac.scope == "integration" for ac in plan.acceptance)
+    if single_repo and not has_integration:
+        lines.extend(
+            [
+                "## 5. 验收标准",
+                "",
+                "| 编号 | 级别 | 关联需求 | 验收条件 |",
+                "| --- | --- | --- | --- |",
+            ]
         )
+        for ac in plan.acceptance:
+            level = "必选" if ac.required else "可选"
+            reqs_text = ", ".join(f"`{rid}`" for rid in ac.req_ids)
+            lines.append(
+                f"| `{ac.id}` | {level} | {reqs_text} | {_escape_cell(ac.description)} |"
+            )
+    else:
+        lines.extend(
+            [
+                "## 5. 验收标准",
+                "",
+                "| 编号 | 级别 | 范围 | 涉及仓库 | 关联需求 | 验收条件 |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for ac in plan.acceptance:
+            level = "必选" if ac.required else "可选"
+            scope_text = "跨仓联调" if ac.scope == "integration" else "仓内"
+            repos_text = ", ".join(f"`{rid}`" for rid in ac.repo_ids)
+            reqs_text = ", ".join(f"`{rid}`" for rid in ac.req_ids)
+            lines.append(
+                f"| `{ac.id}` | {level} | {scope_text} | {repos_text} | {reqs_text} | {_escape_cell(ac.description)} |"
+            )
 
     lines.extend(["", "## 6. 澄清与决策记录", ""])
     if plan.clarifications:

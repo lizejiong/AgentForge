@@ -27,7 +27,6 @@ from agentforge.config.loader import ensure_gitignore, save_config
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.contracts.spec import QuestionsArtifact
 from agentforge.control.controller import WorkflowController
-from agentforge.control.models import RunRequest
 from agentforge.kernel.lock import RunLockBusyError
 from agentforge.server.app import create_app
 
@@ -103,112 +102,6 @@ def doctor(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路�
     ctrl = _controller(repo)
     snap = asyncio.run(ctrl.doctor())
     render_doctor(snap)
-
-
-@app.command()
-def run(
-    requirement: str = typer.Argument(..., help="功能需求或 Bug 修复描述"),
-    lite: bool = typer.Option(False, "--lite", help="快车模式：跳过 Stage 1（不写 PRD/TD），直接轻量计划与编码"),
-    auto: bool = typer.Option(False, "--auto", help="全自动模式：自动采用推荐选项与门禁流转"),
-    skip_plan_approval: bool = typer.Option(False, "--skip-plan-approval", help="跳过 Stage 2 Plan Gate 的人工确认暂停"),
-    slug: Optional[str] = typer.Option(None, "--slug", help="自定义 run-slug 简短标识"),
-    non_interactive: bool = typer.Option(False, "--non-interactive", help="遇到审批暂停时直接退出，不进入交互提示"),
-    repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径"),
-) -> None:
-    """运行全链路（Stage 1 → 2 → 3）或 --lite 快车模式（Stage 2 → 3）。"""
-    ctrl = _controller(repo)
-    req = RunRequest(
-        project_id=ctrl.default_project.project_id,
-        entry_mode="lite" if lite else "standard",
-        hitl_mode="auto" if auto else None,
-        requirement_text=requirement,
-        skip_plan_approval=skip_plan_approval,
-        slug_hint=slug,
-    )
-    run_rec = ctrl.create_run(req)
-
-    async def _go() -> None:
-        await ctrl.execute_run(run_rec.run_id)
-        await _drive_interactive_loop(ctrl, run_rec.run_id, interactive=not non_interactive and not auto)
-
-    asyncio.run(_go())
-
-
-@app.command()
-def design(
-    requirement: str = typer.Argument(..., help="需求描述"),
-    auto: bool = typer.Option(False, "--auto", help="全自动模式"),
-    non_interactive: bool = typer.Option(False, "--non-interactive"),
-    repo: Optional[Path] = typer.Option(None),
-) -> None:
-    """仅运行 Stage 1，产出并冻结规格包（SpecBundle）。"""
-    ctrl = _controller(repo)
-    run_rec = ctrl.create_run(
-        RunRequest(
-            project_id=ctrl.default_project.project_id,
-            entry_mode="design",
-            hitl_mode="auto" if auto else None,
-            requirement_text=requirement,
-        )
-    )
-
-    async def _go() -> None:
-        await ctrl.execute_run(run_rec.run_id)
-        await _drive_interactive_loop(ctrl, run_rec.run_id, interactive=not non_interactive and not auto)
-
-    asyncio.run(_go())
-
-
-@app.command()
-def implement(
-    spec_file: Path = typer.Option(..., "--spec", "-s", help="手写技术方案或改动说明的 Markdown 文件路径"),
-    auto: bool = typer.Option(False, "--auto", help="全自动模式"),
-    skip_plan_approval: bool = typer.Option(False, "--skip-plan-approval"),
-    no_verify: bool = typer.Option(False, "--no-verify", help="仅跑 Stage 2，不自动串联 Stage 3"),
-    non_interactive: bool = typer.Option(False, "--non-interactive"),
-    repo: Optional[Path] = typer.Option(None),
-) -> None:
-    """基于手写方案运行 Stage 2（默认串联 Stage 3）。"""
-    if not spec_file.is_file():
-        raise typer.BadParameter(f"未找到方案文件：{spec_file}")
-    spec_text = spec_file.read_text(encoding="utf-8")
-    ctrl = _controller(repo)
-    run_rec = ctrl.create_run(
-        RunRequest(
-            project_id=ctrl.default_project.project_id,
-            entry_mode="manual",
-            hitl_mode="auto" if auto else None,
-            manual_spec_text=spec_text,
-            skip_plan_approval=skip_plan_approval,
-            include_stage3=not no_verify,
-        )
-    )
-
-    async def _go() -> None:
-        await ctrl.execute_run(run_rec.run_id)
-        await _drive_interactive_loop(ctrl, run_rec.run_id, interactive=not non_interactive and not auto)
-
-    asyncio.run(_go())
-
-
-@app.command()
-def verify(
-    base: Optional[str] = typer.Option(None, "--base", help="Diff 基准 Ref（默认自动取与主分支的 merge-base）"),
-    auto: bool = typer.Option(False, "--auto", help="全自动模式"),
-    repo: Optional[Path] = typer.Option(None),
-) -> None:
-    """对当前分支独立运行 Stage 3（Code Review + 补测试 + 自动化测试，不检查需求覆盖）。"""
-    ctrl = _controller(repo)
-    run_rec = ctrl.create_run(
-        RunRequest(
-            project_id=ctrl.default_project.project_id,
-            entry_mode="verify",
-            hitl_mode="auto" if auto else None,
-            base_ref=base,
-        )
-    )
-    asyncio.run(ctrl.execute_run(run_rec.run_id))
-    render_run_status(ctrl.get_status(run_rec.run_id))
 
 
 @app.command()

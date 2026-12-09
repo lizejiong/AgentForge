@@ -48,9 +48,7 @@ export function statusInfo(status: string) {
 export function stageStatus(run: RunSnapshot, stage: Stage): string {
   const order: readonly string[] = run.planned_stages?.length ? run.planned_stages
     : run.entry_mode === "verify" ? ["stage3"]
-    : run.entry_mode === "design" ? ["stage1"]
-    : ["lite", "manual", "requirement"].includes(run.entry_mode) ? ["stage2", "stage3"]
-    : stages;
+    : ["stage2", "stage3"];
   const index = order.indexOf(stage);
   if (index < 0) return "SKIPPED";
   if (run.status === "COMPLETED" || index < order.indexOf(run.current_stage)) return "COMPLETED";
@@ -58,14 +56,6 @@ export function stageStatus(run: RunSnapshot, stage: Stage): string {
 }
 
 const stepNames: Record<string, string> = {
-  "S1-ReqContext": "核对需求和仓库",
-  "S1-Clarify": "需求澄清",
-  "S1-PRD": "编写需求规格",
-  "S1-ApprovePRD": "审批需求规格",
-  "S1-TD": "编写技术设计",
-  "S1-TD-Verify": "独立复核技术设计",
-  "S1-ApproveTD": "审批技术设计",
-  "S1-PublishSpec": "归档规格",
   "S2-IngestSpec": "载入实施规格",
   "S2-LiteClarify": "确认实施范围",
   "S2-LiteClarifyDecision": "确认澄清决定",
@@ -126,8 +116,6 @@ const artifactNames: Record<string, string> = {
   "spec/prd.md": "需求规格",
   "spec/context.md": "交付上下文与契约",
   "spec/requirement.json": "需求溯源信息",
-  "spec/td.md": "技术设计",
-  "spec/td-verification.yaml": "设计复核记录",
   "spec/repo-context.md": "仓库上下文",
   "spec/decisions.yaml": "澄清决定",
   "spec/questions.yaml": "澄清问题",
@@ -148,7 +136,7 @@ const artifactNames: Record<string, string> = {
 };
 
 const leadArtifacts: Record<Stage, string[]> = {
-  stage1: ["spec/prd.md", "spec/td.md", "spec/td-verification.yaml"],
+  stage1: ["spec/prd.md", "spec/context.md"],
   stage2: ["impl/tasks.md", "$diff", "impl/diff-summary.md"],
   stage3: ["verify/acceptance-report.md", "verify/test-report.md", "$findings", "verify/delivery-summary.md"],
 };
@@ -190,11 +178,7 @@ export function eventStage(event: SSEEvent): Stage | undefined {
 
 export function artifactForEvent(event: SSEEvent): string | undefined {
   const step = event.step_key ?? "";
-  if (step.startsWith("S1-TD-Verify") || (step === "S1-TD" && event.event_type === "run.escalated")) {
-    return "spec/td-verification.yaml";
-  }
   if (step.includes("PRD")) return "spec/prd.md";
-  if (step.includes("TD")) return "spec/td.md";
   if (step.startsWith("S2-Task") || event.event_type === "task.merged") return "$diff";
   if (step.startsWith("S2-Plan")) return "impl/tasks.md";
   if (step === "S3-AutoTests" || step.startsWith("S3-TestGen")) return "verify/test-report.md";
@@ -293,18 +277,9 @@ export function formatTokens(count: number): string {
 }
 
 export const entryModeLabel: Record<string, string> = {
-  standard: "完整流程",
-  lite: "快车模式",
+  standard: "标准交付",
+  lite: "快速交付",
   manual: "手写方案",
   requirement: "来自需求",
-  design: "仅规格设计",
-  verify: "仅审查验收",
+  verify: "独立验收",
 };
-
-export const entryModeMeta: { value: string; label: string; desc: string }[] = [
-  { value: "standard", label: "完整流程", desc: "规格设计 → 隔离实现 → 审查验收" },
-  { value: "lite", label: "快车模式", desc: "跳过完整规格，直接规划实施与验收" },
-  { value: "manual", label: "按手写方案实施", desc: "按给定技术方案直接隔离实现与验收" },
-  { value: "design", label: "仅规格设计", desc: "产出 PRD、技术设计与独立复核" },
-  { value: "verify", label: "仅审查与验收", desc: "针对既有改动执行代码审查与验收" },
-];

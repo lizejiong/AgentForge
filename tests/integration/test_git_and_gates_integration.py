@@ -140,18 +140,13 @@ def test_readonly_two_layer_verification_and_report_archive_double_check(tmp_pat
     assert valid2 is False and "stale" in detail2 and "verification-rules.yaml" in detail2
 
 
-async def test_standard_pipeline_api_and_missing_test_evidence(tmp_path: Path) -> None:
+async def test_requirement_pipeline_api_and_missing_test_evidence(tmp_path: Path) -> None:
+    from agentforge.control.models import FrozenRunSpec, RunRequest
+
     repo = init_sample_git_repo(tmp_path)
+    base_sha = GitManager(repo).get_head_sha(repo)
 
     def _handler(d):
-        if d.step_key == "S1-ReqContext":
-            return MockResponse(text_output='# Repo Context\nPython repo.\n===QUESTIONS_JSON===\n{"questions": []}')
-        if d.step_key == "S1-PRD":
-            return MockResponse(text_output="# 退款功能 PRD\n- REQ-001: 支持订单退款\n- AC-001: 已支付订单可退款并返回 refunded\n")
-        if d.step_key == "S1-TD":
-            return MockResponse(text_output="# 退款功能 TD\n在 `src/orders.py` 新增 `refund_order`，满足 AC-001。\n")
-        if d.step_key.startswith("S1-TD-Verify"):
-            return MockResponse(structured_output={"passed": True, "summary": "ok", "checked_paths": ["src/orders.py"], "missing_paths": [], "uncovered_acs": [], "issues": []})
         if d.step_key == "S2-Plan":
             return plan_response(planned_task("TASK-001", "src/orders.py"))
         if d.step_key == "S2-Task:TASK-001":
@@ -174,37 +169,55 @@ async def test_standard_pipeline_api_and_missing_test_evidence(tmp_path: Path) -
         return MockResponse()
 
     ctrl = mock_workflow(repo, _handler)
-    run_std = create_run(ctrl, "standard", "refund-std", requirement_text="支持订单退款")
-    assert (await ctrl.execute_run(run_std.run_id)).status == "COMPLETED"
-    assert ctrl.get_status(run_std.run_id).report_valid is True
+    frozen = FrozenRunSpec(
+        requirement_id="req_test_001",
+        version=1,
+        run_id="run_refund_req",
+        base_ref="HEAD",
+        base_commit_sha=base_sha,
+        prd="# 退款功能 PRD\n\n- REQ-001: 支持订单退款\n- AC-001: 已支付订单可退款并返回 refunded\n",
+        context="# 上下文\n单仓退款需求\n",
+        provenance='{"requirement_id": "req_test_001"}\n',
+        required_acs=["AC-001"],
+    )
+    run_req = ctrl.create_run(
+        RunRequest(
+            project_id=ctrl.default_project.project_id,
+            hitl_mode="auto",
+            requirement_text="支持订单退款",
+        ),
+        frozen=frozen,
+    )
+    assert (await ctrl.execute_run(run_req.run_id)).status == "COMPLETED"
+    assert ctrl.get_status(run_req.run_id).report_valid is True
 
-    acc = read_run_artifact(ctrl, run_std.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)
-    assert acc.passed is True and "基于 PRD / TD" in acc.check_scope_line and "通过：需求已验收" in acc.result_line
+    acc = read_run_artifact(ctrl, run_req.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)
+    assert acc.passed is True and "基于冻结需求规格" in acc.check_scope_line and "通过：本仓已验收" in acc.result_line
     assert acc.verdicts[0].status == "Verified"
 
     app = create_app(ctrl, port=8765, session_token="secret-csrf-token")
     async with api_client(app) as anon, api_client(app, "secret-csrf-token") as authed:
         assert (await anon.get("/api/doctor")).status_code == 200
-        assert (await anon.get(f"/api/runs/{run_std.run_id}")).status_code == 200
-        all_diff = (await anon.get(f"/api/runs/{run_std.run_id}/diff")).json()
-        prod_diff = (await anon.get(f"/api/runs/{run_std.run_id}/diff?include_run_artifacts=false")).json()
+        assert (await anon.get(f"/api/runs/{run_req.run_id}")).status_code == 200
+        all_diff = (await anon.get(f"/api/runs/{run_req.run_id}/diff")).json()
+        prod_diff = (await anon.get(f"/api/runs/{run_req.run_id}/diff?include_run_artifacts=false")).json()
         assert any(p.startswith(".agentforge/runs/") for p in all_diff["changed_files"])
         assert "src/orders.py" in prod_diff["changed_files"]
         assert all(not p.startswith(".agentforge/runs/") for p in prod_diff["changed_files"])
         assert "\ndiff --git a/.agentforge/runs/" not in "\n" + prod_diff["unified_diff"]
 
         # CSRF, Origin, path traversal, and frozen artifact guards
-        assert (await anon.post(f"/api/runs/{run_std.run_id}/cancel")).status_code == 403
-        assert (await authed.post(f"/api/runs/{run_std.run_id}/cancel", headers={"Origin": "https://evil.example.com"})).status_code == 403
-        assert (await anon.get(f"/api/runs/{run_std.run_id}/artifacts/..%2F..%2F..%2Fetc%2Fpasswd")).status_code in (403, 404)
-        assert (await authed.put(f"/api/runs/{run_std.run_id}/artifacts/spec/prd.md", json={"content": "hacked"})).status_code == 403
+        assert (await anon.post(f"/api/runs/{run_req.run_id}/cancel")).status_code == 403
+        assert (await authed.post(f"/api/runs/{run_req.run_id}/cancel", headers={"Origin": "https://evil.example.com"})).status_code == 403
+        assert (await anon.get(f"/api/runs/{run_req.run_id}/artifacts/..%2F..%2F..%2Fetc%2Fpasswd")).status_code in (403, 404)
+        assert (await authed.put(f"/api/runs/{run_req.run_id}/artifacts/spec/prd.md", json={"content": "hacked"})).status_code == 403
 
     # Reverify with raw_output command (no test case evidence) -> Unverifiable & ESCALATED
     config = load_config(repo)
     config.project.test = "echo 'ALL OK' && true"
     save_config(repo, config)
-    assert (await ctrl.reverify_run(run_std.run_id)).status == "ESCALATED"
-    raw_acc = read_run_artifact(ctrl, run_std.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)
+    assert (await ctrl.reverify_run(run_req.run_id)).status == "ESCALATED"
+    raw_acc = read_run_artifact(ctrl, run_req.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)
     assert raw_acc.passed is False and raw_acc.verdicts[0].status == "Unverifiable"
     assert "测试命令通过" in raw_acc.result_line
     assert raw_acc.config_guidance is not None and ".agentforge/config.yaml" in raw_acc.config_guidance

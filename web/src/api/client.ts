@@ -216,18 +216,6 @@ export const api = {
   listRuns: (signal?: AbortSignal) => apiFetch<{ runs: RunSnapshot[] }>("/api/runs", { signal }),
   getRun: (runId: string, signal?: AbortSignal) =>
     apiFetch<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, { signal }),
-  createRun: (payload: {
-    project_id: string;
-    entry_mode: string;
-    hitl_mode: string;
-    requirement_text: string;
-    manual_spec_text?: string;
-    base_ref?: string;
-  }) =>
-    apiFetch<RunSnapshot>("/api/runs", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
   getArtifact: (runId: string, relPath: string, signal?: AbortSignal) =>
     apiFetch<ArtifactResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodePath(relPath)}`, { signal }),
   putArtifact: (runId: string, relPath: string, content: string) =>

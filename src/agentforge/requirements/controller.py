@@ -261,7 +261,7 @@ class RequirementController:
             repo = repositories[selection.repo_id]
             role = (
                 "write"
-                if request.entry_mode != "standard" and selection.role == "suggest"
+                if selection.role == "suggest" and (request.entry_mode != "standard" or len(selected) == 1)
                 else selection.role
             )
             if request.entry_mode == "verify" and role == "write":
@@ -402,6 +402,20 @@ class RequirementController:
                 "The delivery plan is approved. Create a revision to change the approved scope."
             )
 
+    @staticmethod
+    def _normalize_single_repo_plan(plan: DeliveryPlan) -> DeliveryPlan:
+        """When only a single writable repository is in scope, coerce integration ACs to repository scope and drop dependencies."""
+        if len(plan.repositories) != 1 or plan.repositories[0].role != "write":
+            return plan
+        only_repo_id = plan.repositories[0].repo_id
+        normalized_acs = [
+            ac.model_copy(update={"scope": "repository", "repo_ids": [only_repo_id], "command": ""})
+            if ac.scope == "integration"
+            else ac
+            for ac in plan.acceptance
+        ]
+        return plan.model_copy(update={"acceptance": normalized_acs, "dependencies": []})
+
     async def analyze(
         self,
         requirement_id: str,
@@ -528,28 +542,31 @@ class RequirementController:
                         )
                     return schema.model_validate(result.structured_output)
 
-                shortlist = {repo.repo_id for repo in record.candidates if repo.role != "suggest"}
-                if any(repo.role == "suggest" for repo in record.candidates):
-                    selection = await invoke(
-                        "R-Impact",
-                        "阅读 sources/ 下的需求资料（含附图）和 repositories.json 中的仓库画像。"
-                        f"{image_hint}"
-                        "选出需要进一步查阅代码的候选仓库，只返回列表里的 repo_id。",
-                        CandidateSelection,
-                    )
-                    candidate_ids = {repo.repo_id for repo in record.candidates}
-                    shortlist.update(
-                        set(CandidateSelection.model_validate(selection).repo_ids) & candidate_ids
-                    )
-                    event_log.append(
-                        "requirement.impact_selected",
-                        step_key="R-Impact",
-                        payload={
-                            "stage": "stage1",
-                            "repos": sorted(shortlist),
-                            "message": f"命中候选仓库：{', '.join(sorted(shortlist)) or '无'}",
-                        },
-                    )
+                if len(record.candidates) == 1:
+                    shortlist = {record.candidates[0].repo_id}
+                else:
+                    shortlist = {repo.repo_id for repo in record.candidates if repo.role != "suggest"}
+                    if any(repo.role == "suggest" for repo in record.candidates):
+                        selection = await invoke(
+                            "R-Impact",
+                            "阅读 sources/ 下的需求资料（含附图）和 repositories.json 中的仓库画像。"
+                            f"{image_hint}"
+                            "选出需要进一步查阅代码的候选仓库，只返回列表里的 repo_id。",
+                            CandidateSelection,
+                        )
+                        candidate_ids = {repo.repo_id for repo in record.candidates}
+                        shortlist.update(
+                            set(CandidateSelection.model_validate(selection).repo_ids) & candidate_ids
+                        )
+                        event_log.append(
+                            "requirement.impact_selected",
+                            step_key="R-Impact",
+                            payload={
+                                "stage": "stage1",
+                                "repos": sorted(shortlist),
+                                "message": f"命中候选仓库：{', '.join(sorted(shortlist)) or '无'}",
+                            },
+                        )
                 if not shortlist:
                     raise ValueError(
                         "No repository matched the requirement. Select the target repositories directly."
@@ -579,22 +596,43 @@ class RequirementController:
                         f"{added_img_note}"
                     )
 
-                plan = await invoke(
-                    "R-Plan",
-                    f"为「{record.title}」编制统一的企业标准多仓中文 PRD。\n"
-                    "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
-                    "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
-                    f"{image_hint}"
-                    "输出要求：\n"
-                    "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
-                    "- repositories 列入明确选择的仓库和角色，对候选仓库给出修改或只读参考的明确范围说明（scope）。\n"
-                    "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
-                    "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；每个改动仓至少有 1 条必选（required=true）仓内验收（scope=repository），跨仓端到端场景写入 integration 验收，联调命令 command 留空。\n"
-                    "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
-                    f"- {DEPENDENCY_RULES}\n"
-                    f"{revision_block}"
-                    "仅返回符合给定 JSON Schema 的结构化 PRD 数据。",
-                    DeliveryPlan,
+                single_repo = len(shortlist) == 1
+                if single_repo:
+                    only_repo_id = next(iter(shortlist))
+                    plan_prompt = (
+                        f"为「{record.title}」编制统一的企业标准中文 PRD。\n"
+                        "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
+                        "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
+                        f"{image_hint}"
+                        "输出要求：\n"
+                        "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
+                        f"- repositories 仅包含本仓库 `{only_repo_id}`（role=write），明确写出改动范围说明（scope）。\n"
+                        "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
+                        "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；当前为单仓库需求，所有验收项必须为仓内验收（scope=repository），至少包含 1 条必选（required=true）验收，禁止生成 scope=integration 验收项，command 留空。\n"
+                        "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
+                        "- dependencies 必须为空列表 `[]`。\n"
+                        f"{revision_block}"
+                        "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
+                    )
+                else:
+                    plan_prompt = (
+                        f"为「{record.title}」编制统一的企业标准多仓中文 PRD。\n"
+                        "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
+                        "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
+                        f"{image_hint}"
+                        "输出要求：\n"
+                        "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
+                        "- repositories 列入明确选择的仓库和角色，对候选仓库给出修改或只读参考的明确范围说明（scope）。\n"
+                        "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
+                        "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；每个改动仓至少有 1 条必选（required=true）仓内验收（scope=repository），跨仓端到端场景写入 integration 验收，联调命令 command 留空。\n"
+                        "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
+                        f"- {DEPENDENCY_RULES}\n"
+                        f"{revision_block}"
+                        "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
+                    )
+
+                plan = self._normalize_single_repo_plan(
+                    await invoke("R-Plan", plan_prompt, DeliveryPlan)
                 )
                 try:
                     verify_repository_dependencies(plan)
@@ -615,12 +653,14 @@ class RequirementController:
                 try:
                     verify_plan_structure(record, plan)
                 except ValueError as exc:
-                    plan = await invoke(
-                        "R-RepairPlan",
-                        f"刚才生成的统一 PRD 结构校验未通过：{exc}\n"
-                        "请仅针对该校验错误修正当前结构化 PRD（保持原有业务内容与澄清项不变），并返回合法的 DeliveryPlan JSON：\n"
-                        f"{plan.model_dump_json()}",
-                        DeliveryPlan,
+                    plan = self._normalize_single_repo_plan(
+                        await invoke(
+                            "R-RepairPlan",
+                            f"刚才生成的统一 PRD 结构校验未通过：{exc}\n"
+                            "请仅针对该校验错误修正当前结构化 PRD（保持原有业务内容与澄清项不变），并返回合法的 DeliveryPlan JSON：\n"
+                            f"{plan.model_dump_json()}",
+                            DeliveryPlan,
+                        )
                     )
                     verify_plan_structure(record, plan)
         except Exception as exc:

@@ -429,48 +429,6 @@ def build_req_context_prompt(
     )
 
 
-def build_draft_prd_prompt(requirement: str, repo_context: str, decisions_yaml: str, feedback: str = "") -> str:
-    fb = f"\n需要重点落实的评审/修改意见：\n{feedback}\n" if feedback else ""
-    return (
-        "请用中文起草一份简洁、可测试的产品需求文档（`prd.md`），直接输出纯 Markdown 正文（不要包裹在 JSON 中）。\n"
-        "必须满足以下契约锚点：\n"
-        "- 包含规范的 Markdown 标题层级（`#` / `##`）。\n"
-        "- 使用带编号的需求标识（`REQ-001`、`REQ-002` 等）。\n"
-        "- 使用带编号的验收标准（`AC-001`、`AC-002` 等）；可选项请标注 `[可选]` 或 `[optional]`。\n"
-        "- 清晰列出目标与非目标、核心场景、边界条件与异常处理。\n\n"
-        f"原始需求：\n{requirement}\n\n"
-        f"仓库上下文：\n{repo_context[:6000]}\n\n"
-        f"澄清决策记录：\n{decisions_yaml[:4000]}\n{fb}"
-    )
-
-
-def build_gen_td_prompt(prd_md: str, repo_context: str, feedback: str = "") -> str:
-    fb = f"\n需要修正的验证问题或评审意见：\n{feedback}\n" if feedback else ""
-    return (
-        "你当前处于【只读模式】，请深入阅读仓库相关代码后，用中文输出纯 Markdown 格式的技术设计文档（`td.md`）。\n"
-        "文档必须包含：\n"
-        "- 整体方案与架构选型说明\n"
-        "- 受影响的模块与精确文件路径（引用既有文件时请核实路径真实存在）\n"
-        "- 接口与数据契约、异常处理与边界策略\n"
-        "- 逐条映射到 PRD 中所有必选 `AC-*` 的实现落点\n"
-        "- 测试策略（单测 / Mock / 轻量集成）与主要风险\n\n"
-        f"已冻结的 PRD：\n{prd_md[:10000]}\n\n"
-        f"仓库上下文：\n{repo_context[:4000]}\n{fb}"
-    )
-
-
-def build_verify_td_prompt(prd_md: str, td_md: str, required_acs: list[str]) -> str:
-    return (
-        "你是一名独立的【只读】技术设计评审员，请对照真实代码库和 `prd.md` 严格核查 `td.md`。\n"
-        "核查重点：\n"
-        "1. 是否存在 API 或文件路径幻觉（核实 TD 引用的既有文件/接口在仓库中真实存在）\n"
-        "2. 是否与仓库现有架构和编码约定冲突\n"
-        f"3. 是否完整覆盖所有必选验收标准：{', '.join(required_acs)}\n"
-        "请用中文填写描述和建议，并严格按给定 JSON Schema 返回结果。\n\n"
-        f"PRD：\n{prd_md[:6000]}\n\nTD：\n{td_md[:10000]}\n"
-    )
-
-
 def build_plan_dag_prompt(
     spec_summary: str,
     required_acs: list[str],
