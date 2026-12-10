@@ -162,7 +162,34 @@ export interface CostBreakdown {
   invocation_count: number;
 }
 
+export interface RunEvaluation {
+  score: number;
+  points: Record<string, number>;
+  retries: number;
+  duration_ms: number;
+  tokens: number | null;
+  token_calls_reported: number;
+  invocation_count: number;
+  expected_artifacts: string[];
+  present_artifacts: string[];
+  stopped_at: string | null;
+  stop_reason: string | null;
+  bottlenecks: {
+    step: string;
+    role: string;
+    retries: number;
+    failures: number;
+    duration_ms: number;
+    tokens: number;
+    triggers: string[];
+    prompt_ids: string[];
+    error: string | null;
+  }[];
+  suggestions: { id: string; target: string; step: string; addition: string }[];
+}
+
 export interface RunSnapshot {
+  evaluation?: RunEvaluation | null;
   run_id: string;
   project_id: string;
   run_slug: string;
@@ -370,6 +397,8 @@ export const api = {
       body: JSON.stringify({ answers }),
     });
   },
+  applyOptimization: (runId: string, id: string) =>
+    apiFetch<{ message: string }>(`/api/runs/${encodeURIComponent(runId)}/optimizations/${encodeURIComponent(id)}/apply`, { method: "POST" }),
   approve: (runId: string) => apiFetch(`/api/runs/${encodeURIComponent(runId)}/approve`, { method: "POST" }),
   reject: (runId: string, feedback: string, images?: File[]) => {
     if (images && images.length > 0) {

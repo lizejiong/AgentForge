@@ -119,6 +119,15 @@ def build_api_router(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @router.post("/runs/{run_id}/optimizations/{suggestion_id}/apply")
+    def apply_optimization(run_id: str, suggestion_id: str):
+        try:
+            return _controller_for_run(run_id).apply_optimization(run_id, suggestion_id).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.get("/runs/{run_id}/events")
     async def get_run_events(run_id: str, request: Request, after_seq: int = 0, envelope: bool = False):
         try:

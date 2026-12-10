@@ -17,7 +17,7 @@ from agentforge.adapters.base import AgentAdapter, CapabilityMatrix
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.runner import get_adapter
-from agentforge.config.loader import build_role_resolver, load_config
+from agentforge.config.loader import CONFIG_REL_PATH, build_role_resolver, load_config
 from agentforge.config.roles import RoleResolutionError
 from agentforge.config.schema import ALL_ROLES, READONLY_ROLES
 from agentforge.config.skills import SkillLoadError
@@ -31,6 +31,14 @@ from agentforge.contracts.spec import (
     validate_prd_markdown,
 )
 from agentforge.contracts.verify import FindingsArtifact
+from agentforge.control.evaluation import (
+    EVALUATED_STATUSES,
+    config_lock,
+    config_path,
+    evaluate_run,
+    read_repo_config,
+    write_optimization,
+)
 from agentforge.control.models import (
     ArtifactContentResponse,
     ClarifySubmission,
@@ -493,7 +501,7 @@ class WorkflowController:
                 if p.is_file():
                     art_files.append(p.relative_to(run_art_root).as_posix())
 
-        return RunSnapshot(
+        snapshot = RunSnapshot(
             run_id=run.run_id,
             project_id=run.project_id,
             run_slug=run.run_slug,
@@ -530,6 +538,31 @@ class WorkflowController:
             report_validity_detail=report_detail,
             artifacts_list=art_files,
         )
+
+        if run.status in EVALUATED_STATUSES:
+            repo = self.resolver.resolve_repo_root(run.project_id)
+            revision = hashlib.sha256(read_repo_config(repo / CONFIG_REL_PATH)).hexdigest()
+            snapshot.evaluation = evaluate_run(snapshot, engine.config, config_revision=revision)
+        return snapshot
+
+    def apply_optimization(self, run_id: str, suggestion_id: str) -> ControlResult:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        repo = self.resolver.resolve_repo_root(run.project_id)
+        path = config_path(repo)
+        with config_lock(path):
+            original = read_repo_config(path)
+            snapshot = self.get_status(run_id)
+            config = load_config(repo)
+            if snapshot.evaluation is None or snapshot.lock.locked:
+                raise ValueError("请在运行停止后确认优化建议。")
+            evaluation = evaluate_run(snapshot, config, config_revision=hashlib.sha256(original).hexdigest())
+            suggestion = next((item for item in evaluation.suggestions if item.id == suggestion_id), None)
+            if suggestion is None:
+                raise ValueError("建议已变化或已应用，请刷新后重新确认。")
+            write_optimization(path, original, config, suggestion)
+        return ControlResult(ok=True, run_id=run_id, status=snapshot.status, message=f"已写入 {suggestion.target}")
 
     # -- Artifacts Read / Safe Draft Edit (TD §8.1) --
     def _resolve_artifact_path(self, run: RunRecord, rel_path: str) -> tuple[Path, Path, str]:

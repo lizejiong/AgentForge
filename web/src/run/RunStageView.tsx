@@ -37,6 +37,7 @@ import {
 } from "./model";
 import { RunActivity } from "./RunActivity";
 import { InvocationsView, StageStepsView, TaskWavesView } from "./RunDetails";
+import { RunEvaluationPanel } from "./RunEvaluationPanel";
 import { RunDiff, RunFindings } from "./RunReview";
 import { useRunMonitor } from "./useRunMonitor";
 
@@ -301,6 +302,10 @@ export function RunStageBody({
             )}
           </div>
         </div>
+      )}
+
+      {run.evaluation && (
+        <RunEvaluationPanel key={runId} runId={runId} evaluation={run.evaluation} onRefresh={monitor.refresh} />
       )}
 
       {pauseMessage && (

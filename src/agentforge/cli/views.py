@@ -110,6 +110,21 @@ def render_run_status(snap: RunSnapshot) -> None:
         body += f"\n[bold yellow]提示信息:[/bold yellow] {snap.pause_context['message']}"
     console.print(Panel(body, title="WorkflowRun 状态总览"))
 
+    if evaluation := snap.evaluation:
+        console.print(f"运行复盘 {evaluation.score}/100 · 重试 {evaluation.retries} 次 · "
+                      f"调用耗时 {evaluation.duration_ms / 1000:.1f} 秒 · "
+                      f"Token {evaluation.tokens if evaluation.tokens is not None else '未上报'} · "
+                      f"关键产物 {len(evaluation.present_artifacts)}/{len(evaluation.expected_artifacts)}")
+        if evaluation.stopped_at:
+            console.print(f"停止位置：{evaluation.stopped_at}", markup=False)
+        if evaluation.stop_reason:
+            console.print(evaluation.stop_reason, markup=False)
+        for item in evaluation.bottlenecks:
+            console.print(f"{item.step} · {item.role} · {item.retries} 次重试 · {item.failures} 次失败 · "
+                          f"{item.duration_ms / 1000:.1f} 秒 · {item.tokens} 已记录 Token", markup=False)
+        for suggestion in evaluation.suggestions:
+            console.print(f"{suggestion.target} · {suggestion.step} · {suggestion.addition}", markup=False)
+
     if snap.steps:
         st_table = Table(title="步骤与门禁状态")
         st_table.add_column("周期")

@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from agentforge.adapters.base import CapabilityMatrix
+from agentforge.control.evaluation import RunEvaluation
 from agentforge.kernel.store import StepStateRecord
 
 
@@ -119,6 +120,7 @@ class RunSnapshot(BaseModel):
     report_valid: bool | None = None
     report_validity_detail: str | None = None
     artifacts_list: list[str] = Field(default_factory=list)
+    evaluation: RunEvaluation | None = None
 
 
 class RoleDiagnosticDTO(BaseModel):

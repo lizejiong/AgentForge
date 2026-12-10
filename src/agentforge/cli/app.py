@@ -196,6 +196,33 @@ def status(run_id: Optional[str] = typer.Argument(None), repo: Optional[Path] = 
         render_runs_table(ctrl.list_runs(project_id=ctrl.default_project.project_id))
 
 
+@app.command("optimize")
+def optimize(run_id: str, repo: Optional[Path] = typer.Option(None)) -> None:
+    """查看运行复盘建议并逐条确认写入仓库配置。"""
+    ctrl = _controller(repo)
+    rid = _resolve_run_id(ctrl, run_id)
+    while True:
+        evaluation = ctrl.get_status(rid).evaluation
+        if not evaluation or not evaluation.suggestions:
+            typer.echo("当前没有可应用的优化建议。")
+            return
+        for index, item in enumerate(evaluation.suggestions, 1):
+            typer.echo(f"{index}. {item.target}（{item.step}）\n   追加：{item.addition}")
+        choice = typer.prompt("选择要写入的建议编号，输入 0 退出", default=0, type=int)
+        if choice == 0:
+            return
+        if not 1 <= choice <= len(evaluation.suggestions):
+            typer.echo("请输入列表中的编号。")
+            continue
+        if typer.confirm("写入 .agentforge/config.yaml？"):
+            try:
+                result = ctrl.apply_optimization(rid, evaluation.suggestions[choice - 1].id)
+            except ValueError as exc:
+                typer.echo(str(exc), err=True)
+            else:
+                typer.echo(result.message)
+
+
 @app.command()
 def logs(
     run_id: Optional[str] = typer.Argument(None),
