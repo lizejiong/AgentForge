@@ -1,25 +1,70 @@
 """Configuration subsystem for AgentForge."""
 
 from agentforge.config.detector import detect_project_config
-from agentforge.config.loader import ensure_gitignore, load_config, save_config
+from agentforge.config.loader import (
+    build_role_resolver,
+    default_global_config_path,
+    ensure_gitignore,
+    load_config,
+    load_config_with_layers,
+    load_global_agent_config,
+    load_project_config,
+    save_config,
+    save_global_agent_config,
+)
+from agentforge.config.roles import ResolvedMcp, ResolvedRole, RoleResolutionError, RoleResolver
 from agentforge.config.schema import (
+    ALL_ROLES,
+    READONLY_ROLES,
     AgentConfig,
+    AgentDefaultsConfig,
     AgentForgeConfig,
+    AgentName,
+    AgentOverrideConfig,
     GuardrailsConfig,
+    McpServerConfig,
     ProjectCommandsConfig,
+    ReasoningEffort,
+    RoleConfig,
+    RoleName,
+    SkillSettingsConfig,
     TestReportConfig,
     WorktreeBootstrapConfig,
 )
+from agentforge.config.skills import ResolvedSkill, SkillLoader, SkillLoadError
 
 __all__ = [
+    "ALL_ROLES",
+    "READONLY_ROLES",
     "AgentConfig",
+    "AgentDefaultsConfig",
     "AgentForgeConfig",
+    "AgentName",
+    "AgentOverrideConfig",
     "GuardrailsConfig",
+    "McpServerConfig",
     "ProjectCommandsConfig",
+    "ReasoningEffort",
+    "ResolvedMcp",
+    "ResolvedRole",
+    "ResolvedSkill",
+    "RoleConfig",
+    "RoleName",
+    "RoleResolutionError",
+    "RoleResolver",
+    "SkillLoadError",
+    "SkillLoader",
+    "SkillSettingsConfig",
     "TestReportConfig",
     "WorktreeBootstrapConfig",
+    "build_role_resolver",
+    "default_global_config_path",
     "detect_project_config",
     "ensure_gitignore",
     "load_config",
+    "load_config_with_layers",
+    "load_global_agent_config",
+    "load_project_config",
     "save_config",
+    "save_global_agent_config",
 ]

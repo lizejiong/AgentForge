@@ -8,6 +8,8 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
+from agentforge.config.loader import build_role_resolver
+from agentforge.control.controller import diagnose_roles
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     BusinessProject,
@@ -49,6 +51,22 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
         with _errors():
             project, repo_id = controller.ensure_default_project()
             return {"project": project, "repo_id": repo_id}
+
+    @router.get("/business-projects/{project_id}/roles")
+    async def business_project_roles(project_id: str):
+        with _errors():
+            project = controller.store.get_project(project_id)
+            override = project.agent.to_merge_dict() if project.agent is not None else None
+            doctor_snap = await controller.workflow.doctor()
+            roles = diagnose_roles(None, doctor_snap.adapters, project_agent_override=override)
+            resolver = build_role_resolver(None, project_agent_override=override)
+            return {
+                "project_id": project.project_id,
+                "project_name": project.name,
+                "agent_override": override,
+                "roles": [r.model_dump(mode="json") for r in roles],
+                "available_skills": resolver.skill_loader.list_available_skills(),
+            }
 
     @router.get("/requirements")
     def list_requirements():

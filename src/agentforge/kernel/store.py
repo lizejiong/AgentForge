@@ -66,6 +66,7 @@ class StepStateRecord(BaseModel):
     status: str  # PENDING | RUNNING | MERGING | PENDING_REVERIFY | COMPLETED | FAILED | CANCELED
     attempt: int = 0
     session_id: str | None = None
+    session_fingerprint: str | None = None
     pending_merge_id: str | None = None
     commit_sha: str | None = None
     last_error_sig: str | None = None
@@ -210,6 +211,7 @@ CREATE TABLE IF NOT EXISTS step_states (
     status              TEXT NOT NULL,
     attempt             INTEGER NOT NULL DEFAULT 0,
     session_id          TEXT,
+    session_fingerprint TEXT,
     pending_merge_id    TEXT,
     commit_sha          TEXT,
     last_error_sig      TEXT,
@@ -224,8 +226,16 @@ CREATE TABLE IF NOT EXISTS invocations (
     cycle                INTEGER NOT NULL,
     step_key             TEXT NOT NULL,
     task_id              TEXT,
+    role_name            TEXT NOT NULL,
+    prompt_id            TEXT,
+    attempt              INTEGER NOT NULL DEFAULT 1,
+    trigger_reason       TEXT NOT NULL DEFAULT 'initial',
     cli_name             TEXT NOT NULL,
     cli_version          TEXT NOT NULL,
+    model                TEXT,
+    reasoning_effort     TEXT,
+    skills_json          TEXT NOT NULL DEFAULT '[]',
+    mcps_json            TEXT NOT NULL DEFAULT '[]',
     mode                 TEXT NOT NULL,
     workspace_commit_sha TEXT NOT NULL,
     session_id           TEXT,
@@ -510,14 +520,15 @@ class SqliteStateStore(StateStore):
             conn.execute(
                 """
                 INSERT INTO step_states (
-                    run_id, cycle, step_key, stage, status, attempt, session_id,
+                    run_id, cycle, step_key, stage, status, attempt, session_id, session_fingerprint,
                     pending_merge_id, commit_sha, last_error_sig, same_error_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, cycle, step_key) DO UPDATE SET
                     stage = excluded.stage,
                     status = excluded.status,
                     attempt = excluded.attempt,
                     session_id = excluded.session_id,
+                    session_fingerprint = excluded.session_fingerprint,
                     pending_merge_id = excluded.pending_merge_id,
                     commit_sha = excluded.commit_sha,
                     last_error_sig = excluded.last_error_sig,
@@ -532,6 +543,7 @@ class SqliteStateStore(StateStore):
                     step.status,
                     step.attempt,
                     step.session_id,
+                    step.session_fingerprint,
                     step.pending_merge_id,
                     step.commit_sha,
                     step.last_error_sig,
@@ -569,11 +581,14 @@ class SqliteStateStore(StateStore):
             conn.execute(
                 """
                 INSERT INTO invocations (
-                    invocation_id, run_id, cycle, step_key, task_id, cli_name, cli_version,
+                    invocation_id, run_id, cycle, step_key, task_id,
+                    role_name, prompt_id, attempt, trigger_reason,
+                    cli_name, cli_version, model, reasoning_effort,
+                    skills_json, mcps_json,
                     mode, workspace_commit_sha, session_id, session_resumed, exit_reason,
                     exit_code, artifact_paths_json, duration_ms, input_tokens, output_tokens,
                     cost_usd, raw_log_path, error_summary, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     inv["invocation_id"],
@@ -581,8 +596,16 @@ class SqliteStateStore(StateStore):
                     inv["cycle"],
                     inv["step_key"],
                     inv.get("task_id"),
+                    inv.get("role_name") or "coder",
+                    inv.get("prompt_id"),
+                    int(inv.get("attempt") or 1),
+                    inv.get("trigger_reason") or "initial",
                     inv["cli_name"],
                     inv["cli_version"],
+                    inv.get("model"),
+                    inv.get("reasoning_effort"),
+                    json.dumps(inv.get("skills_used") or [], ensure_ascii=False),
+                    json.dumps(inv.get("mcps_used") or [], ensure_ascii=False),
                     inv["mode"],
                     inv["workspace_commit_sha"],
                     inv.get("session_id"),
@@ -610,6 +633,8 @@ class SqliteStateStore(StateStore):
             for r in rows:
                 d = dict(r)
                 d["artifact_paths"] = json.loads(d.pop("artifact_paths_json", "[]"))
+                d["skills_used"] = json.loads(d.pop("skills_json", "[]"))
+                d["mcps_used"] = json.loads(d.pop("mcps_json", "[]"))
                 d["session_resumed"] = bool(d["session_resumed"])
                 out.append(d)
             return out

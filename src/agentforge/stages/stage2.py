@@ -7,7 +7,9 @@ from pathlib import Path
 
 import yaml
 
-from agentforge.adapters.base import ExitReason, TaskDelegation
+from agentforge.adapters.base import AdapterCapabilityError, ExitReason, ReadOnlyCapabilityError
+from agentforge.config.roles import RoleResolutionError
+from agentforge.config.skills import SkillLoadError
 from agentforge.contracts.base import ArtifactHeader
 from agentforge.contracts.impl import (
     ChangeBundleArtifact,
@@ -33,15 +35,17 @@ from agentforge.kernel.gates import (
 )
 from agentforge.kernel.git_manager import MergeConflictError
 from agentforge.kernel.store import new_id
-from agentforge.stages.prompts import (
-    StageContext,
-    StagePauseSignal,
+from agentforge.prompts.assembler import extract_context_and_questions
+from agentforge.prompts.stage2 import (
     build_merge_conflict_prompt,
     build_plan_dag_prompt,
     build_req_context_prompt,
     build_rework_prompt,
     build_task_coding_prompt,
-    extract_context_and_questions,
+)
+from agentforge.stages.context import (
+    StageContext,
+    StagePauseSignal,
     invoke_readonly_isolated,
     invoke_structured_with_self_heal,
 )
@@ -58,17 +62,18 @@ async def run_clarify_step(
 
     q_path = ctx.artifacts.abs_path("spec", "questions.yaml")
     if not q_path.is_file():
-        adapter = ctx.get_agent("default")
+        adapter, resolved_role = ctx.resolve_role("planner")
         ctx.upsert_step(q_step, stage_name, status="RUNNING")
         res = await invoke_readonly_isolated(
             ctx=ctx,
-            adapter=adapter,
+            role="planner",
             step_key=q_step,
             stage=stage_name,
             objective="Analyze repository context and produce clarification questions",
-            prompt=build_req_context_prompt(
-                ctx.requirement_text, lite=lite, image_paths=ctx.image_paths
+            assembled=build_req_context_prompt(
+                ctx.requirement_text, lite=lite, image_paths=ctx.image_paths, role=resolved_role
             ),
+            resolved_pair=(adapter, resolved_role),
         )
         if res.record.exit_reason != ExitReason.SUCCEEDED:
             ctx.escalate(q_step, "ESCALATED_OTHER", f"{q_step} failed: {res.record.error_summary}")
@@ -86,7 +91,13 @@ async def run_clarify_step(
             questions=q_payload.questions,
         )
         ctx.artifacts.write_yaml("spec", "questions.yaml", q_art)
-        ctx.upsert_step(q_step, stage_name, status="COMPLETED", session_id=res.record.session_id)
+        ctx.upsert_step(
+            q_step,
+            stage_name,
+            status="COMPLETED",
+            session_id=res.record.session_id,
+            session_fingerprint=resolved_role.session_fingerprint,
+        )
 
     q_art = ctx.artifacts.read_yaml("spec", "questions.yaml", QuestionsArtifact)
 
@@ -342,7 +353,7 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
 
     require_tasks_acs = bundle.ac_source == "tasks.yaml"
     plan_feedback = ctx.extra_state.pop("plan_reject_feedback", "")
-    adapter = ctx.get_agent("default")
+    adapter, resolved_role = ctx.resolve_role("planner")
 
     # Generate tasks.yaml if not yet drafted, from an earlier cycle, OR explicitly rejected with feedback
     stale_cycle_plan = False
@@ -368,21 +379,29 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
         ]
 
         for attempt in range(max_retries + 1):
+            trigger = (
+                "human_reject"
+                if (attempt == 0 and plan_feedback)
+                else ("initial" if attempt == 0 else "plan_retry")
+            )
             payload, res = await invoke_structured_with_self_heal(
                 ctx=ctx,
-                adapter=adapter,
+                role="planner",
                 step_key="S2-Plan",
                 stage="stage2",
                 objective="Design implementation Task DAG",
-                prompt=build_plan_dag_prompt(
+                assembled=build_plan_dag_prompt(
                     spec_summary=spec_summary,
                     required_acs=bundle.required_acs,
                     require_tasks_acs=require_tasks_acs,
                     existing_task_ids=prev_ids,
                     feedback=feedback,
+                    role=resolved_role,
                 ),
                 payload_model=TaskDAGPayload,
                 session_id=plan_sid,
+                trigger_reason=trigger,
+                resolved_pair=(adapter, resolved_role),
             )
             plan_sid = res.record.session_id or plan_sid
             dag = TaskDAGArtifact(
@@ -407,7 +426,13 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
             )
             ctx.artifacts.write_yaml("impl", "tasks.yaml", dag)
             if gate_res.passed:
-                ctx.upsert_step("S2-Plan", "stage2", status="COMPLETED", session_id=plan_sid)
+                ctx.upsert_step(
+                    "S2-Plan",
+                    "stage2",
+                    status="COMPLETED",
+                    session_id=plan_sid,
+                    session_fingerprint=resolved_role.session_fingerprint,
+                )
                 break
 
             err_msg = "; ".join(gate_res.errors)
@@ -492,7 +517,7 @@ async def _execute_single_task(
 ) -> TaskExecutionSummary:
     """Execute one Stage 2 task in an isolated worktree, self-check, and immediately squash-merge on pass."""
     step_key = f"S2-Task:{task.id}"
-    adapter = ctx.get_agent("default")
+    adapter, resolved_role = ctx.resolve_role("coder")
     existing = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, step_key)
 
     # Already completed (e.g. from prior wave execution or crash recovery) -> skip!
@@ -550,30 +575,42 @@ async def _execute_single_task(
 
     for attempt in range(max_heal + 1):
         ctx.check_cancel()
-        ctx.upsert_step(step_key, "stage2", status="RUNNING", attempt=attempt + 1, session_id=sid)
+        ctx.upsert_step(
+            step_key,
+            "stage2",
+            status="RUNNING",
+            attempt=attempt + 1,
+            session_id=sid,
+            session_fingerprint=resolved_role.session_fingerprint,
+        )
 
-        delegation = TaskDelegation(
-            run_id=ctx.run.run_id,
-            cycle=ctx.run.current_cycle,
+        delegation = ctx.build_write_delegation(
+            resolved_role=resolved_role,
             step_key=step_key,
             task_id=task.id,
-            mode="workspace_write",
             objective=task.objective,
-            prompt=build_task_coding_prompt(task_yaml, spec_summary, error_feedback=error_fb),
+            assembled=build_task_coding_prompt(task_yaml, spec_summary, error_feedback=error_fb, role=resolved_role),
             workspace_path=wt_dir,
             workspace_commit_sha=from_sha,
-            output_dir=wt_dir,
-            read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
-            image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
             session_id_to_resume=sid,
-            timeout_sec=ctx.config.guardrails.step_timeout_sec,
-            max_budget_usd=ctx.config.guardrails.max_budget_usd,
+            attempt=attempt + 1,
+            trigger_reason="initial" if attempt == 0 else "self_heal",
         )
 
         def _on_sid(new_sid: str) -> None:
-            ctx.upsert_step(step_key, "stage2", status="RUNNING", session_id=new_sid)
+            ctx.upsert_step(
+                step_key,
+                "stage2",
+                status="RUNNING",
+                session_id=new_sid,
+                session_fingerprint=resolved_role.session_fingerprint,
+            )
 
-        res = await ctx.runner.invoke(adapter, delegation, on_session_id=_on_sid)
+        try:
+            res = await ctx.runner.invoke(adapter, delegation, on_session_id=_on_sid)
+        except (ReadOnlyCapabilityError, AdapterCapabilityError, RoleResolutionError, SkillLoadError) as exc:
+            ctx.upsert_step(step_key, "stage2", status="FAILED")
+            raise _TaskFailure(task.id, str(exc)) from exc
         sid = res.record.session_id or sid
         last_inv_id = res.record.invocation_id
 
@@ -740,22 +777,29 @@ async def _resolve_conflict_in_task_worktree(
             )
 
         merge_step_key = f"S2-Merge:{task.id}"
-        adapter = ctx.get_agent("default")
-        delegation = TaskDelegation(
-            run_id=ctx.run.run_id,
-            cycle=ctx.run.current_cycle,
-            step_key=merge_step_key,
-            task_id=task.id,
-            mode="workspace_write",
-            objective=f"Resolve merge conflicts for {task.id}",
-            prompt=build_merge_conflict_prompt(task.id, conflicted_files),
-            workspace_path=wt_dir,
-            workspace_commit_sha=integ_head,
-            output_dir=wt_dir,
-            timeout_sec=ctx.config.guardrails.step_timeout_sec,
-            max_budget_usd=ctx.config.guardrails.max_budget_usd,
-        )
-        res = await ctx.runner.invoke(adapter, delegation)
+        try:
+            adapter, resolved_role = ctx.resolve_role("fixer")
+            delegation = ctx.build_write_delegation(
+                resolved_role=resolved_role,
+                step_key=merge_step_key,
+                task_id=task.id,
+                objective=f"Resolve merge conflicts for {task.id}",
+                assembled=build_merge_conflict_prompt(task.id, conflicted_files, role=resolved_role),
+                workspace_path=wt_dir,
+                workspace_commit_sha=integ_head,
+                trigger_reason="conflict",
+                include_references=False,
+            )
+            res = await ctx.runner.invoke(adapter, delegation)
+        except (ReadOnlyCapabilityError, AdapterCapabilityError, RoleResolutionError, SkillLoadError) as exc:
+            ctx.upsert_step(step_key, "stage2", status="FAILED", pending_merge_id=None)
+            ctx.escalate(
+                step_key,
+                "ESCALATED_CONFLICT",
+                f"Conflict resolver unavailable for {task.id}: {exc}",
+                extra={"task_id": task.id, "step_key": step_key, "worktree_path": str(wt_dir)},
+            )
+            raise  # unreachable
         if res.record.exit_reason != ExitReason.SUCCEEDED:
             ctx.upsert_step(step_key, "stage2", status="FAILED", pending_merge_id=None)
             ctx.escalate(
@@ -901,7 +945,11 @@ async def _run_basic_and_diff_gates(ctx: StageContext, dag: TaskDAGArtifact, spe
 
 async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str, spec_summary: str) -> None:
     step_key = f"S2-Rework:{round_num}"
-    adapter = ctx.get_agent("default")
+    try:
+        adapter, resolved_role = ctx.resolve_role("coder")
+    except (RoleResolutionError, SkillLoadError, ValueError) as exc:
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     from_sha = ctx.git.get_head_sha(ctx.integration_dir)
     branch, wt_dir = ctx.git.create_task_worktree(
         ctx.run.run_slug,
@@ -909,22 +957,22 @@ async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str
         from_sha=from_sha,
         bootstrap=ctx.config.project.worktree_bootstrap,
     )
-    delegation = TaskDelegation(
-        run_id=ctx.run.run_id,
-        cycle=ctx.run.current_cycle,
+    delegation = ctx.build_write_delegation(
+        resolved_role=resolved_role,
         step_key=step_key,
-        mode="workspace_write",
         objective="Fix BASIC / Diff Gate failure",
-        prompt=build_rework_prompt(failure_text, spec_summary),
+        assembled=build_rework_prompt(failure_text, spec_summary, role=resolved_role),
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
-        output_dir=wt_dir,
-        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
-        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
-        timeout_sec=ctx.config.guardrails.step_timeout_sec,
-        max_budget_usd=ctx.config.guardrails.max_budget_usd,
+        attempt=round_num,
+        trigger_reason="rework",
     )
-    res = await ctx.runner.invoke(adapter, delegation)
+    try:
+        res = await ctx.runner.invoke(adapter, delegation)
+    except (ReadOnlyCapabilityError, AdapterCapabilityError) as exc:
+        ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     if res.record.exit_reason != ExitReason.SUCCEEDED:
         ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
         ctx.escalate(step_key, "ESCALATED_OTHER", f"S2-Rework failed: {res.record.error_summary}")

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import yaml
 
-from agentforge.adapters.base import ExitReason, TaskDelegation
+from agentforge.adapters.base import AdapterCapabilityError, ExitReason, ReadOnlyCapabilityError
+from agentforge.config.roles import RoleResolutionError
+from agentforge.config.skills import SkillLoadError
 from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import TaskDAGArtifact
 from agentforge.contracts.spec import SpecBundleArtifact
@@ -35,15 +35,17 @@ from agentforge.kernel.gates import (
     run_test_scope_guard,
 )
 from agentforge.kernel.store import new_id
-from agentforge.stages.prompts import (
-    CrossStageRollbackSignal,
-    StageContext,
+from agentforge.prompts.stage3 import (
     build_audit_prompt,
     build_code_review_prompt,
     build_fix_finding_prompt,
     build_rereview_prompt,
     build_testgen_prompt,
     build_triage_prompt,
+)
+from agentforge.stages.context import (
+    CrossStageRollbackSignal,
+    StageContext,
     invoke_structured_with_self_heal,
 )
 
@@ -217,16 +219,18 @@ async def _run_rereview_step(
     """Independent read-only S3-ReReview reviewing ONLY this round's fix diff."""
     fix_diff = ctx.git.unified_diff(f"{fix_sha}~1", fix_sha, ctx.integration_dir)
     f_yaml = yaml.safe_dump([f.model_dump(mode="json") for f in target_findings], sort_keys=False, allow_unicode=True)
-    review_adapter = ctx.get_agent("review")
+    review_adapter, resolved_role = ctx.resolve_role("reviewer")
     rr_payload, _ = await invoke_structured_with_self_heal(
         ctx=ctx,
-        adapter=review_adapter,
+        role="reviewer",
         step_key=step_key,
         stage="stage3",
         objective="Re-review fix diff against targeted findings",
-        prompt=build_rereview_prompt(f_yaml, fix_diff),
+        assembled=build_rereview_prompt(f_yaml, fix_diff, role=resolved_role),
         payload_model=ReReviewPayload,
         session_id=None,
+        trigger_reason="rereview",
+        resolved_pair=(review_adapter, resolved_role),
     )
     closed_map = {item.finding_id: item.closed for item in rr_payload.results}
     all_closed = True
@@ -268,17 +272,18 @@ async def _run_code_review_and_fix_loop(
     if cr_step and cr_step.status == "COMPLETED" and findings_path.is_file():
         findings_art = ctx.artifacts.read_yaml("verify", "findings.yaml", FindingsArtifact)
     else:
-        review_adapter = ctx.get_agent("review")
+        review_adapter, resolved_role = ctx.resolve_role("reviewer")
         diff_text = ctx.git.unified_diff(rules.base_commit_sha, "HEAD", ctx.integration_dir)
         payload, _ = await invoke_structured_with_self_heal(
             ctx=ctx,
-            adapter=review_adapter,
+            role="reviewer",
             step_key="S3-CR",
             stage="stage3",
             objective="Independent Code Review",
-            prompt=build_code_review_prompt(diff_text, spec_summary, rules.entry_mode),
+            assembled=build_code_review_prompt(diff_text, spec_summary, rules.entry_mode, role=resolved_role),
             payload_model=FindingsPayload,
             session_id=None,
+            resolved_pair=(review_adapter, resolved_role),
         )
         findings_art = FindingsArtifact(
             header=ArtifactHeader(
@@ -357,8 +362,13 @@ async def _apply_fix_in_worktree(
     step_key: str,
     findings: list[FindingItem],
     extra_context: str,
+    trigger_reason: str = "cr_fix",
 ) -> str:
-    adapter = ctx.get_agent("default")
+    try:
+        adapter, resolved_role = ctx.resolve_role("fixer")
+    except (RoleResolutionError, SkillLoadError, ValueError) as exc:
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     from_sha = ctx.git.get_head_sha(ctx.integration_dir)
     safe_id = step_key.replace(":", "-")
     branch, wt_dir = ctx.git.create_task_worktree(
@@ -368,22 +378,21 @@ async def _apply_fix_in_worktree(
         bootstrap=ctx.config.project.worktree_bootstrap,
     )
     f_yaml = yaml.safe_dump([f.model_dump(mode="json") for f in findings], sort_keys=False, allow_unicode=True)
-    delegation = TaskDelegation(
-        run_id=ctx.run.run_id,
-        cycle=ctx.run.current_cycle,
+    delegation = ctx.build_write_delegation(
+        resolved_role=resolved_role,
         step_key=step_key,
-        mode="workspace_write",
         objective="Fix blocking findings / production defects",
-        prompt=build_fix_finding_prompt(f_yaml, extra_context=extra_context),
+        assembled=build_fix_finding_prompt(f_yaml, extra_context=extra_context, role=resolved_role),
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
-        output_dir=wt_dir,
-        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
-        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
-        timeout_sec=ctx.config.guardrails.step_timeout_sec,
-        max_budget_usd=ctx.config.guardrails.max_budget_usd,
+        trigger_reason=trigger_reason,
     )
-    res = await ctx.runner.invoke(adapter, delegation)
+    try:
+        res = await ctx.runner.invoke(adapter, delegation)
+    except (ReadOnlyCapabilityError, AdapterCapabilityError) as exc:
+        ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     if res.record.exit_reason != ExitReason.SUCCEEDED:
         ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
         ctx.escalate(step_key, "ESCALATED_OTHER", f"{step_key} failed: {res.record.error_summary}")
@@ -430,7 +439,11 @@ async def _run_testgen_step(
     if existing and existing.status == "COMPLETED":
         return existing.commit_sha
 
-    adapter = ctx.get_agent("default")
+    try:
+        adapter, resolved_role = ctx.resolve_role("testgen")
+    except (RoleResolutionError, SkillLoadError, ValueError) as exc:
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     from_sha = ctx.git.get_head_sha(ctx.integration_dir)
     diff_text = ctx.git.unified_diff(rules.base_commit_sha, from_sha, ctx.integration_dir)
     branch, wt_dir = ctx.git.create_task_worktree(
@@ -439,29 +452,29 @@ async def _run_testgen_step(
         from_sha=from_sha,
         bootstrap=ctx.config.project.worktree_bootstrap,
     )
-    # TD §5.1 note: S3-TestGen always opens a fresh session in the new worktree with failure context
-    delegation = TaskDelegation(
-        run_id=ctx.run.run_id,
-        cycle=ctx.run.current_cycle,
+    delegation = ctx.build_write_delegation(
+        resolved_role=resolved_role,
         step_key=step_key,
-        mode="workspace_write",
         objective="Generate/update automated tests covering acceptance criteria and changed behavior",
-        prompt=build_testgen_prompt(
+        assembled=build_testgen_prompt(
             diff_text=diff_text,
             spec_summary=spec_summary,
             test_patterns=ctx.config.project.test_file_patterns,
             failure_context=failure_context,
+            role=resolved_role,
         ),
         workspace_path=wt_dir,
         workspace_commit_sha=from_sha,
-        output_dir=wt_dir,
-        read_only_dirs=[Path(p) for p in ctx.reference_paths.values()],
-        image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         session_id_to_resume=None,
-        timeout_sec=ctx.config.guardrails.step_timeout_sec,
-        max_budget_usd=ctx.config.guardrails.max_budget_usd,
+        attempt=round_num,
+        trigger_reason="initial" if round_num == 1 else "triage_fix",
     )
-    res = await ctx.runner.invoke(adapter, delegation)
+    try:
+        res = await ctx.runner.invoke(adapter, delegation)
+    except (ReadOnlyCapabilityError, AdapterCapabilityError) as exc:
+        ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
+        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
+        raise  # unreachable
     if res.record.exit_reason != ExitReason.SUCCEEDED:
         ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
         ctx.escalate(step_key, "ESCALATED_OTHER", f"{step_key} failed: {res.record.error_summary}")
@@ -582,18 +595,20 @@ async def _run_tests_and_triage_loop(
             return test_report
 
         # Run independent read-only S3-Triage[t]
-        review_adapter = ctx.get_agent("review")
+        review_adapter, resolved_role = ctx.resolve_role("reviewer")
         diff_text = ctx.git.unified_diff(rules.base_commit_sha, verified_sha, ctx.integration_dir)
         excerpt = test_report.redacted_excerpt + ("\nE2E:\n" + test_report.e2e_summary if test_report.e2e_status == "Failed" else "")
         triage, _ = await invoke_structured_with_self_heal(
             ctx=ctx,
-            adapter=review_adapter,
+            role="reviewer",
             step_key=f"S3-Triage:{t_round + 1}",
             stage="stage3",
             objective="Triage test failure root cause",
-            prompt=build_triage_prompt(excerpt, diff_text),
+            assembled=build_triage_prompt(excerpt, diff_text, role=resolved_role),
             payload_model=TriageResult,
             session_id=None,
+            trigger_reason="triage",
+            resolved_pair=(review_adapter, resolved_role),
         )
         ctx.upsert_step(f"S3-Triage:{t_round + 1}", "stage3", status="COMPLETED")
 
@@ -626,7 +641,9 @@ async def _run_tests_and_triage_loop(
                 ctx.check_cancel()
                 fix_step = f"S3-Fix:triage{t_round + 1}" if rr == 1 else f"S3-Fix:triage{t_round + 1}-r{rr}"
                 rr_step = f"S3-ReReview:triage{t_round + 1}" if rr == 1 else f"S3-ReReview:triage{t_round + 1}-r{rr}"
-                fix_sha = await _apply_fix_in_worktree(ctx, fix_step, triage_targets, extra_context=excerpt)
+                fix_sha = await _apply_fix_in_worktree(
+                    ctx, fix_step, triage_targets, extra_context=excerpt, trigger_reason="triage_fix"
+                )
                 for tf in triage_targets:
                     tf.status = "fixed"
                     tf.fixed_in_commit = fix_sha
@@ -820,24 +837,26 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
             blocking_reasons.append("E2E 测试失败")
 
         if rules.entry_mode != "verify":
-            review_adapter = ctx.get_agent("review")
+            audit_adapter, resolved_role = ctx.resolve_role("auditor")
             findings_summary = _format_compact_findings_for_audit(findings_art)
             test_evidence = _format_compact_test_evidence_for_audit(test_report)
             audit_draft, _ = await invoke_structured_with_self_heal(
                 ctx=ctx,
-                adapter=review_adapter,
+                role="auditor",
                 step_key="S3-Audit",
                 stage="stage3",
                 objective="Audit AC satisfaction against real test evidence",
-                prompt=build_audit_prompt(
+                assembled=build_audit_prompt(
                     required_acs=rules.required_acs,
                     optional_acs=rules.optional_acs,
                     spec_summary=spec_summary,
                     findings_yaml=findings_summary,
                     test_report_yaml=test_evidence,
+                    role=resolved_role,
                 ),
                 payload_model=AuditDraft,
                 session_id=None,
+                resolved_pair=(audit_adapter, resolved_role),
             )
             verdicts, ac_blocking, config_guidance = enforce_evidence_sufficiency(
                 audit_draft=audit_draft,

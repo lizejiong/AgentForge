@@ -126,6 +126,9 @@ class MockAgentAdapter(AgentAdapter):
             session_resume=True,
             stream_progress=True,
             cost_telemetry=True,
+            model_selection=True,
+            reasoning_effort=True,
+            mcp_scoping=True,
         )
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:

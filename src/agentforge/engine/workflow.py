@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
-from agentforge.config.loader import load_config
+from agentforge.config.loader import build_role_resolver, load_config
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
@@ -16,7 +16,7 @@ from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.reconciler import Reconciler
 from agentforge.kernel.store import EventLog, RunRecord, StateStore
-from agentforge.stages.prompts import CrossStageRollbackSignal, StageContext, StagePauseSignal
+from agentforge.stages.context import CrossStageRollbackSignal, StageContext, StagePauseSignal
 from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
 
@@ -41,6 +41,7 @@ class WorkflowEngine:
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.store = store
+        self._explicit_config = config
         self.config = config or load_config(self.repo_root)
         self.git = GitManager(self.repo_root)
         self.adapter_factory = adapter_factory
@@ -165,6 +166,22 @@ class WorkflowEngine:
                 self.git.ensure_worktree_bootstrap(integ_dir, self.config.project.worktree_bootstrap)
 
             meta = self.load_run_meta(run.run_slug)
+            project_agent_override = meta.get("project_agent_override")
+            role_resolver = build_role_resolver(
+                self.repo_root,
+                project_agent_override=project_agent_override if isinstance(project_agent_override, dict) else None,
+                config_override=self._explicit_config,
+            )
+            effective_config = role_resolver.config
+            # Persist immutable role_snapshot.json once per run for future eval/retro attribution
+            snap_path = self.run_state_dir(run.run_slug) / "role_snapshot.json"
+            if not snap_path.is_file():
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                snap_path.write_text(
+                    json.dumps(role_resolver.build_snapshot(load_skills=True), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+
             artifacts = ArtifactManager(integ_dir, run.run_slug)
             runner = InvocationRunner(
                 store=self.store,
@@ -173,13 +190,13 @@ class WorkflowEngine:
                 event_log=event_log,
                 run_lock=lock,
             )
-            cmd_runner = CommandRunner(timeout_sec=self.config.guardrails.command_timeout_sec)
+            cmd_runner = CommandRunner(timeout_sec=effective_config.guardrails.command_timeout_sec)
 
             ctx = StageContext(
                 run=run,
                 repo_root=self.repo_root,
                 integration_dir=integ_dir,
-                config=self.config,
+                config=effective_config,
                 store=self.store,
                 git=self.git,
                 artifacts=artifacts,
@@ -188,6 +205,7 @@ class WorkflowEngine:
                 event_log=event_log,
                 run_lock=lock,
                 adapter_factory=self.adapter_factory,
+                role_resolver=role_resolver,
                 skip_plan_approval=bool(meta.get("skip_plan_approval", False)),
                 requirement_text=str(meta.get("requirement_text", "")),
                 manual_spec_text=str(meta.get("manual_spec_text", "")),

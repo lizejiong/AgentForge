@@ -1,4 +1,4 @@
-"""Built-in OpenAI Codex CLI adapter (TD §3.5)."""
+"""Built-in OpenAI Codex CLI adapter (TD §3.5, TD-AF-002)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,49 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
+from agentforge.config.roles import ResolvedMcp
 from agentforge.kernel.command_runner import run_shell_command
+
+
+def _toml_str(val: str) -> str:
+    return json.dumps(val, ensure_ascii=False)
+
+
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return _toml_str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(item) for item in val) + "]"
+    if isinstance(val, dict):
+        items = [f"{_toml_str(str(k))} = {_toml_value(v)}" for k, v in val.items()]
+        return "{" + ", ".join(items) + "}"
+    return _toml_str(str(val))
+
+
+def _build_codex_mcp_override(mcps: list[ResolvedMcp]) -> str:
+    """Build exact TOML inline-table override for Codex `mcp_servers` (replaces global ~/.codex/config.toml)."""
+    if not mcps:
+        return "mcp_servers={}"
+    table: dict[str, Any] = {}
+    for mcp in mcps:
+        cfg = mcp.config
+        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
+        entry: dict[str, Any] = {}
+        if cfg.transport == "stdio":
+            entry["command"] = cfg.command
+            entry["args"] = list(cfg.args)
+            if env_map:
+                entry["env"] = env_map
+        else:
+            entry["url"] = cfg.url
+        if cfg.allowed_tools:
+            entry["enabled_tools"] = list(cfg.allowed_tools)
+        table[mcp.name] = entry
+    return f"mcp_servers={_toml_value(table)}"
 
 
 async def _probe_bundled_sandbox(binary: Path) -> str | None:
@@ -66,6 +108,9 @@ class CodexAdapter(AgentAdapter):
                 session_resume=False,
                 stream_progress=False,
                 cost_telemetry=False,
+                model_selection=False,
+                reasoning_effort=False,
+                mcp_scoping=False,
             )
 
         version = "unknown"
@@ -110,6 +155,8 @@ class CodexAdapter(AgentAdapter):
 
         read_only_ok = False
         structured_ok = False
+        model_ok = False
+        config_override_ok = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 resolved,
@@ -123,6 +170,8 @@ class CodexAdapter(AgentAdapter):
             help_text = out.decode("utf-8", errors="replace")
             read_only_ok = "--sandbox" in help_text
             structured_ok = "--output-schema" in help_text
+            model_ok = "--model" in help_text or "-m," in help_text
+            config_override_ok = "--config" in help_text or "-c," in help_text
         except Exception:
             pass
 
@@ -143,6 +192,9 @@ class CodexAdapter(AgentAdapter):
             session_resume=True,
             stream_progress=True,
             cost_telemetry=True,
+            model_selection=model_ok,
+            reasoning_effort=config_override_ok,
+            mcp_scoping=config_override_ok,
         )
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:
@@ -150,8 +202,6 @@ class CodexAdapter(AgentAdapter):
         out_file: Path | None = None
         schema_file: Path | None = None
 
-        # TD §3.5: `codex exec resume` does not support -o / --output-schema (or attaching new -i images).
-        # Downgrade to a fresh session whenever structured output or multimodal images must be attached.
         wants_resume = bool(delegation.session_id_to_resume)
         downgraded = False
         can_resume = wants_resume
@@ -164,9 +214,13 @@ class CodexAdapter(AgentAdapter):
 
         sandbox = "read-only" if delegation.mode == "read_only" else "workspace-write"
         args: list[str] = ["-a", "never"]
-        if delegation.mode == "read_only":
-            # Explicitly block global MCP servers from ~/.codex/config.toml; never pass --trust
-            args.extend(["-c", "mcp_servers={}"])
+        # Deny-by-default MCP isolation across BOTH read_only and workspace_write modes
+        args.extend(["-c", _build_codex_mcp_override(delegation.allowed_mcps)])
+
+        if delegation.model:
+            args.extend(["-m", delegation.model])
+        if delegation.reasoning_effort:
+            args.extend(["-c", f'model_reasoning_effort="{delegation.reasoning_effort}"'])
 
         args.extend(["exec", "-C", str(delegation.workspace_path), "--sandbox", sandbox, "--json"])
         if not (can_resume and delegation.session_id_to_resume):
@@ -211,7 +265,6 @@ class CodexAdapter(AgentAdapter):
 
         ev_type = str(obj.get("type") or "")
 
-        # First event: thread.started -> extract thread_id immediately as session_id
         if ev_type == "thread.started":
             return ParsedEvent(
                 event_type="thread.started",
@@ -219,7 +272,6 @@ class CodexAdapter(AgentAdapter):
                 progress_text="Codex thread started",
             )
 
-        # Item completed (agent_message)
         if ev_type == "item.completed":
             item = obj.get("item") or {}
             if item.get("type") == "agent_message":
@@ -232,7 +284,6 @@ class CodexAdapter(AgentAdapter):
                     )
             return None
 
-        # Turn completed -> accumulate token usage
         if ev_type == "turn.completed":
             usage_raw = obj.get("usage") or {}
             usage = UsageTelemetry(
@@ -246,7 +297,6 @@ class CodexAdapter(AgentAdapter):
                 is_final=True,
             )
 
-        # Error event
         if ev_type in ("error", "turn.failed"):
             err_msg = obj.get("message") or (obj.get("error") or {}).get("message") or str(obj)
             return ParsedEvent(
@@ -255,7 +305,6 @@ class CodexAdapter(AgentAdapter):
                 is_final=ev_type == "turn.failed",
             )
 
-        # Forward compatibility: silently ignore unknown event types
         return None
 
     def finalize_output(
@@ -263,7 +312,6 @@ class CodexAdapter(AgentAdapter):
         plan: AdapterPlan,
         events: list[ParsedEvent],
     ) -> tuple[dict[str, Any] | None, str, UsageTelemetry | None]:
-        # Aggregate token usage across all turn.completed events
         total_in = 0
         total_out = 0
         total_cost: float | None = None
@@ -282,7 +330,6 @@ class CodexAdapter(AgentAdapter):
                 if ev.usage.cost_usd is not None:
                     total_cost = (total_cost or 0.0) + ev.usage.cost_usd
 
-        # Prefer -o output file; fall back to last agent_message
         raw_text = last_agent_msg
         if plan.output_file is not None and plan.output_file.is_file():
             file_text = plan.output_file.read_text(encoding="utf-8", errors="replace").strip()

@@ -324,9 +324,17 @@ async def test_runner_marks_failed_when_final_event_is_error_despite_zero_exit(t
 
 
 def test_agy_replay_readonly_hook_cleanup_and_config(tmp_path: Path) -> None:
+    from agentforge.config.roles import RoleResolver
+    from agentforge.config.schema import AgentDefaultsConfig, AgentForgeConfig, RoleConfig
+
     assert isinstance(get_adapter("agy"), AgyAdapter)
-    cfg = AgentConfig(default_agent="agy", review_agent="agy")
-    assert cfg.effective_review_agent() == "agy"
+    cfg = AgentForgeConfig(
+        agent=AgentConfig(
+            defaults=AgentDefaultsConfig(cli="agy"),
+            roles={"reviewer": RoleConfig(cli="agy")},
+        )
+    )
+    assert RoleResolver(cfg).resolve("reviewer").cli == "agy"
 
     adapter = AgyAdapter()
     ws = tmp_path / "ro_ws"

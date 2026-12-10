@@ -1,9 +1,11 @@
 """Requirements, unified enterprise PRD plans, and evidence shared by CLI and console."""
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_serializer
+
+from agentforge.config.schema import AgentOverrideConfig
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
 RequirementID = Annotated[str, StringConstraints(pattern=r"^REQ-[A-Za-z0-9][A-Za-z0-9._-]*$")]
@@ -31,6 +33,14 @@ class BusinessProject(BaseModel):
     name: Text
     repositories: list[Repository] = Field(default_factory=list)
     integration_presets: list[IntegrationPreset] = Field(default_factory=list)
+    agent: AgentOverrideConfig | None = None
+
+    @field_serializer("agent")
+    def _serialize_agent(self, value: AgentOverrideConfig | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        d = value.to_merge_dict()
+        return d or None
 
 
 RequirementEntryMode = Literal["standard", "lite", "verify"]

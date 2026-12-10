@@ -14,6 +14,7 @@ import {
   type RequirementRequest,
 } from "../api/requirements";
 import { Drawer } from "../components/Drawer";
+import { RolesConfigDrawer } from "../components/RolesConfigDrawer";
 import { appendUniqueFiles, extractPastedImages } from "../components/ImageAttachmentBar";
 import {
   IconCheck,
@@ -33,7 +34,7 @@ import {
   type Tone,
 } from "../run/model";
 
-type PanelMode = "list" | "new" | "projects";
+type PanelMode = "list" | "new" | "projects" | "roles";
 type FilterKey = "all" | "active" | "waiting" | "completed";
 
 const shortStageLabel = {
@@ -1254,6 +1255,14 @@ export function RequirementsPage({
           <button
             type="button"
             className="secondary"
+            aria-expanded={mode === "roles"}
+            onClick={() => setMode(mode === "roles" ? "list" : "roles")}
+          >
+            岗位配置
+          </button>
+          <button
+            type="button"
+            className="secondary"
             aria-expanded={mode === "projects"}
             onClick={() => setMode(mode === "projects" ? "list" : "projects")}
           >
@@ -1278,6 +1287,17 @@ export function RequirementsPage({
         <p className="notice danger" role="alert">
           {error}
         </p>
+      )}
+
+      {mode === "roles" && (
+        <RolesConfigDrawer
+          projects={projects}
+          onSaved={async () => {
+            await reloadProjects();
+            setDoctorVersion((v) => v + 1);
+          }}
+          onClose={() => setMode("list")}
+        />
       )}
 
       {mode === "projects" && (
@@ -1515,6 +1535,56 @@ export function RequirementsPage({
                             </span>
                           ) : (
                             <span className="cap-no">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {doctor?.roles && doctor.roles.length > 0 && (
+              <div className="table-wrap" style={{ marginTop: 12 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>岗位</th>
+                      <th>CLI</th>
+                      <th>模型</th>
+                      <th>技能 / MCP</th>
+                      <th>来源</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {doctor.roles.map((r) => (
+                      <tr key={r.role_name}>
+                        <td>
+                          <strong className="mono">{r.role_name}</strong>
+                        </td>
+                        <td className="mono">{r.cli}</td>
+                        <td className="mono">
+                          {r.model ?? <span className="muted">默认</span>}
+                          {r.reasoning_effort ? ` (${r.reasoning_effort})` : ""}
+                        </td>
+                        <td>
+                          {r.skills.length > 0 ? r.skills.join(", ") : <span className="muted">—</span>}
+                          {r.mcps.length > 0 ? ` · MCP: ${r.mcps.join(", ")}` : ""}
+                        </td>
+                        <td>
+                          <span className="file-chip">{r.source}</span>
+                        </td>
+                        <td>
+                          {r.ready ? (
+                            <span className="badge good">
+                              <span className="badge-dot" aria-hidden="true" />
+                              就绪
+                            </span>
+                          ) : (
+                            <span className="badge danger" title={r.errors.join("; ")}>
+                              <span className="badge-dot" aria-hidden="true" />
+                              {r.errors[0] || "异常"}
+                            </span>
                           )}
                         </td>
                       </tr>

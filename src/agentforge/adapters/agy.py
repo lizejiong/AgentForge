@@ -1,4 +1,4 @@
-"""Built-in Google Antigravity CLI (`agy`) adapter."""
+"""Built-in Google Antigravity CLI (`agy`) adapter (TD-AF-002)."""
 
 from __future__ import annotations
 
@@ -19,27 +19,86 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
+from agentforge.config.roles import ResolvedMcp
 
 _READONLY_HOOK_KEY = "__agentforge_readonly_guard__"
-_READONLY_DENY_TOOL_MATCHER = (
+_READONLY_NON_MCP_DENY_MATCHER = (
     "write_file|edit_file|run_command|manage_task|schedule|"
-    "call_mcp_tool|mcp_.*|invoke_subagent|define_subagent|"
+    "invoke_subagent|define_subagent|"
     "send_message|manage_subagents|generate_image|browser_.*|ask_question"
 )
+_READONLY_DENY_TOOL_MATCHER = f"{_READONLY_NON_MCP_DENY_MATCHER}|call_mcp_tool|mcp_.*"
 
 
-def _install_readonly_hook(workspace_path: Path, work_tmp_dir: Path) -> Callable[[], None]:
+def _build_agy_mcp_settings(mcps: list[ResolvedMcp]) -> tuple[dict[str, Any], list[str]]:
+    servers: dict[str, Any] = {}
+    allows: list[str] = []
+    for mcp in mcps:
+        cfg = mcp.config
+        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
+        if cfg.transport == "stdio":
+            entry: dict[str, Any] = {"command": cfg.command, "args": list(cfg.args)}
+            if env_map:
+                entry["env"] = env_map
+        else:
+            entry = {"url": cfg.url}
+        servers[mcp.name] = entry
+        if cfg.allowed_tools:
+            for tool in cfg.allowed_tools:
+                allows.append(f"mcp({mcp.name}/{tool})")
+        else:
+            allows.append(f"mcp({mcp.name}/*)")
+    return servers, allows
+
+
+def _install_readonly_hook(
+    workspace_path: Path,
+    work_tmp_dir: Path,
+    allowed_mcps: list[ResolvedMcp] | None = None,
+) -> Callable[[], None]:
     """Inject a temporary PreToolUse deny hook into workspace `.agents/hooks.json`.
 
-    Returns a cleanup callback that unconditionally restores the prior file/directory state
-    before Layer-1 read-only git status verification runs.
+    When `allowed_mcps` is non-empty, write/command tools remain unconditionally denied while
+    MCP calls are filtered against the exact whitelisted read-only servers/tools.
     """
     hook_script = work_tmp_dir / "af_agy_readonly_deny.py"
-    hook_script.write_text(
-        "import json\n"
-        'print(json.dumps({"decision": "deny", "reason": "AgentForge read-only step blocks write, command, and MCP tools"}))\n',
-        encoding="utf-8",
-    )
+    if not allowed_mcps:
+        hook_script.write_text(
+            "import json\n"
+            'print(json.dumps({"decision": "deny", "reason": "AgentForge read-only step blocks write, command, and MCP tools"}))\n',
+            encoding="utf-8",
+        )
+        matcher = _READONLY_DENY_TOOL_MATCHER
+    else:
+        allowed_spec = {m.name: list(m.config.allowed_tools) for m in allowed_mcps}
+        hook_script.write_text(
+            "import json, sys\n"
+            f"ALLOWED = {json.dumps(allowed_spec, ensure_ascii=False)}\n"
+            "raw = sys.stdin.read()\n"
+            "try:\n"
+            "    payload = json.loads(raw) if raw.strip() else {}\n"
+            "except Exception:\n"
+            "    payload = {}\n"
+            "tool = str(payload.get('tool_name') or payload.get('tool') or '')\n"
+            "inp = payload.get('tool_input') or payload.get('input') or {}\n"
+            "if tool == 'call_mcp_tool' and isinstance(inp, dict):\n"
+            "    srv = str(inp.get('server') or inp.get('server_name') or '')\n"
+            "    tname = str(inp.get('tool') or inp.get('tool_name') or '')\n"
+            "    if srv in ALLOWED and (not ALLOWED[srv] or tname in ALLOWED[srv]):\n"
+            "        print(json.dumps({'decision': 'allow'}))\n"
+            "        sys.exit(0)\n"
+            "for srv, tools in ALLOWED.items():\n"
+            "    for prefix in (f'mcp__{srv}__', f'mcp_{srv}_'):\n"
+            "        if tool.startswith(prefix):\n"
+            "            tname = tool[len(prefix):]\n"
+            "            if not tools or tname in tools:\n"
+            "                print(json.dumps({'decision': 'allow'}))\n"
+            "                sys.exit(0)\n"
+            "print(json.dumps({'decision': 'deny', 'reason': 'AgentForge read-only step denies this tool'}))\n",
+            encoding="utf-8",
+        )
+        matcher = _READONLY_DENY_TOOL_MATCHER
+
     hook_cmd = shlex.join([sys.executable, str(hook_script)])
 
     agents_dir = workspace_path / ".agents"
@@ -60,7 +119,7 @@ def _install_readonly_hook(workspace_path: Path, work_tmp_dir: Path) -> Callable
         "enabled": True,
         "PreToolUse": [
             {
-                "matcher": _READONLY_DENY_TOOL_MATCHER,
+                "matcher": matcher,
                 "hooks": [
                     {
                         "type": "command",
@@ -110,60 +169,62 @@ class AgyAdapter(AgentAdapter):
                 session_resume=False,
                 stream_progress=False,
                 cost_telemetry=False,
+                model_selection=False,
+                reasoning_effort=False,
+                mcp_scoping=False,
             )
 
-        async def _get_version() -> str:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    resolved,
-                    "--version",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    close_fds=True,
-                )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
-                ver_txt = (out or err).decode("utf-8", errors="replace").strip()
-                if ver_txt:
-                    return ver_txt.splitlines()[0].strip()
-            except Exception:
-                pass
-            return "unknown"
+        version = "unknown"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                resolved,
+                "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                close_fds=True,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
+            ver_txt = (out or err).decode("utf-8", errors="replace").strip()
+            if ver_txt:
+                version = ver_txt.splitlines()[0].strip()
+        except Exception:
+            pass
 
-        async def _get_help_flags() -> tuple[bool, bool, bool, bool, bool]:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    resolved,
-                    "--help",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    close_fds=True,
-                )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
-                help_text = (out or err).decode("utf-8", errors="replace")
-                return (
-                    "--output-format" in help_text,
-                    "--input-format" in help_text,
-                    "--json-schema" in help_text,
-                    "--conversation" in help_text,
-                    "--settings" in help_text,
-                )
-            except Exception:
-                return (False, False, False, False, False)
+        authenticated = False
+        auth_detail = "not authenticated"
+        if os.environ.get("GEMINI_API_KEY") and self._uses_gemini_api_provider():
+            authenticated = True
+            auth_detail = "GEMINI_API_KEY present"
+        elif self._has_local_oauth_token():
+            authenticated = True
+            auth_detail = "agy OAuth token present"
+        else:
+            authenticated, auth_detail = await self._probe_auth(resolved)
 
-        async def _get_auth() -> tuple[bool, str]:
-            if os.environ.get("GEMINI_API_KEY") and self._uses_gemini_api_provider():
-                return True, "GEMINI_API_KEY present"
-            if self._has_local_oauth_token():
-                return True, "agy OAuth token present"
-            return await self._probe_auth(resolved)
-
-        version, (authenticated, auth_detail), (
-            stream_ok,
-            input_stream_ok,
-            structured_ok,
-            resume_ok,
-            settings_ok,
-        ) = await asyncio.gather(_get_version(), _get_auth(), _get_help_flags())
+        stream_ok = False
+        input_stream_ok = False
+        structured_ok = False
+        resume_ok = False
+        settings_ok = False
+        model_ok = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                resolved,
+                "--help",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                close_fds=True,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
+            help_text = (out or err).decode("utf-8", errors="replace")
+            stream_ok = "--output-format" in help_text
+            input_stream_ok = "--input-format" in help_text
+            structured_ok = "--json-schema" in help_text
+            resume_ok = "--conversation" in help_text
+            settings_ok = "--settings" in help_text
+            model_ok = "--model" in help_text
+        except Exception:
+            pass
 
         return CapabilityMatrix(
             cli_name=self.cli_name,
@@ -176,6 +237,9 @@ class AgyAdapter(AgentAdapter):
             session_resume=resume_ok,
             stream_progress=stream_ok,
             cost_telemetry=True,
+            model_selection=model_ok,
+            reasoning_effort=False,
+            mcp_scoping=settings_ok,
         )
 
     @staticmethod
@@ -198,15 +262,12 @@ class AgyAdapter(AgentAdapter):
         return isinstance(data, dict) and data.get("modelProvider") == "gemini"
 
     async def _probe_auth(self, resolved: str) -> tuple[bool, str]:
-        """Probe cached agy CLI credentials without starting an interactive session."""
-        # Prefer `agy usage --json` (v1.5.22+); fall back to `agy models` on older versions.
         probes: list[tuple[list[str], str]] = [
             ([resolved, "usage", "--json"], "agy usage ok"),
             ([resolved, "models"], "agy models ok"),
         ]
         last_detail = "unauthenticated"
         for idx, (cmd, ok_label) in enumerate(probes):
-            proc: asyncio.subprocess.Process | None = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -214,7 +275,7 @@ class AgyAdapter(AgentAdapter):
                     stderr=asyncio.subprocess.PIPE,
                     close_fds=True,
                 )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=15)
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
                 out_text = out.decode("utf-8", errors="replace").strip()
                 err_text = err.decode("utf-8", errors="replace").strip()
                 combined = f"{out_text}\n{err_text}".lower()
@@ -225,14 +286,9 @@ class AgyAdapter(AgentAdapter):
                 if idx == 0 and ("unknown command" in combined or "unrecognized" in combined):
                     continue
                 return False, last_detail
-            except TimeoutError:
-                if proc is not None and proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                return False, "auth status check timed out"
             except Exception as exc:
-                err_msg = str(exc) or type(exc).__name__
-                return False, f"auth status check failed: {err_msg}"
+                last_detail = f"auth status check failed: {exc}"
+                return False, last_detail
         return False, last_detail
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:
@@ -248,30 +304,45 @@ class AgyAdapter(AgentAdapter):
             "--disable-slash-commands",
         ]
 
+        if delegation.model:
+            args.extend(["--model", delegation.model])
+
+        mcp_servers: dict[str, Any] = {}
+        mcp_allows: list[str] = []
+        if delegation.allowed_mcps:
+            mcp_servers, mcp_allows = _build_agy_mcp_settings(delegation.allowed_mcps)
+
         if delegation.mode == "read_only":
             readonly_settings = work_tmp_dir / "agy_readonly_settings.json"
+            perms: dict[str, Any] = {
+                "deny": [
+                    "write_file(*)",
+                    "command(*)",
+                    "mcp(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                ]
+            }
+            settings_obj: dict[str, Any] = {
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "permissions": perms,
+            }
+            if mcp_servers:
+                perms["allow"] = mcp_allows
+                settings_obj["mcpServers"] = mcp_servers
             readonly_settings.write_text(
-                json.dumps(
-                    {
-                        "agentMode": "",
-                        "toolPermission": "request-review",
-                        "permissions": {
-                            "deny": [
-                                "write_file(*)",
-                                "command(*)",
-                                "mcp(*)",
-                                "execute_url(*)",
-                                "download_url(*)",
-                            ]
-                        },
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(settings_obj, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             args.extend(["--settings", str(readonly_settings), "--mode", "plan"])
-            cleanup_callbacks.append(_install_readonly_hook(delegation.workspace_path, work_tmp_dir))
+            cleanup_callbacks.append(
+                _install_readonly_hook(
+                    delegation.workspace_path,
+                    work_tmp_dir,
+                    allowed_mcps=delegation.allowed_mcps,
+                )
+            )
             if delegation.output_schema is not None:
                 schema_file = work_tmp_dir / "output_schema.json"
                 schema_file.write_text(
@@ -281,8 +352,13 @@ class AgyAdapter(AgentAdapter):
                 args.extend(["--json-schema", str(schema_file)])
         else:
             write_settings = work_tmp_dir / "agy_write_settings.json"
+            write_perms: dict[str, Any] = {"deny": ["mcp(*)"]}
+            write_obj: dict[str, Any] = {"permissions": write_perms}
+            if mcp_servers:
+                write_perms["allow"] = mcp_allows
+                write_obj["mcpServers"] = mcp_servers
             write_settings.write_text(
-                json.dumps({"permissions": {"deny": ["mcp(*)"]}}, ensure_ascii=False, indent=2),
+                json.dumps(write_obj, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             args.extend(["--settings", str(write_settings), "--dangerously-skip-permissions"])
@@ -310,7 +386,6 @@ class AgyAdapter(AgentAdapter):
             program=self.binary,
             args=args,
             stdin_text=stdin_payload,
-            env_extra={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
             schema_file=schema_file,
             session_resumed=resumed,
             cleanup_callbacks=cleanup_callbacks,
@@ -327,7 +402,6 @@ class AgyAdapter(AgentAdapter):
 
         ev_name = str(obj.get("event") or "")
 
-        # First event: init -> capture conversation_id immediately as session_id
         if ev_name == "init":
             init_payload = obj.get("init") or {}
             conv_id = obj.get("conversation_id") or (
@@ -339,7 +413,6 @@ class AgyAdapter(AgentAdapter):
                 progress_text="Antigravity session initialized",
             )
 
-        # Incremental progress updates (agent_response text deltas and tool calls)
         if ev_name == "step_update":
             su = obj.get("step_update") or {}
             if not isinstance(su, dict):
@@ -366,7 +439,6 @@ class AgyAdapter(AgentAdapter):
                     )
             return None
 
-        # Terminal result event
         if ev_name == "result":
             res = obj.get("result") or {}
             if not isinstance(res, dict):
@@ -418,5 +490,4 @@ class AgyAdapter(AgentAdapter):
                 error_text=error_text,
             )
 
-        # Forward compatibility: ignore unknown event types silently
         return None

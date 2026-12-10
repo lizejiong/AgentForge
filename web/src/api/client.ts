@@ -10,6 +10,101 @@ export interface CapabilityMatrix {
   session_resume: boolean;
   stream_progress: boolean;
   cost_telemetry: boolean;
+  model_selection?: boolean;
+  reasoning_effort?: boolean;
+  mcp_scoping?: boolean;
+}
+
+export type RoleName =
+  | "analyst"
+  | "planner"
+  | "coder"
+  | "fixer"
+  | "testgen"
+  | "reviewer"
+  | "auditor";
+
+export type AgentName = "claude-code" | "codex" | "agy";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+
+export interface RoleConfigItem {
+  cli?: AgentName | null;
+  model?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  prompt?: string | null;
+  prompt_file?: string | null;
+  rules?: string[];
+  skills?: string[];
+  inherit_skills?: boolean;
+  mcps?: string[];
+  timeout_sec?: number | null;
+  max_budget_usd?: number | null;
+}
+
+export interface McpServerConfigItem {
+  access: "read_only" | "write";
+  transport: "stdio" | "http";
+  command?: string | null;
+  args?: string[];
+  url?: string | null;
+  env_passthrough?: string[];
+  allowed_tools?: string[];
+}
+
+export interface AgentConfig {
+  defaults: {
+    cli: AgentName;
+    model?: string | null;
+    reasoning_effort?: ReasoningEffort | null;
+    skills: string[];
+  };
+  roles: Partial<Record<RoleName, RoleConfigItem>>;
+  skills?: {
+    paths: string[];
+    max_chars_per_skill: number;
+    max_total_chars: number;
+  };
+  mcps?: Record<string, McpServerConfigItem>;
+}
+
+export interface AgentOverrideConfig {
+  defaults?: {
+    cli?: AgentName | null;
+    model?: string | null;
+    reasoning_effort?: ReasoningEffort | null;
+    skills?: string[] | null;
+  };
+  roles?: Partial<Record<RoleName, RoleConfigItem>>;
+  mcps?: Record<string, McpServerConfigItem>;
+}
+
+export interface RoleDiagnostic {
+  role_name: RoleName;
+  cli: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  prompt?: string | null;
+  rules: string[];
+  skills: string[];
+  mcps: string[];
+  source: "builtin" | "global" | "project" | "repo";
+  field_sources: Record<string, string>;
+  ready: boolean;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface AvailableSkill {
+  name: string;
+  scope: string;
+  description: string;
+}
+
+export interface GlobalRolesResponse {
+  agent: AgentConfig;
+  roles: RoleDiagnostic[];
+  available_skills: AvailableSkill[];
+  adapters?: CapabilityMatrix[];
 }
 
 export interface DoctorSnapshot {
@@ -20,6 +115,7 @@ export interface DoctorSnapshot {
   orig_branch: string | null;
   head_sha: string | null;
   adapters: CapabilityMatrix[];
+  roles?: RoleDiagnostic[];
 }
 
 export interface StepState {
@@ -38,8 +134,16 @@ export interface InvocationRecord {
   invocation_id: string;
   step_key: string;
   task_id: string | null;
+  role_name?: string;
+  prompt_id?: string | null;
+  attempt?: number;
+  trigger_reason?: string;
   cli_name: string;
   cli_version: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  skills_used?: string[];
+  mcps_used?: string[];
   mode: string;
   exit_reason: string;
   exit_code: number | null;
@@ -48,6 +152,14 @@ export interface InvocationRecord {
   output_tokens: number | null;
   cost_usd: number | null;
   error_summary: string | null;
+}
+
+export interface CostBreakdown {
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  invocation_count: number;
 }
 
 export interface RunSnapshot {
@@ -88,6 +200,8 @@ export interface RunSnapshot {
     total_output_tokens: number;
     total_cost_usd: number;
     invocation_count: number;
+    by_role?: Record<string, CostBreakdown>;
+    by_model?: Record<string, CostBreakdown>;
   };
   report_valid: boolean | null;
   report_validity_detail: string | null;
@@ -213,6 +327,13 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getDoctor: (signal?: AbortSignal) => apiFetch<DoctorSnapshot>("/api/doctor", { signal }),
+  getGlobalRoles: (signal?: AbortSignal) =>
+    apiFetch<GlobalRolesResponse>("/api/config/roles", { signal }),
+  putGlobalRoles: (agent: AgentConfig) =>
+    apiFetch<GlobalRolesResponse>("/api/config/roles", {
+      method: "PUT",
+      body: JSON.stringify(agent),
+    }),
   listRuns: (signal?: AbortSignal) => apiFetch<{ runs: RunSnapshot[] }>("/api/runs", { signal }),
   getRun: (runId: string, signal?: AbortSignal) =>
     apiFetch<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, { signal }),

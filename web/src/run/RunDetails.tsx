@@ -174,13 +174,27 @@ export function InvocationsView({ run, tasks }: { run: RunSnapshot; tasks: TaskD
         )}
       </div>
 
+      {run.cost.by_role && Object.keys(run.cost.by_role).length > 0 && (
+        <div className="details-summary-strip" style={{ marginTop: 10 }}>
+          {Object.entries(run.cost.by_role).map(([roleName, breakdown]) => (
+            <div className="metric-card" key={roleName}>
+              <span>岗位 · {roleName}</span>
+              <strong>
+                {breakdown.invocation_count} 次 · {formatDuration(breakdown.duration_ms)}
+              </strong>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="table-wrap" style={{ marginTop: 0 }}>
         <table>
           <thead>
             <tr>
               <th>步骤</th>
-              <th>Agent</th>
-              <th>权限</th>
+              <th>岗位</th>
+              <th>CLI / 模型</th>
+              <th>权限 / 技能</th>
               <th>退出状态</th>
               <th>耗时</th>
             </tr>
@@ -193,11 +207,25 @@ export function InvocationsView({ run, tasks }: { run: RunSnapshot; tasks: TaskD
                 <tr key={call.invocation_id}>
                   <td>
                     <strong>{stepName(call.step_key, tasks)}</strong>
-                    <small className="block muted mono">{call.invocation_id}</small>
+                    <small className="block muted mono">
+                      {call.invocation_id}
+                      {call.trigger_reason && call.trigger_reason !== "initial"
+                        ? ` · ${call.trigger_reason}`
+                        : ""}
+                    </small>
                   </td>
-                  <td className="mono">{call.cli_name}</td>
+                  <td>
+                    <span className="file-chip">{call.role_name ?? "coder"}</span>
+                  </td>
+                  <td className="mono">
+                    {call.cli_name}
+                    {call.model ? <small className="block muted">{call.model}</small> : null}
+                  </td>
                   <td>
                     <span className="file-chip">{call.mode}</span>
+                    {call.skills_used && call.skills_used.length > 0 && (
+                      <small className="block muted">Skills: {call.skills_used.join(", ")}</small>
+                    )}
                   </td>
                   <td>
                     <span className={`badge ${ok ? "good" : "warning"}`}>

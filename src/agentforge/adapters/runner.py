@@ -1,4 +1,4 @@
-"""Common InvocationRunner: process groups, close_fds, chunked frame reader (no 64KB limit), cooperative cancel, redaction, InvocationRecord."""
+"""Common InvocationRunner: process groups, chunked frame reader, guards, redaction, InvocationRecord."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Callable
 
 from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import (
+    AdapterCapabilityError,
     AgentAdapter,
     CapabilityMatrix,
     ExitReason,
@@ -47,10 +48,7 @@ async def read_stream_chunked_lines(
     on_line: Callable[[str], None],
     chunk_size: int = 65536,
 ) -> None:
-    """Read an asyncio StreamReader in 64KB chunks and split manually on '\\n'.
-
-    Avoids asyncio.StreamReader.readline() 64KB LimitOverrunError on large JSON frames (TD §3.2).
-    """
+    """Read an asyncio StreamReader in 64KB chunks and split manually on '\\n'."""
     buf = bytearray()
     while True:
         chunk = await stream.read(chunk_size)
@@ -69,7 +67,7 @@ async def read_stream_chunked_lines(
 
 
 class InvocationRunner:
-    """Executes an AgentAdapter plan with process group isolation, chunked streaming, cooperative cancel, and telemetry."""
+    """Executes an AgentAdapter plan with process group isolation, capability guards, streaming, and telemetry."""
 
     def __init__(
         self,
@@ -101,12 +99,44 @@ class InvocationRunner:
 
         if caps.sandbox_error:
             raise ReadOnlyCapabilityError(caps.sandbox_error)
-        # TD §3.1: Pre-flight read-only check — NEVER silently downgrade to read-write!
+
+        # Guard 1: Read-only CLI enforcement
         if delegation.mode == "read_only" and not caps.read_only_enforced:
             raise ReadOnlyCapabilityError(
                 f"Adapter '{adapter.cli_name}' (version {caps.cli_version}) cannot enforce read-only mode "
                 f"(installed={caps.installed}, read_only_enforced={caps.read_only_enforced}). "
                 "Blocking step instead of silently downgrading to read-write."
+            )
+
+        # Guard 2: Read-only MCP access double-check
+        if delegation.mode == "read_only":
+            write_mcps = [m.name for m in delegation.allowed_mcps if m.config.access != "read_only"]
+            if write_mcps:
+                raise ReadOnlyCapabilityError(
+                    f"Read-only step '{delegation.step_key}' (role '{delegation.role_name}') cannot mount "
+                    f"write-capable MCP server(s): {', '.join(write_mcps)}."
+                )
+
+        # Guard 3: Model selection capability check
+        if delegation.model is not None and not caps.model_selection:
+            raise AdapterCapabilityError(
+                f"Adapter '{adapter.cli_name}' (version {caps.cli_version}) does not support explicit "
+                f"model selection ('{delegation.model}') for role '{delegation.role_name}'."
+            )
+
+        # Guard 4: Reasoning effort capability check
+        if delegation.reasoning_effort is not None and not caps.reasoning_effort:
+            raise AdapterCapabilityError(
+                f"Adapter '{adapter.cli_name}' (version {caps.cli_version}) does not support "
+                f"reasoning_effort='{delegation.reasoning_effort}' for role '{delegation.role_name}'."
+            )
+
+        # Guard 5: Scoped MCP isolation capability check
+        if delegation.allowed_mcps and not caps.mcp_scoping:
+            mcp_names = ", ".join(m.name for m in delegation.allowed_mcps)
+            raise AdapterCapabilityError(
+                f"Adapter '{adapter.cli_name}' (version {caps.cli_version}) does not support isolated "
+                f"per-invocation MCP scoping for server(s): {mcp_names}."
             )
 
         inv_id = new_id("inv")
@@ -120,6 +150,7 @@ class InvocationRunner:
         stderr_lines: list[str] = []
         captured_session_id: str | None = delegation.session_id_to_resume
         session_persisted = False
+        mcps_used = [m.name for m in delegation.allowed_mcps]
 
         with tempfile.TemporaryDirectory(prefix=f"af_inv_{inv_id}_") as tmp_dir_str, ExitStack() as stack:
             tmp_dir = Path(tmp_dir_str)
@@ -131,7 +162,15 @@ class InvocationRunner:
                     "invocation.started",
                     payload={
                         "invocation_id": inv_id,
+                        "role_name": delegation.role_name,
+                        "prompt_id": delegation.prompt_id,
+                        "attempt": delegation.attempt,
+                        "trigger_reason": delegation.trigger_reason,
                         "cli_name": adapter.cli_name,
+                        "model": delegation.model,
+                        "reasoning_effort": delegation.reasoning_effort,
+                        "skills_used": list(delegation.skills_used),
+                        "mcps_used": mcps_used,
                         "mode": delegation.mode,
                         "session_resumed": plan.session_resumed,
                         "downgraded_new_session": plan.downgraded_new_session,
@@ -142,7 +181,6 @@ class InvocationRunner:
             env = os.environ.copy()
             env.update(plan.env_extra)
 
-            # Strict no-shell exec, isolated process group, close_fds=True so RunLock FD is never inherited!
             proc = await asyncio.create_subprocess_exec(
                 plan.program,
                 *plan.args,
@@ -167,7 +205,6 @@ class InvocationRunner:
                     )
                 )
 
-            # Feed prompt via stdin and close stdin
             if proc.stdin is not None:
                 try:
                     proc.stdin.write(plan.stdin_text.encode("utf-8"))
@@ -254,7 +291,6 @@ class InvocationRunner:
                     pass
                 log_fp.close()
 
-                # Unregister PGID only if cleanly exited & worktree unoccupied
                 if self.run_lock is not None and cleanup_confirmed:
                     self.run_lock.unregister_pgid(pgid)
 
@@ -289,8 +325,16 @@ class InvocationRunner:
                 cycle=delegation.cycle,
                 step_key=delegation.step_key,
                 task_id=delegation.task_id,
+                role_name=delegation.role_name,
+                prompt_id=delegation.prompt_id,
+                attempt=delegation.attempt,
+                trigger_reason=delegation.trigger_reason,
                 cli_name=adapter.cli_name,
                 cli_version=caps.cli_version,
+                model=delegation.model,
+                reasoning_effort=delegation.reasoning_effort,
+                skills_used=list(delegation.skills_used),
+                mcps_used=mcps_used,
                 mode=delegation.mode,
                 workspace_commit_sha=delegation.workspace_commit_sha,
                 session_id=captured_session_id,
@@ -310,6 +354,15 @@ class InvocationRunner:
                     "invocation.finished",
                     payload={
                         "invocation_id": inv_id,
+                        "role_name": delegation.role_name,
+                        "prompt_id": delegation.prompt_id,
+                        "attempt": delegation.attempt,
+                        "trigger_reason": delegation.trigger_reason,
+                        "cli_name": adapter.cli_name,
+                        "model": delegation.model,
+                        "reasoning_effort": delegation.reasoning_effort,
+                        "skills_used": list(delegation.skills_used),
+                        "mcps_used": mcps_used,
                         "exit_reason": exit_reason.value,
                         "exit_code": exit_code,
                         "duration_ms": duration_ms,

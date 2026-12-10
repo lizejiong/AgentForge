@@ -42,6 +42,7 @@ class FrozenRunSpec:
     optional_acs: list[str] = field(default_factory=list)
     reference_paths: dict[str, str] = field(default_factory=dict)
     image_paths: list[str] = field(default_factory=list)
+    project_agent_override: dict[str, Any] | None = None
 
 
 class ClarifyAnswer(BaseModel):
@@ -69,12 +70,22 @@ class LockStatusDTO(BaseModel):
     heartbeat_age_sec: float | None = None
 
 
+class CostBreakdownDTO(BaseModel):
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    invocation_count: int = 0
+
+
 class CostSummaryDTO(BaseModel):
     total_duration_ms: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_cost_usd: float = 0.0
     invocation_count: int = 0
+    by_role: dict[str, CostBreakdownDTO] = Field(default_factory=dict)
+    by_model: dict[str, CostBreakdownDTO] = Field(default_factory=dict)
 
 
 class RunSnapshot(BaseModel):
@@ -110,6 +121,22 @@ class RunSnapshot(BaseModel):
     artifacts_list: list[str] = Field(default_factory=list)
 
 
+class RoleDiagnosticDTO(BaseModel):
+    role_name: str
+    cli: str
+    model: str | None = None
+    reasoning_effort: str | None = None
+    prompt: str | None = None
+    rules: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    mcps: list[str] = Field(default_factory=list)
+    source: str = "builtin"
+    field_sources: dict[str, str] = Field(default_factory=dict)
+    ready: bool = True
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
 class DoctorSnapshot(BaseModel):
     project_id: str
     project_name: str
@@ -118,6 +145,7 @@ class DoctorSnapshot(BaseModel):
     orig_branch: str | None = None
     head_sha: str | None = None
     adapters: list[CapabilityMatrix] = Field(default_factory=list)
+    roles: list[RoleDiagnosticDTO] = Field(default_factory=list)
 
 
 class DiffSnapshot(BaseModel):

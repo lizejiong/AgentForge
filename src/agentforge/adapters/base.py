@@ -1,4 +1,4 @@
-"""Base abstractions for external Coding Agent adapters (TD §3.1 - §3.2)."""
+"""Base abstractions for external Coding Agent adapters (TD §3.1 - §3.2, TD-AF-002)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,15 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from agentforge.config.roles import ResolvedMcp
+
 
 class ReadOnlyCapabilityError(RuntimeError):
-    """Raised when a read-only step cannot enforce read-only permissions on the target CLI."""
+    """Raised when a read-only step cannot enforce read-only permissions or receives write MCPs."""
+
+
+class AdapterCapabilityError(RuntimeError):
+    """Raised when a requested model or MCP scoping capability is unsupported by the target CLI."""
 
 
 class ExitReason(str, Enum):
@@ -34,6 +40,9 @@ class CapabilityMatrix(BaseModel):
     session_resume: bool
     stream_progress: bool
     cost_telemetry: bool
+    model_selection: bool = False
+    reasoning_effort: bool = False
+    mcp_scoping: bool = False
 
 
 class UsageTelemetry(BaseModel):
@@ -48,8 +57,16 @@ class InvocationRecord(BaseModel):
     cycle: int
     step_key: str
     task_id: str | None = None
+    role_name: str = "coder"
+    prompt_id: str | None = None
+    attempt: int = 1
+    trigger_reason: str = "initial"
     cli_name: str
     cli_version: str
+    model: str | None = None
+    reasoning_effort: str | None = None
+    skills_used: list[str] = Field(default_factory=list)
+    mcps_used: list[str] = Field(default_factory=list)
     mode: Literal["read_only", "workspace_write"]
     workspace_commit_sha: str
     session_id: str | None = None
@@ -75,6 +92,14 @@ class TaskDelegation:
     workspace_commit_sha: str
     output_dir: Path
     task_id: str | None = None
+    role_name: str = "coder"
+    prompt_id: str | None = None
+    attempt: int = 1
+    trigger_reason: str = "initial"
+    model: str | None = None
+    reasoning_effort: str | None = None
+    skills_used: list[str] = field(default_factory=list)
+    allowed_mcps: list[ResolvedMcp] = field(default_factory=list)
     context_files: list[str] = field(default_factory=list)
     read_only_dirs: list[Path] = field(default_factory=list)
     image_paths: list[Path] = field(default_factory=list)

@@ -37,6 +37,8 @@ def render_doctor(snap: DoctorSnapshot) -> None:
     table.add_column("会话续聊")
     table.add_column("实时进度")
     table.add_column("用量统计")
+    table.add_column("选模型")
+    table.add_column("MCP隔离")
 
     def _yn(val: bool) -> str:
         return "[green]支持[/green]" if val else "[red]不支持[/red]"
@@ -52,8 +54,39 @@ def render_doctor(snap: DoctorSnapshot) -> None:
             _yn(a.session_resume),
             _yn(a.stream_progress),
             _yn(a.cost_telemetry),
+            _yn(a.model_selection),
+            _yn(a.mcp_scoping),
         )
     console.print(table)
+
+    if snap.roles:
+        rtbl = Table(title="岗位路由与预检（7 Roles）")
+        rtbl.add_column("岗位")
+        rtbl.add_column("CLI")
+        rtbl.add_column("模型")
+        rtbl.add_column("推理")
+        rtbl.add_column("技能包")
+        rtbl.add_column("MCP")
+        rtbl.add_column("来源")
+        rtbl.add_column("状态")
+        for r in snap.roles:
+            if r.ready:
+                status_txt = "[green]就绪[/green]"
+                if r.warnings:
+                    status_txt += f" [yellow]({r.warnings[0]})[/yellow]"
+            else:
+                status_txt = f"[red]异常[/red] ({'; '.join(r.errors[:2])})"
+            rtbl.add_row(
+                r.role_name,
+                r.cli,
+                r.model or "(默认)",
+                r.reasoning_effort or "-",
+                ", ".join(r.skills) or "-",
+                ", ".join(r.mcps) or "-",
+                r.source,
+                status_txt,
+            )
+        console.print(rtbl)
 
 
 def render_run_status(snap: RunSnapshot) -> None:
@@ -129,21 +162,45 @@ def render_cost(snap: RunSnapshot) -> None:
             title=f"调用耗时与费用统计 — {snap.run_slug}",
         )
     )
+    if c.by_role:
+        rtbl = Table(title="按岗位成本与耗时分布")
+        rtbl.add_column("岗位")
+        rtbl.add_column("调用次数")
+        rtbl.add_column("累计耗时(ms)")
+        rtbl.add_column("输入 Token")
+        rtbl.add_column("输出 Token")
+        rtbl.add_column("费用($)")
+        for role_name, b in c.by_role.items():
+            rtbl.add_row(
+                role_name,
+                str(b.invocation_count),
+                str(b.duration_ms),
+                str(b.input_tokens),
+                str(b.output_tokens),
+                f"{b.cost_usd:.4f}",
+            )
+        console.print(rtbl)
+
     if snap.invocations:
         tbl = Table(title="调用记录（InvocationRecord — 与门禁验收结果分离展示）")
         tbl.add_column("调用 ID")
         tbl.add_column("步骤")
-        tbl.add_column("CLI")
+        tbl.add_column("岗位")
+        tbl.add_column("CLI / 模型")
+        tbl.add_column("触发原因")
         tbl.add_column("模式")
         tbl.add_column("进程退出原因")
         tbl.add_column("耗时(ms)")
         tbl.add_column("费用($)")
         for inv in snap.invocations:
             cost_s = f"{inv['cost_usd']:.4f}" if inv.get("cost_usd") is not None else "-"
+            cli_model = f"{inv['cli_name']}/{inv['model']}" if inv.get("model") else inv["cli_name"]
             tbl.add_row(
                 inv["invocation_id"],
                 inv["step_key"],
-                inv["cli_name"],
+                str(inv.get("role_name") or "-"),
+                cli_model,
+                str(inv.get("trigger_reason") or "initial"),
                 inv["mode"],
                 inv["exit_reason"],
                 str(inv["duration_ms"]),

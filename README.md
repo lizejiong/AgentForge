@@ -166,8 +166,32 @@ af requirement test <requirement-id> AC-FLOW
 schema_version: "0.1"
 
 agent:
-  default_agent: claude-code   # claude-code | codex | agy
-  review_agent: codex          # 可选：用于 TD 验证、Code Review、复审、分诊与审计；不填则复用 default_agent 的独立会话
+  # 统一全局默认（可在 ~/.agentforge/org-config.yaml 配置，所有项目/仓库默认继承；此处仅写本仓特例）
+  defaults:
+    cli: claude-code           # claude-code | codex | agy
+    model: claude-sonnet-4-6   # 可选：不填则使用 CLI 默认模型
+    reasoning_effort: null     # 可选：low | medium | high | xhigh
+    skills: []                 # 所有岗位共享的协议层技能包名称
+
+  # 7 个标准岗位可独立选 CLI、模型、推理深度、补充 prompt/rules、Skills 与受控 MCP（未填项自动继承 defaults）
+  roles:
+    analyst:                   # 多仓需求分析 / PRD
+      model: claude-opus-4-6
+    planner:                   # 轻量澄清 / Task DAG 规划
+      model: claude-opus-4-6
+    coder: {}                  # 业务编码 / 返工
+    fixer:                     # CR 修复 / 冲突解决
+      model: claude-haiku-4-5
+    testgen:                   # 补齐自动化测试
+      model: claude-haiku-4-5
+    reviewer:                  # 独立 Code Review / 复审 / 分诊（可异构 CLI 交叉审查）
+      cli: codex
+      model: gpt-5.4
+      reasoning_effort: high
+    auditor:                   # 最终实证准出审计
+      cli: codex
+      model: gpt-5.4
+      reasoning_effort: high
 
 guardrails:
   hitl_mode: standard          # standard | auto

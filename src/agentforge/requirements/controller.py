@@ -16,7 +16,12 @@ from pydantic import BaseModel
 
 from agentforge.adapters.base import ExitReason, TaskDelegation
 from agentforge.adapters.runner import InvocationRunner
-from agentforge.config.loader import inspect_repo_commands, load_config, resolve_org_config_path
+from agentforge.config.loader import (
+    build_role_resolver,
+    inspect_repo_commands,
+    load_config,
+    resolve_org_config_path,
+)
 from agentforge.contracts.base import to_strict_json_schema
 from agentforge.control.controller import WorkflowController
 from agentforge.control.models import FrozenRunSpec, RunRequest
@@ -26,6 +31,13 @@ from agentforge.kernel.git_manager import GitError, GitManager
 from agentforge.kernel.lock import RunLockBusyError
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import EventLog, SqliteStateStore, new_id, utc_now_iso
+from agentforge.prompts.analyst import (
+    build_impact_selection_prompt,
+    build_repair_dependencies_prompt,
+    build_repair_plan_prompt,
+    build_requirement_plan_prompt,
+)
+from agentforge.prompts.assembler import AssembledPrompt
 from agentforge.requirements.models import (
     AcceptanceItem,
     BusinessProject,
@@ -441,8 +453,24 @@ class RequirementController:
         pending_bytes = {src.source_id: data for src, data in pending_sources}
 
         repositories = self._frozen_repositories(record)
-        config = load_config(repositories[record.candidates[0].repo_id].path)
-        adapter = self.workflow.adapter_factory(config.agent.default_agent)
+        project_override = self._project_agent_override(record.project_id)
+        analysis_repo_root = (
+            repositories[record.candidates[0].repo_id].path
+            if len(record.candidates) == 1
+            else None
+        )
+        role_resolver = build_role_resolver(
+            analysis_repo_root,
+            project_agent_override=project_override,
+        )
+        resolved_role = role_resolver.resolve("analyst")
+        adapter = self.workflow.adapter_factory(resolved_role.cli)
+        analysis_snap_path = self.store.root / "analysis" / "runs" / requirement_id / "role_snapshot.json"
+        analysis_snap_path.parent.mkdir(parents=True, exist_ok=True)
+        analysis_snap_path.write_text(
+            json.dumps(role_resolver.build_snapshot(load_skills=True), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         plan_store = SqliteStateStore(self.store.db_path)
         event_log = self._event_log(requirement_id)
         is_revision = bool((feedback.strip() or added_image_names) and record.plan is not None)
@@ -514,7 +542,13 @@ class RequirementController:
                     else ""
                 )
 
-                async def invoke(step: str, prompt: str, schema: type[BaseModel]):
+                async def invoke(
+                    step: str,
+                    assembled: AssembledPrompt,
+                    schema: type[BaseModel],
+                    *,
+                    trigger_reason: str = "initial",
+                ):
                     result = await runner.invoke(
                         adapter,
                         TaskDelegation(
@@ -523,14 +557,22 @@ class RequirementController:
                             step_key=step,
                             mode="read_only",
                             objective=step,
-                            prompt=prompt,
+                            prompt=assembled.render(),
                             workspace_path=workspace,
                             workspace_commit_sha=record.candidates[0].base_commit_sha,
                             output_dir=workspace,
+                            role_name=resolved_role.role_name,
+                            prompt_id=assembled.prompt_id,
+                            trigger_reason=trigger_reason,
+                            model=resolved_role.model,
+                            reasoning_effort=resolved_role.reasoning_effort,
+                            skills_used=[s.name for s in resolved_role.skills],
+                            allowed_mcps=list(resolved_role.mcps),
+                            read_only_dirs=resolved_role.read_only_skill_dirs,
                             image_paths=image_paths,
                             output_schema=to_strict_json_schema(schema),
-                            timeout_sec=config.guardrails.step_timeout_sec,
-                            max_budget_usd=config.guardrails.max_budget_usd,
+                            timeout_sec=resolved_role.timeout_sec,
+                            max_budget_usd=resolved_role.max_budget_usd,
                         ),
                     )
                     if (
@@ -549,9 +591,7 @@ class RequirementController:
                     if any(repo.role == "suggest" for repo in record.candidates):
                         selection = await invoke(
                             "R-Impact",
-                            "阅读 sources/ 下的需求资料（含附图）和 repositories.json 中的仓库画像。"
-                            f"{image_hint}"
-                            "选出需要进一步查阅代码的候选仓库，只返回列表里的 repo_id。",
+                            build_impact_selection_prompt(image_hint, role=resolved_role),
                             CandidateSelection,
                         )
                         candidate_ids = {repo.repo_id for repo in record.candidates}
@@ -597,42 +637,23 @@ class RequirementController:
                     )
 
                 single_repo = len(shortlist) == 1
-                if single_repo:
-                    only_repo_id = next(iter(shortlist))
-                    plan_prompt = (
-                        f"为「{record.title}」编制统一的企业标准中文 PRD。\n"
-                        "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
-                        "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
-                        f"{image_hint}"
-                        "输出要求：\n"
-                        "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
-                        f"- repositories 仅包含本仓库 `{only_repo_id}`（role=write），明确写出改动范围说明（scope）。\n"
-                        "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
-                        "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；当前为单仓库需求，所有验收项必须为仓内验收（scope=repository），至少包含 1 条必选（required=true）验收，禁止生成 scope=integration 验收项，command 留空。\n"
-                        "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
-                        "- dependencies 必须为空列表 `[]`。\n"
-                        f"{revision_block}"
-                        "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
-                    )
-                else:
-                    plan_prompt = (
-                        f"为「{record.title}」编制统一的企业标准多仓中文 PRD。\n"
-                        "请完整阅读 sources/ 下的所有原始资料并对照 repos/ 中的代码实现，"
-                        "把非结构化的文字、文档或截图统一整理成清晰、可实施、可测试的标准化 PRD 结构。\n"
-                        f"{image_hint}"
-                        "输出要求：\n"
-                        "- goal 写明核心业务目标，non_goals 写明明确不做的边界（可为空列表）。\n"
-                        "- repositories 列入明确选择的仓库和角色，对候选仓库给出修改或只读参考的明确范围说明（scope）。\n"
-                        "- requirements 为每条需求提供唯一 REQ-* 编号、简洁标题（title）、完整业务规则与异常边界（description）以及归属仓库（repo_ids）。\n"
-                        "- acceptance 为每条验收提供唯一 AC-* 编号并关联 req_ids 和 repo_ids；每个改动仓至少有 1 条必选（required=true）仓内验收（scope=repository），跨仓端到端场景写入 integration 验收，联调命令 command 留空。\n"
-                        "- clarifications 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（recommended），decision 留空待人工确认；若已有确认结论请保留。\n"
-                        f"- {DEPENDENCY_RULES}\n"
-                        f"{revision_block}"
-                        "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
-                    )
+                only_repo_id = next(iter(shortlist)) if single_repo else None
+                plan_prompt = build_requirement_plan_prompt(
+                    record.title,
+                    single_repo_id=only_repo_id,
+                    image_hint=image_hint,
+                    dependency_rules=DEPENDENCY_RULES,
+                    revision_block=revision_block,
+                    role=resolved_role,
+                )
 
                 plan = self._normalize_single_repo_plan(
-                    await invoke("R-Plan", plan_prompt, DeliveryPlan)
+                    await invoke(
+                        "R-Plan",
+                        plan_prompt,
+                        DeliveryPlan,
+                        trigger_reason="human_reject" if is_revision else "initial",
+                    )
                 )
                 try:
                     verify_repository_dependencies(plan)
@@ -642,10 +663,14 @@ class RequirementController:
                     )
                     repaired = await invoke(
                         "R-RepairDependencies",
-                        f"只修正交付计划的 dependencies，输出修正后的列表。{DEPENDENCY_RULES}\n"
-                        f"校验错误：{exc}\n"
-                        f"仓库、契约和待修正依赖：{json.dumps(context, ensure_ascii=False)}",
+                        build_repair_dependencies_prompt(
+                            DEPENDENCY_RULES,
+                            str(exc),
+                            json.dumps(context, ensure_ascii=False),
+                            role=resolved_role,
+                        ),
                         DependencyRepair,
+                        trigger_reason="plan_retry",
                     )
                     plan = plan.model_copy(update={"dependencies": repaired.dependencies})
                     verify_repository_dependencies(plan)
@@ -656,10 +681,13 @@ class RequirementController:
                     plan = self._normalize_single_repo_plan(
                         await invoke(
                             "R-RepairPlan",
-                            f"刚才生成的统一 PRD 结构校验未通过：{exc}\n"
-                            "请仅针对该校验错误修正当前结构化 PRD（保持原有业务内容与澄清项不变），并返回合法的 DeliveryPlan JSON：\n"
-                            f"{plan.model_dump_json()}",
+                            build_repair_plan_prompt(
+                                str(exc),
+                                plan.model_dump_json(),
+                                role=resolved_role,
+                            ),
                             DeliveryPlan,
+                            trigger_reason="plan_retry",
                         )
                     )
                     verify_plan_structure(record, plan)
@@ -975,6 +1003,15 @@ class RequirementController:
         }
         return refs, reference_paths
 
+    def _project_agent_override(self, project_id: str) -> dict[str, object] | None:
+        try:
+            proj = self.store.get_project(project_id)
+        except KeyError:
+            return None
+        if proj.agent is None:
+            return None
+        return proj.agent.to_merge_dict() or None
+
     def _direct_repository_spec(
         self,
         record: RequirementRecord,
@@ -1011,6 +1048,7 @@ class RequirementController:
             submitted_commit_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
             reference_paths=reference_paths,
             image_paths=image_paths,
+            project_agent_override=self._project_agent_override(record.project_id),
         )
         return spec, req_text
 
@@ -1058,6 +1096,7 @@ class RequirementController:
             optional_acs=[ac.id for ac in local if not ac.required],
             reference_paths=reference_paths,
             image_paths=image_paths,
+            project_agent_override=self._project_agent_override(record.project_id),
         )
 
     def _snapshot(self, repo: Repository, commit: str) -> Path:

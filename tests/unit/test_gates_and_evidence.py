@@ -244,7 +244,7 @@ async def test_explicit_report_ignores_stale_file_and_accepts_fresh_file(tmp_pat
 
 def test_diff_prompt_truncation_notice_and_compact_audit_evidence() -> None:
     from agentforge.contracts.verify import FindingItem
-    from agentforge.stages.prompts import build_audit_prompt, build_code_review_prompt
+    from agentforge.prompts.stage3 import build_audit_prompt, build_code_review_prompt
     from agentforge.stages.stage3 import (
         _format_compact_test_evidence_for_audit,
         _normalize_new_findings,
@@ -256,7 +256,7 @@ def test_diff_prompt_truncation_notice_and_compact_audit_evidence() -> None:
         f"diff --git a/src/first.py b/src/first.py\n--- a/src/first.py\n+++ b/src/first.py\n@@ -1,0 +1,220 @@\n{big_body}\n"
         "diff --git a/src/second_hidden.py b/src/second_hidden.py\n--- a/src/second_hidden.py\n+++ b/src/second_hidden.py\n@@ -1,0 +1,2 @@\n+def second():\n+    return 2\n"
     )
-    cr_prompt = build_code_review_prompt(big_diff, "spec", "requirement")
+    cr_prompt = build_code_review_prompt(big_diff, "spec", "requirement").render()
     assert "Diff 总长度" in cr_prompt and "Read" in cr_prompt
     assert "`src/first.py`" in cr_prompt
     assert "`src/second_hidden.py`" in cr_prompt and "未在下方 Diff 中展示" in cr_prompt
@@ -277,7 +277,7 @@ def test_diff_prompt_truncation_notice_and_compact_audit_evidence() -> None:
         cases=cases,
     )
     compact = _format_compact_test_evidence_for_audit(report)
-    audit_prompt = build_audit_prompt(["AC-001"], [], "spec", "findings: []", compact)
+    audit_prompt = build_audit_prompt(["AC-001"], [], "spec", "findings: []", compact).render()
     assert "tests/test_suite_0.py::test_case_000 | passed" in audit_prompt
     assert "tests/test_suite_24.py::test_case_249 | passed" in audit_prompt
 

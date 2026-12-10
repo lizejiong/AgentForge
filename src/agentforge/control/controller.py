@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,11 +13,14 @@ from typing import Any, Callable
 import yaml
 
 from agentforge.adapters.agy import AgyAdapter
-from agentforge.adapters.base import AgentAdapter
+from agentforge.adapters.base import AgentAdapter, CapabilityMatrix
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.runner import get_adapter
-from agentforge.config.loader import load_config
+from agentforge.config.loader import build_role_resolver, load_config
+from agentforge.config.roles import RoleResolutionError
+from agentforge.config.schema import ALL_ROLES, READONLY_ROLES
+from agentforge.config.skills import SkillLoadError
 from agentforge.contracts.base import ArtifactHeader
 from agentforge.contracts.impl import TaskDAGArtifact
 from agentforge.contracts.spec import (
@@ -31,11 +35,13 @@ from agentforge.control.models import (
     ArtifactContentResponse,
     ClarifySubmission,
     ControlResult,
+    CostBreakdownDTO,
     CostSummaryDTO,
     DiffSnapshot,
     DoctorSnapshot,
     FrozenRunSpec,
     LockStatusDTO,
+    RoleDiagnosticDTO,
     RunRequest,
     RunSnapshot,
 )
@@ -54,6 +60,105 @@ from agentforge.kernel.store import (
     new_id,
     utc_now_iso,
 )
+
+
+def diagnose_roles(
+    repo_root: Path | None,
+    adapters: list[CapabilityMatrix],
+    *,
+    project_agent_override: dict[str, Any] | None = None,
+) -> list[RoleDiagnosticDTO]:
+    """Evaluate all 7 standard roles against adapter capabilities, skills, prompt files, and MCP rules."""
+    caps_by_cli = {cap.cli_name: cap for cap in adapters}
+    try:
+        resolver = build_role_resolver(repo_root, project_agent_override=project_agent_override)
+    except Exception as exc:
+        return [
+            RoleDiagnosticDTO(
+                role_name=role,
+                cli="claude-code",
+                ready=False,
+                errors=[f"配置校验失败：{exc}"],
+            )
+            for role in ALL_ROLES
+        ]
+
+    diagnostics: list[RoleDiagnosticDTO] = []
+    for role_name in ALL_ROLES:
+        errors: list[str] = []
+        warnings: list[str] = []
+        role_cfg = resolver.config.agent.roles.get(role_name)
+        try:
+            resolved = resolver.resolve(role_name, load_skills=False)
+        except (RoleResolutionError, SkillLoadError, ValueError) as exc:
+            diagnostics.append(
+                RoleDiagnosticDTO(
+                    role_name=role_name,
+                    cli=(role_cfg.cli if role_cfg and role_cfg.cli else resolver.config.agent.defaults.cli),
+                    ready=False,
+                    errors=[str(exc)],
+                )
+            )
+            continue
+
+        # Validate configured skills individually so all missing/oversized skills surface cleanly
+        defaults = resolver.config.agent.defaults
+        raw_skill_names: list[str] = []
+        for s in (
+            [*defaults.skills, *(role_cfg.skills if role_cfg else [])]
+            if (role_cfg is None or role_cfg.inherit_skills)
+            else list(role_cfg.skills)
+        ):
+            if s not in raw_skill_names:
+                raw_skill_names.append(s)
+        if raw_skill_names:
+            try:
+                resolver.skill_loader.load_skills(raw_skill_names)
+            except (SkillLoadError, ValueError) as exc:
+                errors.append(str(exc))
+
+        cap = caps_by_cli.get(resolved.cli)
+        if cap is None or not cap.installed:
+            errors.append(f"CLI '{resolved.cli}' 未安装")
+        else:
+            if not cap.authenticated:
+                errors.append(f"CLI '{resolved.cli}' 未登录（{cap.auth_detail}）")
+            if cap.sandbox_error:
+                errors.append(cap.sandbox_error)
+            if role_name in READONLY_ROLES and not cap.read_only_enforced:
+                errors.append(f"只读岗位 '{role_name}' 要求 CLI '{resolved.cli}' 支持只读限权")
+            if resolved.model is not None and not cap.model_selection:
+                errors.append(f"CLI '{resolved.cli}' 不支持显式指定模型 '{resolved.model}'")
+            if resolved.reasoning_effort is not None and not cap.reasoning_effort:
+                errors.append(f"CLI '{resolved.cli}' 不支持推理深度 '{resolved.reasoning_effort}'")
+            if resolved.mcps and not cap.mcp_scoping:
+                errors.append(f"CLI '{resolved.cli}' 不支持按调用隔离挂载 MCP")
+
+        for mcp in resolved.mcps:
+            if role_name in READONLY_ROLES and mcp.config.access != "read_only":
+                errors.append(f"只读岗位 '{role_name}' 禁止挂载可写 MCP '{mcp.name}'")
+            for env_var in mcp.config.env_passthrough:
+                if env_var not in os.environ:
+                    warnings.append(f"MCP '{mcp.name}' 所需环境变量 {env_var} 当前未设置")
+
+        diagnostics.append(
+            RoleDiagnosticDTO(
+                role_name=role_name,
+                cli=resolved.cli,
+                model=resolved.model,
+                reasoning_effort=resolved.reasoning_effort,
+                prompt=role_cfg.prompt if role_cfg else None,
+                rules=list(resolved.rules),
+                skills=raw_skill_names,
+                mcps=[m.name for m in resolved.mcps],
+                source=resolved.source,
+                field_sources=dict(resolved.field_sources),
+                ready=len(errors) == 0,
+                warnings=warnings,
+                errors=errors,
+            )
+        )
+    return diagnostics
 
 
 class ArtifactPathError(ValueError):
@@ -119,6 +224,7 @@ class WorkflowController:
                 AgyAdapter().detect_capabilities(),
             )
         )
+        roles = diagnose_roles(repo_root, adapters)
         return DoctorSnapshot(
             project_id=proj.project_id,
             project_name=proj.name,
@@ -127,6 +233,7 @@ class WorkflowController:
             orig_branch=orig_branch,
             head_sha=head_sha,
             adapters=adapters,
+            roles=roles,
         )
 
     def create_run(self, req: RunRequest, *, frozen: FrozenRunSpec | None = None) -> RunRecord:
@@ -206,6 +313,11 @@ class WorkflowController:
                 "include_stage3": req.include_stage3,
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
                 **({"image_paths": frozen.image_paths} if frozen and frozen.image_paths else {}),
+                **(
+                    {"project_agent_override": frozen.project_agent_override}
+                    if frozen and frozen.project_agent_override
+                    else {}
+                ),
             },
         )
         self.store.create_run(run)
@@ -330,12 +442,38 @@ class WorkflowController:
         steps = self.store.list_steps(run_id)
         invs = self.store.list_invocations(run_id)
 
+        by_role: dict[str, CostBreakdownDTO] = {}
+        by_model: dict[str, CostBreakdownDTO] = {}
+        for inv in invs:
+            dur = int(inv.get("duration_ms") or 0)
+            in_tok = int(inv.get("input_tokens") or 0)
+            out_tok = int(inv.get("output_tokens") or 0)
+            c_usd = float(inv.get("cost_usd") or 0.0)
+
+            role_key = str(inv.get("role_name") or "coder")
+            r_entry = by_role.setdefault(role_key, CostBreakdownDTO())
+            r_entry.duration_ms += dur
+            r_entry.input_tokens += in_tok
+            r_entry.output_tokens += out_tok
+            r_entry.cost_usd = round(r_entry.cost_usd + c_usd, 6)
+            r_entry.invocation_count += 1
+
+            model_key = f"{inv.get('cli_name', 'unknown')}:{inv.get('model') or 'default'}"
+            m_entry = by_model.setdefault(model_key, CostBreakdownDTO())
+            m_entry.duration_ms += dur
+            m_entry.input_tokens += in_tok
+            m_entry.output_tokens += out_tok
+            m_entry.cost_usd = round(m_entry.cost_usd + c_usd, 6)
+            m_entry.invocation_count += 1
+
         cost = CostSummaryDTO(
             total_duration_ms=sum(int(i.get("duration_ms") or 0) for i in invs),
             total_input_tokens=sum(int(i.get("input_tokens") or 0) for i in invs),
             total_output_tokens=sum(int(i.get("output_tokens") or 0) for i in invs),
             total_cost_usd=round(sum(float(i.get("cost_usd") or 0.0) for i in invs), 6),
             invocation_count=len(invs),
+            by_role=by_role,
+            by_model=by_model,
         )
 
         # Report validity double-check (TD §7.3)

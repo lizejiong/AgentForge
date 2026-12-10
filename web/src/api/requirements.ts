@@ -1,4 +1,11 @@
-import { apiFetch, type SSEEvent, type StreamStatus } from "./client";
+import {
+  apiFetch,
+  type AgentOverrideConfig,
+  type AvailableSkill,
+  type RoleDiagnostic,
+  type SSEEvent,
+  type StreamStatus,
+} from "./client";
 
 export interface Repository {
   repo_id: string;
@@ -32,6 +39,15 @@ export interface BusinessProject {
   name: string;
   repositories: Repository[];
   integration_presets?: IntegrationPreset[];
+  agent?: AgentOverrideConfig | null;
+}
+
+export interface BusinessProjectRolesResponse {
+  project_id: string;
+  project_name: string;
+  agent_override: AgentOverrideConfig | null;
+  roles: RoleDiagnostic[];
+  available_skills: AvailableSkill[];
 }
 
 export interface ProjectsResponse {
@@ -206,6 +222,11 @@ export const requirementsApi = {
     apiFetch<{ project: BusinessProject; repo_id: string }>("/api/business-projects/default", {
       method: "POST",
     }),
+  projectRoles: (projectId: string, signal?: AbortSignal) =>
+    apiFetch<BusinessProjectRolesResponse>(
+      `/api/business-projects/${encodeURIComponent(projectId)}/roles`,
+      { signal },
+    ),
   list: (signal?: AbortSignal) => apiFetch<{ requirements: RequirementInfo[] }>("/api/requirements", { signal }),
   status: (id: string, signal?: AbortSignal) => apiFetch<RequirementStatus>(urlFor(id), { signal }),
   sourceRawUrl: (id: string, sourceId: string) =>

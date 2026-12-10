@@ -1,4 +1,4 @@
-"""Configuration loading, saving, and .gitignore management."""
+"""Configuration loading, 4-layer merging, global role persistence, and .gitignore management."""
 
 from __future__ import annotations
 
@@ -9,13 +9,46 @@ from typing import Any
 import yaml
 
 from agentforge.config.detector import detect_project_config
-from agentforge.config.schema import AgentForgeConfig
+from agentforge.config.roles import RoleResolver
+from agentforge.config.schema import AgentConfig, AgentForgeConfig
 
 CONFIG_REL_PATH = Path(".agentforge/config.yaml")
 GITIGNORE_ENTRIES = (
     ".agentforge/state/",
     ".agentforge/worktrees/",
 )
+
+
+def _validate_cli_switch_block(
+    base_block: dict[str, Any],
+    override_block: dict[str, Any],
+    label: str,
+) -> None:
+    """Reject cross-layer CLI switches that leave a stale parent-layer model without explicit override."""
+    old_cli = base_block.get("cli")
+    new_cli = override_block.get("cli")
+    old_model = base_block.get("model")
+    if new_cli is not None and old_cli is not None and new_cli != old_cli and old_model is not None:
+        if "model" not in override_block:
+            raise ValueError(
+                f"{label} 切换了 CLI（{old_cli} -> {new_cli}），但上层配置了模型 '{old_model}'；"
+                "切换 CLI 时请显式指定新 model（或显式设为 null 使用目标 CLI 默认模型）。"
+            )
+
+
+def _validate_agent_cli_switches(base_agent: dict[str, Any], override_agent: dict[str, Any]) -> None:
+    base_defaults = base_agent.get("defaults")
+    over_defaults = override_agent.get("defaults")
+    if isinstance(base_defaults, dict) and isinstance(over_defaults, dict):
+        _validate_cli_switch_block(base_defaults, over_defaults, "agent.defaults")
+
+    base_roles = base_agent.get("roles")
+    over_roles = override_agent.get("roles")
+    if isinstance(base_roles, dict) and isinstance(over_roles, dict):
+        for role_name, over_role in over_roles.items():
+            base_role = base_roles.get(role_name)
+            if isinstance(base_role, dict) and isinstance(over_role, dict):
+                _validate_cli_switch_block(base_role, over_role, f"agent.roles.{role_name}")
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -28,8 +61,19 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def default_global_config_path() -> Path:
+    """Return canonical write path for global org-config.yaml."""
+    explicit = os.environ.get("AGENTFORGE_ORG_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    hub = os.environ.get("AGENTFORGE_HUB")
+    if hub:
+        return (Path(hub).expanduser().resolve() / "org-config.yaml")
+    return (Path.home() / ".agentforge" / "org-config.yaml").resolve()
+
+
 def resolve_org_config_path() -> Path | None:
-    """Locate optional company-wide org-config.yaml.
+    """Locate optional global org-config.yaml if it exists on disk.
 
     Search order:
     1. AGENTFORGE_ORG_CONFIG environment variable
@@ -59,41 +103,141 @@ def _load_org_raw() -> tuple[dict[str, Any], Path | None]:
     return raw, path
 
 
-def load_config(repo_root: Path) -> AgentForgeConfig:
-    """Load layered config: auto-detected < org defaults & stack profile < repo .agentforge/config.yaml."""
-    detected_project = detect_project_config(repo_root)
-    merged = AgentForgeConfig(project=detected_project).model_dump(mode="python")
+def load_global_agent_config() -> AgentConfig:
+    """Load the global agent role configuration (builtin defaults merged with org-config.yaml)."""
+    org_raw, _ = _load_org_raw()
+    base = AgentConfig().model_dump(mode="python")
+    org_agent = org_raw.get("agent")
+    if isinstance(org_agent, dict):
+        base = _deep_merge(base, org_agent)
+    return AgentConfig.model_validate(base)
+
+
+def save_global_agent_config(agent_config: AgentConfig) -> Path:
+    """Persist global agent role configuration to org-config.yaml while preserving other top-level keys."""
+    path = resolve_org_config_path() or default_global_config_path()
+    existing: dict[str, Any] = {}
+    if path.is_file():
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            existing = loaded
+    existing["agent"] = agent_config.model_dump(mode="json", exclude_none=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(existing, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return path
+
+
+def load_config_with_layers(
+    repo_root: Path | None = None,
+    *,
+    project_agent_override: dict[str, Any] | None = None,
+) -> tuple[AgentForgeConfig, dict[str, dict[str, Any]], Path | None]:
+    """Load 4-layer config and return (config, per-layer agent dicts, org_config_path).
+
+    Layers: builtin < global (org-config + stack profile) < project_agent_override < repo .agentforge/config.yaml.
+    """
+    detected_project = detect_project_config(repo_root) if repo_root is not None else None
+    merged = (
+        AgentForgeConfig(project=detected_project).model_dump(mode="python")
+        if detected_project is not None
+        else AgentForgeConfig().model_dump(mode="python")
+    )
 
     repo_raw: dict[str, Any] = {}
-    cfg_path = repo_root / CONFIG_REL_PATH
-    if cfg_path.is_file():
-        parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        if not isinstance(parsed, dict):
-            raise ValueError(f"Invalid config YAML at {cfg_path}: expected mapping")
-        repo_raw = parsed
+    if repo_root is not None:
+        cfg_path = repo_root / CONFIG_REL_PATH
+        if cfg_path.is_file():
+            parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Invalid config YAML at {cfg_path}: expected mapping")
+            repo_raw = parsed
 
-    # Determine effective stack profile (explicit repo project.profile wins over auto-detected profile)
     repo_project_raw = repo_raw.get("project") if isinstance(repo_raw.get("project"), dict) else {}
-    effective_profile = repo_project_raw.get("profile") or detected_project.profile
+    effective_profile = repo_project_raw.get("profile") or (
+        detected_project.profile if detected_project is not None else None
+    )
 
-    org_raw, _ = _load_org_raw()
+    layer_agent_dicts: dict[str, dict[str, Any]] = {}
+
+    org_raw, org_path = _load_org_raw()
+    global_agent_acc: dict[str, Any] = {}
     if org_raw:
         org_global = {k: v for k, v in org_raw.items() if k != "profiles"}
         if org_global:
             merged = _deep_merge(merged, org_global)
+            if isinstance(org_global.get("agent"), dict):
+                global_agent_acc = _deep_merge(global_agent_acc, org_global["agent"])
         profiles = org_raw.get("profiles")
         if effective_profile and isinstance(profiles, dict):
             profile_cfg = profiles.get(effective_profile)
             if isinstance(profile_cfg, dict):
+                if isinstance(profile_cfg.get("agent"), dict):
+                    _validate_agent_cli_switches(merged.get("agent") or {}, profile_cfg["agent"])
+                    global_agent_acc = _deep_merge(global_agent_acc, profile_cfg["agent"])
                 merged = _deep_merge(merged, profile_cfg)
+    if global_agent_acc:
+        layer_agent_dicts["global"] = global_agent_acc
+
+    if project_agent_override:
+        _validate_agent_cli_switches(merged.get("agent") or {}, project_agent_override)
+        merged = _deep_merge(merged, {"agent": project_agent_override})
+        layer_agent_dicts["project"] = dict(project_agent_override)
 
     if repo_raw:
+        if isinstance(repo_raw.get("agent"), dict):
+            _validate_agent_cli_switches(merged.get("agent") or {}, repo_raw["agent"])
+            layer_agent_dicts["repo"] = dict(repo_raw["agent"])
         merged = _deep_merge(merged, repo_raw)
 
-    return AgentForgeConfig.model_validate(merged)
+    return AgentForgeConfig.model_validate(merged), layer_agent_dicts, org_path
 
 
-def inspect_repo_commands(repo_root: Path) -> dict[str, Any]:
+def load_config(
+    repo_root: Path,
+    *,
+    project_agent_override: dict[str, Any] | None = None,
+) -> AgentForgeConfig:
+    """Load 4-layer config for a repository."""
+    cfg, _, _ = load_config_with_layers(repo_root, project_agent_override=project_agent_override)
+    return cfg
+
+
+def load_project_config(
+    project_agent_override: dict[str, Any] | None = None,
+) -> AgentForgeConfig:
+    """Load layers 1..3 (builtin < global < project override) for multi-repo requirement analysis."""
+    cfg, _, _ = load_config_with_layers(None, project_agent_override=project_agent_override)
+    return cfg
+
+
+def build_role_resolver(
+    repo_root: Path | None = None,
+    *,
+    project_agent_override: dict[str, Any] | None = None,
+    config_override: AgentForgeConfig | None = None,
+) -> RoleResolver:
+    """Build a RoleResolver with accurate 4-layer provenance tracking."""
+    cfg, layers, org_path = load_config_with_layers(
+        repo_root, project_agent_override=project_agent_override
+    )
+    if config_override is not None:
+        cfg = config_override
+    return RoleResolver(
+        config=cfg,
+        repo_root=repo_root,
+        org_config_path=org_path,
+        layer_agent_dicts=layers,
+    )
+
+
+def inspect_repo_commands(
+    repo_root: Path,
+    *,
+    project_agent_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return resolved build/lint/self_check/test commands and pre-flight readiness for a repository."""
     if not repo_root.is_dir():
         return {
@@ -108,7 +252,7 @@ def inspect_repo_commands(repo_root: Path) -> dict[str, Any]:
             "warning": f"仓库目录不可用：{repo_root}",
         }
     try:
-        cfg = load_config(repo_root)
+        cfg = load_config(repo_root, project_agent_override=project_agent_override)
     except Exception as exc:
         return {
             "ready": False,

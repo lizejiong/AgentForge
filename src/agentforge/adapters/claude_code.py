@@ -1,4 +1,4 @@
-"""Built-in Claude Code CLI adapter (TD §3.4)."""
+"""Built-in Claude Code CLI adapter (TD §3.4, TD-AF-002)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,34 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
+from agentforge.config.roles import ResolvedMcp
+
+
+def _build_claude_mcp_config(mcps: list[ResolvedMcp], work_tmp_dir: Path) -> tuple[Path, list[str]]:
+    """Materialize isolated per-invocation Claude MCP config and compute allowed tool patterns."""
+    servers: dict[str, Any] = {}
+    allowed_patterns: list[str] = []
+    for mcp in mcps:
+        cfg = mcp.config
+        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
+        if cfg.transport == "stdio":
+            entry: dict[str, Any] = {"command": cfg.command, "args": list(cfg.args)}
+            if env_map:
+                entry["env"] = env_map
+        else:
+            entry = {"type": "http", "url": cfg.url}
+        servers[mcp.name] = entry
+
+        if cfg.allowed_tools:
+            for tool in cfg.allowed_tools:
+                allowed_patterns.append(f"mcp__{mcp.name}__{tool}")
+        else:
+            allowed_patterns.append(f"mcp__{mcp.name}__*")
+
+    work_tmp_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = work_tmp_dir / "claude_mcp_config.json"
+    cfg_path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg_path, allowed_patterns
 
 
 class ClaudeCodeAdapter(AgentAdapter):
@@ -39,6 +67,9 @@ class ClaudeCodeAdapter(AgentAdapter):
                 session_resume=False,
                 stream_progress=False,
                 cost_telemetry=False,
+                model_selection=False,
+                reasoning_effort=False,
+                mcp_scoping=False,
             )
 
         version = "unknown"
@@ -87,9 +118,11 @@ class ClaudeCodeAdapter(AgentAdapter):
             except Exception as exc:
                 auth_detail = f"auth status check failed: {exc}"
 
-        # Check CLI help for read-only flags support
         read_only_ok = False
         structured_ok = False
+        model_ok = False
+        effort_ok = False
+        mcp_scoping_ok = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 resolved,
@@ -102,6 +135,9 @@ class ClaudeCodeAdapter(AgentAdapter):
             help_text = out.decode("utf-8", errors="replace")
             read_only_ok = "--disallowedTools" in help_text and "--allowedTools" in help_text
             structured_ok = "--json-schema" in help_text
+            model_ok = "--model" in help_text
+            effort_ok = "--effort" in help_text
+            mcp_scoping_ok = "--mcp-config" in help_text and "--strict-mcp-config" in help_text
         except Exception:
             pass
 
@@ -116,6 +152,9 @@ class ClaudeCodeAdapter(AgentAdapter):
             session_resume=True,
             stream_progress=True,
             cost_telemetry=True,
+            model_selection=model_ok,
+            reasoning_effort=effort_ok,
+            mcp_scoping=mcp_scoping_ok,
         )
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:
@@ -128,30 +167,40 @@ class ClaudeCodeAdapter(AgentAdapter):
             "dontAsk",
         ]
 
+        if delegation.model:
+            args.extend(["--model", delegation.model])
+        if delegation.reasoning_effort:
+            effort = "max" if delegation.reasoning_effort == "xhigh" else delegation.reasoning_effort
+            args.extend(["--effort", effort])
+
+        mcp_allowed: list[str] = []
+        if delegation.allowed_mcps:
+            mcp_cfg_path, mcp_allowed = _build_claude_mcp_config(delegation.allowed_mcps, work_tmp_dir)
+            args.extend(["--mcp-config", str(mcp_cfg_path), "--strict-mcp-config"])
+
         if delegation.mode == "read_only":
-            allowed = "Read,Glob,Grep"
+            allowed_tools = ["Read", "Glob", "Grep"]
             if delegation.output_schema is not None:
-                # Allow internal StructuredOutput tool when --json-schema is active
-                allowed = "Read,Glob,Grep,StructuredOutput"
+                allowed_tools.append("StructuredOutput")
+            allowed_tools.extend(mcp_allowed)
+            disallowed_tools = ["Edit", "Write", "NotebookEdit", "Bash"]
+            if not delegation.allowed_mcps:
+                disallowed_tools.append("mcp__*")
             args.extend(
                 [
                     "--allowedTools",
-                    allowed,
+                    ",".join(allowed_tools),
                     "--disallowedTools",
-                    "Edit,Write,NotebookEdit,Bash,mcp__*",
+                    ",".join(disallowed_tools),
                 ]
             )
             if delegation.output_schema is not None:
                 args.extend(["--json-schema", json.dumps(delegation.output_schema, ensure_ascii=False)])
         else:
-            args.extend(
-                [
-                    "--allowedTools",
-                    "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash",
-                    "--disallowedTools",
-                    "mcp__*",
-                ]
-            )
+            allowed_tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash", *mcp_allowed]
+            args.extend(["--allowedTools", ",".join(allowed_tools)])
+            if not delegation.allowed_mcps:
+                args.extend(["--disallowedTools", "mcp__*"])
 
         if delegation.max_budget_usd is not None:
             args.extend(["--max-budget-usd", str(delegation.max_budget_usd)])
@@ -189,7 +238,6 @@ class ClaudeCodeAdapter(AgentAdapter):
         ev_type = str(obj.get("type") or "")
         subtype = str(obj.get("subtype") or "")
 
-        # First event: system/init -> extract session_id immediately
         if ev_type == "system" and subtype == "init":
             return ParsedEvent(
                 event_type="system.init",
@@ -197,7 +245,6 @@ class ClaudeCodeAdapter(AgentAdapter):
                 progress_text="Session initialized",
             )
 
-        # Assistant / tool progress events
         if ev_type == "assistant":
             msg = obj.get("message") or {}
             content = msg.get("content")
@@ -216,7 +263,6 @@ class ClaudeCodeAdapter(AgentAdapter):
                 progress_text=snippet,
             )
 
-        # Final result event
         if ev_type == "result":
             usage_raw = obj.get("usage") or {}
             cost = obj.get("total_cost_usd")
@@ -233,7 +279,6 @@ class ClaudeCodeAdapter(AgentAdapter):
             if not isinstance(result_text, str):
                 result_text = json.dumps(result_text, ensure_ascii=False) if result_text is not None else None
 
-            # If structured_output wasn't populated separately but result is JSON object string, try parsing
             if structured is None and result_text and result_text.strip().startswith("{"):
                 try:
                     maybe = json.loads(result_text.strip())
@@ -252,5 +297,4 @@ class ClaudeCodeAdapter(AgentAdapter):
                 error_text=(result_text or "Claude CLI reported is_error=true") if is_error else None,
             )
 
-        # Forward compatibility: ignore unknown event types silently without raising!
         return None

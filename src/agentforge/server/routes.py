@@ -8,7 +8,13 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from agentforge.control.controller import ArtifactPathError, WorkflowController
+from agentforge.config.loader import (
+    build_role_resolver,
+    load_global_agent_config,
+    save_global_agent_config,
+)
+from agentforge.config.schema import AgentConfig
+from agentforge.control.controller import ArtifactPathError, WorkflowController, diagnose_roles
 from agentforge.control.models import (
     ClarifySubmission,
     RejectRequest,
@@ -36,6 +42,51 @@ def build_api_router(
         try:
             snap = await controller.doctor(project_id=project_id)
             return snap.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/config/roles")
+    async def get_global_roles():
+        try:
+            agent_cfg = load_global_agent_config()
+            resolver = build_role_resolver(None)
+            doctor_snap = await controller.doctor()
+            roles = diagnose_roles(None, doctor_snap.adapters)
+            return {
+                "agent": agent_cfg.model_dump(mode="json"),
+                "roles": [r.model_dump(mode="json") for r in roles],
+                "available_skills": resolver.skill_loader.list_available_skills(),
+                "adapters": [a.model_dump(mode="json") for a in doctor_snap.adapters],
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.put("/config/roles")
+    async def put_global_roles(agent_cfg: AgentConfig):
+        try:
+            save_global_agent_config(agent_cfg)
+            resolver = build_role_resolver(None)
+            doctor_snap = await controller.doctor()
+            roles = diagnose_roles(None, doctor_snap.adapters)
+            return {
+                "agent": agent_cfg.model_dump(mode="json"),
+                "roles": [r.model_dump(mode="json") for r in roles],
+                "available_skills": resolver.skill_loader.list_available_skills(),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/projects/{project_id}/roles")
+    async def get_project_roles(project_id: str):
+        try:
+            snap = await controller.doctor(project_id=project_id)
+            repo_root = controller.resolver.resolve_repo_root(project_id)
+            resolver = build_role_resolver(repo_root)
+            return {
+                "project_id": project_id,
+                "roles": [r.model_dump(mode="json") for r in snap.roles],
+                "available_skills": resolver.skill_loader.list_available_skills(),
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -2,6 +2,7 @@
 
 from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import (
+    AdapterCapabilityError,
     AdapterPlan,
     AgentAdapter,
     CapabilityMatrix,
@@ -18,6 +19,7 @@ from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
 
 __all__ = [
+    "AdapterCapabilityError",
     "AdapterPlan",
     "AgentAdapter",
     "AgyAdapter",

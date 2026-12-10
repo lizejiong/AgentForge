@@ -1,14 +1,13 @@
-"""Repository-level pipeline orchestrators (Stage 2 implementation & Stage 3 verification)."""
+"""Stage 2 (Implement) and Stage 3 (Verify) orchestrators."""
 
-from agentforge.stages.prompts import CrossStageRollbackSignal, StageContext, StagePauseSignal
-from agentforge.stages.stage2 import run_clarify_step, run_stage2
+from agentforge.stages.context import CrossStageRollbackSignal, StageContext, StagePauseSignal
+from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
 
 __all__ = [
     "CrossStageRollbackSignal",
     "StageContext",
     "StagePauseSignal",
-    "run_clarify_step",
     "run_stage2",
     "run_stage3",
 ]
