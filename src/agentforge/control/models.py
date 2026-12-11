@@ -119,6 +119,7 @@ class RunSnapshot(BaseModel):
     report_valid: bool | None = None
     report_validity_detail: str | None = None
     artifacts_list: list[str] = Field(default_factory=list)
+    configuration_versions: dict[str, int] = Field(default_factory=dict)
 
 
 class RoleDiagnosticDTO(BaseModel):

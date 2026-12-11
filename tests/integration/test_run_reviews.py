@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from agentforge.config.loader import build_role_resolver
+from agentforge.prompts.guidance import GUIDANCE
+from agentforge.reviews.versions import ReviewDatabase
+from agentforge.server.app import create_app
+from tests.integration.helpers import api_client, create_run, init_sample_git_repo, mock_workflow
+from tests.mocks.mock_adapter import MockResponse, clean_review
+
+TARGET = "prompts.stage3.code_review"
+AFTER = "审查前检查结构化输出的必填字段，再核对变更。"
+
+
+async def test_manual_review_project_and_shared_publication(tmp_path: Path, monkeypatch) -> None:
+    database = tmp_path / "reviews.db"
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(database))
+    repo = init_sample_git_repo(tmp_path / "first")
+    other = init_sample_git_repo(tmp_path / "second")
+    prompts = []
+    evaluated = 0
+
+    def handler(delegation):
+        nonlocal evaluated
+        if delegation.step_key == "S3-CR":
+            prompts.append(delegation.prompt)
+            if len(prompts) == 1:
+                return MockResponse(structured_output={"findings": "invalid"})
+            return clean_review()
+        if delegation.step_key == "Run-Review":
+            evaluated += 1
+            assert "step.error" in delegation.prompt
+            assert (delegation.workspace_path / "src/agentforge/stages/stage3.py").is_file()
+            return MockResponse(
+                structured_output={
+                    "conclusion": "审查输出有一次格式错误，增加提交前检查。",
+                    "evidence_ids": ["run"],
+                    "suggestions": [
+                        {
+                            "kind": "configuration",
+                            "title": "明确结构化输出要求",
+                            "rationale": "审查结果第一次没有通过校验",
+                            "verification": "验证审查首次校验通过",
+                            "evidence_ids": ["run"],
+                            "target": TARGET,
+                            "after": AFTER,
+                        }
+                    ],
+                }
+            )
+        return MockResponse()
+
+    ctrl = mock_workflow(repo, handler)
+    run = create_run(ctrl, "verify", "manual-review")
+    app = create_app(ctrl, session_token="review-test")
+    async with api_client(app, "review-test") as client:
+        base = f"/api/runs/{run.run_id}/reviews"
+        assert (await client.post(base)).status_code == 409
+        await ctrl.execute_run(run.run_id)
+        assert (await client.get(base)).json()["reviews"] == []
+        assert evaluated == 0
+        assert GUIDANCE["stage3.code_review"] in prompts[-1]
+
+        first = await client.post(base)
+        assert first.status_code == 202, first.text
+        for _ in range(100):
+            payload = (await client.get(base)).json()["reviews"][0]
+            if payload["state"] != "running":
+                break
+            await asyncio.sleep(0.03)
+        assert payload["state"] == "completed", payload
+        assert evaluated == 1
+        assert "score" not in payload
+        suggestion = payload["suggestions"][0]
+        url = f"{base}/{payload['id']}/suggestions/{suggestion['id']}"
+
+        request = {"scope": "project"}
+        preview = (await client.post(f"{url}/preview", json=request)).json()
+        assert preview["before"] == GUIDANCE["stage3.code_review"]
+        assert (
+            await client.post(f"{url}/publish", json={**request, "token": "stale"})
+        ).status_code == 409
+        published = await client.post(f"{url}/publish", json={**request, "token": preview["token"]})
+        assert published.status_code == 200, published.text
+        assert (
+            await client.post(f"{url}/publish", json={**request, "token": preview["token"]})
+        ).json() == published.json()
+
+        other_ctrl = mock_workflow(other, handler)
+        db = ReviewDatabase(database)
+        assert (
+            db.snapshot(build_role_resolver(other), other_ctrl.default_project.project_id)
+            .values[TARGET]
+            .revision
+            == 0
+        )
+        second = create_run(ctrl, "verify", "after-publication")
+        await ctrl.execute_run(second.run_id)
+        assert AFTER in prompts[-1]
+        engine = ctrl._engine_for_run(run)
+        old = engine.review_snapshot_path(run.run_slug).read_text()
+        assert AFTER not in old
+
+        share = {"scope": "shared", "synchronize_all": True}
+        shared_preview = (await client.post(f"{url}/preview", json=share)).json()
+        assert shared_preview["synchronize"] == [ctrl.default_project.project_id]
+        promoted = await client.post(
+            f"{url}/publish", json={**share, "token": shared_preview["token"]}
+        )
+        assert promoted.status_code == 200, promoted.text
+        other_snapshot = db.snapshot(
+            build_role_resolver(other), other_ctrl.default_project.project_id
+        )
+        assert other_snapshot.values[TARGET].value == AFTER
+        assert other_snapshot.values[TARGET].revision == promoted.json()["revision"]
+
+        history = (await client.get(f"{url}/versions")).json()
+        assert len(history) == 3
+
+        restore_request = {"scope": "shared", "revision": 0}
+        restore_preview = (await client.post(f"{url}/restore", json=restore_request)).json()
+        assert restore_preview["before"] == AFTER
+        assert restore_preview["after"] == GUIDANCE["stage3.code_review"]
+        restored = await client.post(
+            f"{url}/restore", json={**restore_request, "token": restore_preview["token"]}
+        )
+        assert restored.status_code == 200, restored.text
+        assert (
+            db.snapshot(build_role_resolver(other), other_ctrl.default_project.project_id)
+            .values[TARGET]
+            .revision
+            == 0
+        )
+
+
+async def test_code_suggestion_creates_one_draft_only_after_confirmation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from agentforge.reviews import github
+
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(tmp_path / "reviews.db"))
+    monkeypatch.setenv("AGENTFORGE_SOURCE_REPO", "internal/AgentForge")
+    repo = init_sample_git_repo(tmp_path)
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_command(path, *argv):
+        commands.append(argv)
+        if argv[:3] == ("gh", "pr", "list"):
+            return "[]"
+        if argv[:3] == ("gh", "repo", "view"):
+            return '{"defaultBranchRef":{"name":"main"}}'
+        if "clone" in argv:
+            Path(argv[-1]).mkdir()
+        if "rev-parse" in argv:
+            return "base-sha"
+        if "--name-only" in argv:
+            return "src/agentforge/example.py"
+        if argv[:3] == ("gh", "pr", "create"):
+            assert "--draft" in argv and "internal/AgentForge" in argv
+            assert "固定回归用例" in Path(argv[-1]).read_text()
+            return "https://github.com/internal/AgentForge/pull/7"
+        return ""
+
+    monkeypatch.setattr(github, "command", fake_command)
+
+    def handler(delegation):
+        if delegation.step_key == "S3-CR":
+            return clean_review()
+        if delegation.step_key == "Run-Review":
+            return MockResponse(
+                structured_output={
+                    "conclusion": "同类输出在一个入口没有校验。",
+                    "evidence_ids": ["run"],
+                    "suggestions": [
+                        {
+                            "kind": "code",
+                            "title": "接入既有校验器",
+                            "rationale": "该入口遗漏校验",
+                            "verification": "运行固定回归用例",
+                            "evidence_ids": ["run"],
+                            "proposed_fix": "在入口调用现有校验器。",
+                        }
+                    ],
+                }
+            )
+        if delegation.step_key == "Review-Implement":
+            assert delegation.workspace_path.name == "source"
+            assert "固定回归用例" in delegation.prompt
+            return MockResponse(text_output="固定回归用例通过")
+        return MockResponse()
+
+    ctrl = mock_workflow(repo, handler)
+    run = create_run(ctrl, "verify", "code-review")
+    await ctrl.execute_run(run.run_id)
+    app = create_app(ctrl, session_token="test-token")
+    async with api_client(app, "test-token") as client:
+        base = f"/api/runs/{run.run_id}/reviews"
+        assert (await client.post(base)).status_code == 202
+        for _ in range(100):
+            report = (await client.get(base)).json()["reviews"][0]
+            if report["state"] != "running":
+                break
+            await asyncio.sleep(0.03)
+        assert report["state"] == "completed", report
+        assert not commands
+        item = report["suggestions"][0]
+        path = f"{base}/{report['id']}/suggestions/{item['id']}/pull-request"
+        assert (await client.post(path)).status_code == 202
+        for _ in range(100):
+            result = (await client.get(base)).json()["actions"][f"{report['id']}/{item['id']}/pr"]
+            if result["status"] != "running":
+                break
+            await asyncio.sleep(0.03)
+        assert result["url"] == "https://github.com/internal/AgentForge/pull/7", result
+        assert (await client.post(path)).json() == result
+        assert sum(argv[:3] == ("gh", "pr", "create") for argv in commands) == 1

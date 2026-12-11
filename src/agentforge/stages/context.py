@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -28,6 +28,8 @@ from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.store import EventLog, RunRecord, StateStore, StepStateRecord, utc_now_iso
 from agentforge.prompts.assembler import AssembledPrompt, extract_json_block
+from agentforge.prompts.guidance import GUIDANCE
+from agentforge.reviews.versions import ConfigurationSnapshot
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -66,6 +68,7 @@ class StageContext:
     run_lock: RunLock | None = None
     adapter_factory: Callable[[str], AgentAdapter] = get_adapter
     role_resolver: RoleResolver | None = None
+    review_configuration: ConfigurationSnapshot | None = None
     skip_plan_approval: bool = False
     requirement_text: str = ""
     manual_spec_text: str = ""
@@ -97,8 +100,27 @@ class StageContext:
     def resolve_role(self, role: RoleName) -> tuple[AgentAdapter, ResolvedRole]:
         assert self.role_resolver is not None
         resolved = self.role_resolver.resolve(role)
+        if self.review_configuration is not None:
+            entry = self.review_configuration.values.get(f"roles.{role}.rules")
+            rules = entry.value if entry else resolved.rules
+            role_cfg = self.role_resolver.config.agent.roles.get(role)
+            resolved = replace(
+                resolved, rules=tuple(rules), prompt_text=self.review_configuration.role_prompts.get(role, resolved.prompt_text),
+                timeout_sec=(role_cfg.timeout_sec if role_cfg and role_cfg.timeout_sec is not None
+                             else self.config.guardrails.step_timeout_sec),
+                max_budget_usd=(role_cfg.max_budget_usd if role_cfg and role_cfg.max_budget_usd is not None
+                                else self.config.guardrails.max_budget_usd),
+            )
         adapter = self.adapter_factory(resolved.cli)
         return adapter, resolved
+
+    def render_prompt(self, assembled: AssembledPrompt) -> str:
+        key = assembled.prompt_id
+        if self.review_configuration is not None and key in GUIDANCE:
+            guidance = self.review_configuration.values.get(f"prompts.{key}")
+            if guidance:
+                assembled = replace(assembled, protocol_block=assembled.protocol_block.replace(GUIDANCE[key], guidance.value, 1))
+        return assembled.render()
 
     def check_session_resume(
         self,
@@ -154,7 +176,7 @@ class StageContext:
             task_id=task_id,
             mode="workspace_write",
             objective=objective,
-            prompt=assembled.render(),
+            prompt=self.render_prompt(assembled),
             workspace_path=workspace_path,
             workspace_commit_sha=workspace_commit_sha,
             output_dir=workspace_path,
@@ -263,6 +285,10 @@ class StageContext:
             sig,
             threshold=self.config.guardrails.max_same_error_repeats,
         )
+        self.event_log.append("step.error", step_key=step_key, payload={
+            "cycle": self.run.current_cycle, "category": category, "message": error_text[:800],
+            "repeated": new_cnt,
+        })
         attempt = (existing.attempt + 1) if existing else 1
         rec = self.upsert_step(
             step_key,
@@ -320,7 +346,7 @@ async def invoke_readonly_isolated(
         step_key=step_key,
         mode="read_only",
         objective=objective,
-        prompt=assembled.render(),
+        prompt=ctx.render_prompt(assembled),
         workspace_path=ro_wt,
         workspace_commit_sha=integ_head,
         output_dir=output_dir,

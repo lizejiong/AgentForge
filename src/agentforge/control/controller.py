@@ -60,6 +60,7 @@ from agentforge.kernel.store import (
     new_id,
     utc_now_iso,
 )
+from agentforge.reviews.versions import ConfigurationSnapshot
 
 
 def diagnose_roles(
@@ -190,11 +191,9 @@ class WorkflowController:
 
     def _engine_for_run(self, run: RunRecord) -> WorkflowEngine:
         repo_root = self.resolver.resolve_repo_root(run.project_id)
-        cfg = load_config(repo_root)
         return WorkflowEngine(
             repo_root=repo_root,
             store=self.store,
-            config=cfg,
             adapter_factory=self.adapter_factory,
             surface=self.surface,
             post_merge_commit_hook=self.post_merge_commit_hook,
@@ -493,6 +492,11 @@ class WorkflowController:
                 if p.is_file():
                     art_files.append(p.relative_to(run_art_root).as_posix())
 
+        configuration_versions = {}
+        configuration_path = engine.review_snapshot_path(run.run_slug)
+        if configuration_path.is_file():
+            configuration = ConfigurationSnapshot.model_validate_json(configuration_path.read_bytes())
+            configuration_versions = {target: entry.revision for target, entry in configuration.values.items() if entry.revision}
         return RunSnapshot(
             run_id=run.run_id,
             project_id=run.project_id,
@@ -529,6 +533,7 @@ class WorkflowController:
             report_valid=report_valid,
             report_validity_detail=report_detail,
             artifacts_list=art_files,
+            configuration_versions=configuration_versions,
         )
 
     # -- Artifacts Read / Safe Draft Edit (TD §8.1) --

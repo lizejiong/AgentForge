@@ -6,7 +6,7 @@ ADD https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-exec-s
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl git ripgrep \
+    && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl gh git ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=bind,from=codex_archives,target=/tmp/codex-release set -eu; \

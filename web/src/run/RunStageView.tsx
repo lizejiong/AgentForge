@@ -37,6 +37,7 @@ import {
 } from "./model";
 import { RunActivity } from "./RunActivity";
 import { InvocationsView, StageStepsView, TaskWavesView } from "./RunDetails";
+import { RunReviewPanel } from "./RunReviewPanel";
 import { RunDiff, RunFindings } from "./RunReview";
 import { useRunMonitor } from "./useRunMonitor";
 
@@ -301,6 +302,10 @@ export function RunStageBody({
             )}
           </div>
         </div>
+      )}
+
+      {["COMPLETED", "FAILED", "CANCELED", "ESCALATED"].includes(run.status) && (
+        <RunReviewPanel key={runId} run={run} />
       )}
 
       {pauseMessage && (
