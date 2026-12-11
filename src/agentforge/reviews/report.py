@@ -187,21 +187,6 @@ def collect_review(snapshot: RunSnapshot, events: EventLog) -> tuple[list[Metric
         metrics.append(Metric(label="重试与返工调用耗时", value=f"{retry_duration / 1000:.1f} 秒"))
     if history:
         metrics.append(Metric(label="运行跨度（含等待）", value=f"{wall:.1f} 秒"))
-    # Keep the opening/closing facts and prefer failure/retry records if the trace is large.
-    if len(evidence) > 180:
-        important = {
-            c["invocation_id"]
-            for c in calls
-            if c.get("exit_reason") != "succeeded" or c.get("trigger_reason") in RETRY
-        }
-        priority = [item for item in evidence if item.invocation_id in important][-85:]
-        selected = {item.id for item in priority}
-        evidence = [
-            evidence[0],
-            *priority,
-            *[x for x in evidence[1:-1] if x.id not in selected][-90:],
-            evidence[-1],
-        ]
     return metrics, evidence
 
 

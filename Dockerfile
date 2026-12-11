@@ -29,7 +29,7 @@ WORKDIR /opt/agentforge
 COPY pyproject.toml ./
 COPY docs/PRD.md ./docs/
 COPY src ./src
-RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' \
+RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' 'pytest-asyncio>=0.24.0' 'httpx>=0.27.0' 'ruff>=0.7.0' \
     && useradd --create-home --uid 1000 agentforge \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.codex \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.gemini \

@@ -31,10 +31,12 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 
 ## 运行复盘
 
-运行停止后，在 Web 运行详情点击 **评测本次运行**。评测使用项目配置的审计角色执行器，结合运行证据和 AgentForge 源码，给出一句结论、关键指标和有实际影响的建议。
+运行停止后，在 Web 运行详情点击 **评测本次运行**。评测默认使用组织级的审计角色执行器，结合运行证据和 AgentForge 源码，给出一句结论、关键指标和有实际影响的建议。
 
 - **配置建议**可预览后发给当前项目，或发布为共享默认。已有覆盖的项目可以显式同步。版本记录支持查看和恢复，旧运行保留自己使用的配置快照。
-- **代码建议**点击 **创建草稿 PR** 后，由项目配置的编码角色在 AgentForge 源码副本里实现并验证。请在运行 AgentForge 的机器上配置 GitHub CLI 登录和目标仓库写权限。默认目标是 `lizejiong/AgentForge`，内部镜像可用 `AGENTFORGE_SOURCE_REPO=owner/repo` 指定。
+- **代码建议**点击 **创建草稿 PR** 后，由组织级的编码角色在 AgentForge 源码副本里实现并验证。请在运行 AgentForge 的机器上配置 GitHub CLI 登录和目标仓库写权限。默认目标是 `lizejiong/AgentForge`，内部镜像可用 `AGENTFORGE_SOURCE_REPO=owner/repo` 指定。
+- 每个项目首次运行时，AgentForge 会把 YAML 中显式设置的角色规则和可发布步骤参数导入为项目初始版本。此后这些字段由 AgentForge 发布的版本管理，原 YAML 文件保留供追溯。
+- 可用 `AGENTFORGE_REVIEW_CLI` / `AGENTFORGE_REVIEW_MODEL` 配置专用评测执行器，用 `AGENTFORGE_REVIEW_FIX_CLI` / `AGENTFORGE_REVIEW_FIX_MODEL` 配置专用源码修复执行器。代码 PR 暂存 `src/`、`tests/`、`web/` 下受支持的改动，运行 Ruff 和非实时 Pytest 后记录检查结果。
 - 复盘和发布版本默认保存在全局组织配置旁的 `run-reviews.db`。同一部署内的项目使用同一数据库，路径可通过 `AGENTFORGE_REVIEW_DB` 配置。打包部署可用 `AGENTFORGE_SOURCE_REVISION` 标记运行对应的源码提交。
 
 ## 环境要求

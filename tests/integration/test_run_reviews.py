@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
-from agentforge.config.loader import build_role_resolver
+from agentforge.config.loader import build_role_resolver, load_config, save_config
+from agentforge.config.schema import RoleConfig
 from agentforge.prompts.guidance import GUIDANCE
 from agentforge.reviews.versions import ReviewDatabase
 from agentforge.server.app import create_app
@@ -31,7 +33,7 @@ async def test_manual_review_project_and_shared_publication(tmp_path: Path, monk
             return clean_review()
         if delegation.step_key == "Run-Review":
             evaluated += 1
-            assert "step.error" in delegation.prompt
+            assert "step.error" in (delegation.workspace_path / "evidence/trace.jsonl").read_text()
             assert (delegation.workspace_path / "src/agentforge/stages/stage3.py").is_file()
             return MockResponse(
                 structured_output={
@@ -152,18 +154,27 @@ async def test_code_suggestion_creates_one_draft_only_after_confirmation(
         if argv[:3] == ("gh", "repo", "view"):
             return '{"defaultBranchRef":{"name":"main"}}'
         if "clone" in argv:
-            Path(argv[-1]).mkdir()
+            (Path(argv[-1]) / "src").mkdir(parents=True)
+        if "ls-remote" in argv:
+            assert "credential.helper=!gh auth git-credential" in argv
         if "rev-parse" in argv:
             return "base-sha"
         if "--name-only" in argv:
             return "src/agentforge/example.py"
         if argv[:3] == ("gh", "pr", "create"):
             assert "--draft" in argv and "internal/AgentForge" in argv
-            assert "固定回归用例" in Path(argv[-1]).read_text()
+            body = Path(argv[-1]).read_text()
+            assert "固定回归用例" in body
+            assert "Pytest（退出码 0）" in body
             return "https://github.com/internal/AgentForge/pull/7"
         return ""
 
+    async def fake_verify(workspace):
+        assert (workspace / "src").is_dir()
+        return "### Pytest（退出码 0）"
+
     monkeypatch.setattr(github, "command", fake_command)
+    monkeypatch.setattr(github, "verify", fake_verify)
 
     def handler(delegation):
         if delegation.step_key == "S3-CR":
@@ -216,3 +227,46 @@ async def test_code_suggestion_creates_one_draft_only_after_confirmation(
         assert result["url"] == "https://github.com/internal/AgentForge/pull/7", result
         assert (await client.post(path)).json() == result
         assert sum(argv[:3] == ("gh", "pr", "create") for argv in commands) == 1
+
+
+async def test_first_run_migrates_project_settings_and_records_the_effective_role(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(tmp_path / "reviews.db"))
+    repo = init_sample_git_repo(tmp_path)
+    config = load_config(repo)
+    config.guardrails.step_timeout_sec = 125
+    config.guardrails.max_budget_usd = 2.5
+    config.agent.roles["reviewer"] = RoleConfig(rules=["原项目审查规则"])
+    save_config(repo, config)
+    calls = []
+
+    def handler(delegation):
+        if delegation.step_key == "S3-CR":
+            calls.append(delegation)
+            return clean_review()
+        return MockResponse()
+
+    ctrl = mock_workflow(repo, handler)
+    first = create_run(ctrl, "verify", "before-migration")
+    await ctrl.execute_run(first.run_id)
+    assert calls[-1].timeout_sec == 125
+    assert calls[-1].max_budget_usd == 2.5
+    assert "原项目审查规则" in calls[-1].prompt
+
+    snapshot_path = ctrl._engine_for_run(first).run_state_dir(first.run_slug) / "role_snapshot.json"
+    reviewer = json.loads(snapshot_path.read_text())["roles"]["reviewer"]
+    assert reviewer["rules"] == ["原项目审查规则"]
+    assert reviewer["timeout_sec"] == 125
+    assert reviewer["max_budget_usd"] == 2.5
+    assert ctrl.get_status(first.run_id).configuration_versions["roles.reviewer.rules"] > 0
+
+    # Once imported, edits to legacy keys do not silently compete with AgentForge versions.
+    config.agent.roles["reviewer"].rules = ["过期 YAML 的改动"]
+    config.guardrails.step_timeout_sec = 450
+    save_config(repo, config)
+    second = create_run(ctrl, "verify", "after-migration")
+    await ctrl.execute_run(second.run_id)
+    assert calls[-1].timeout_sec == 125
+    assert "原项目审查规则" in calls[-1].prompt
+    assert "过期 YAML 的改动" not in calls[-1].prompt

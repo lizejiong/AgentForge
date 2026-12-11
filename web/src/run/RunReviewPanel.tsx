@@ -182,7 +182,7 @@ function SuggestionCard({ item, report, url, data, refresh }: {
                 <pre>{version.value === null || version.value.includes('{"follow_shared": true}') ? "继承共享默认" : renderValue(JSON.parse(version.value) as Value)}</pre>
                 {!versions.some((other) => other.scope === version.scope && other.revision > version.revision) ? (
                   <button type="button" className="secondary compact" disabled={busy}
-                    onClick={() => prepareRestore(0, version.scope === "shared" ? "shared" : "project")}>恢复初始配置</button>
+                    onClick={() => prepareRestore(0, version.scope === "shared" ? "shared" : "project")}>{version.scope === "shared" ? "恢复共享基线" : "移除项目覆盖"}</button>
                 ) : (
                   <button type="button" className="secondary compact" disabled={busy}
                     onClick={() => prepareRestore(version.revision, version.scope === "shared" ? "shared" : "project")}>预览恢复此版本</button>

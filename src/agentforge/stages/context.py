@@ -28,7 +28,6 @@ from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.store import EventLog, RunRecord, StateStore, StepStateRecord, utc_now_iso
 from agentforge.prompts.assembler import AssembledPrompt, extract_json_block
-from agentforge.prompts.guidance import GUIDANCE
 from agentforge.reviews.versions import ConfigurationSnapshot
 
 T = TypeVar("T", bound=BaseModel)
@@ -100,26 +99,14 @@ class StageContext:
     def resolve_role(self, role: RoleName) -> tuple[AgentAdapter, ResolvedRole]:
         assert self.role_resolver is not None
         resolved = self.role_resolver.resolve(role)
-        if self.review_configuration is not None:
-            entry = self.review_configuration.values.get(f"roles.{role}.rules")
-            rules = entry.value if entry else resolved.rules
-            role_cfg = self.role_resolver.config.agent.roles.get(role)
-            resolved = replace(
-                resolved, rules=tuple(rules), prompt_text=self.review_configuration.role_prompts.get(role, resolved.prompt_text),
-                timeout_sec=(role_cfg.timeout_sec if role_cfg and role_cfg.timeout_sec is not None
-                             else self.config.guardrails.step_timeout_sec),
-                max_budget_usd=(role_cfg.max_budget_usd if role_cfg and role_cfg.max_budget_usd is not None
-                                else self.config.guardrails.max_budget_usd),
-            )
         adapter = self.adapter_factory(resolved.cli)
         return adapter, resolved
 
     def render_prompt(self, assembled: AssembledPrompt) -> str:
-        key = assembled.prompt_id
-        if self.review_configuration is not None and key in GUIDANCE:
-            guidance = self.review_configuration.values.get(f"prompts.{key}")
-            if guidance:
-                assembled = replace(assembled, protocol_block=assembled.protocol_block.replace(GUIDANCE[key], guidance.value, 1))
+        if self.review_configuration is not None and assembled.guidance_block:
+            guidance = self.review_configuration.values.get(f"prompts.{assembled.prompt_id}")
+            if guidance and isinstance(guidance.value, str):
+                assembled = replace(assembled, guidance_block=guidance.value)
         return assembled.render()
 
     def check_session_resume(
@@ -471,12 +458,8 @@ async def invoke_structured_with_self_heal(
             _, tripped = ctx.record_step_error(step_key, stage, err_msg, category="agent_exec")
             if tripped or attempt_idx >= max_retries:
                 ctx.escalate(step_key, "ESCALATED_OTHER", f"Step {step_key} failed: {err_msg}")
-            current_assembled = AssembledPrompt(
-                prompt_id=assembled.prompt_id,
-                role_name=assembled.role_name,
-                role_instructions=assembled.role_instructions,
-                skills_block=assembled.skills_block,
-                protocol_block=assembled.protocol_block,
+            current_assembled = replace(
+                assembled,
                 task_payload=(
                     f"上一次调用执行失败：\n{err_msg}\n\n请重新完成本次任务：\n{assembled.task_payload}"
                 ),
@@ -505,12 +488,8 @@ async def invoke_structured_with_self_heal(
                 "ESCALATED_CHECK_FAILED",
                 f"Schema validation failed after {attempt_idx + 1} attempt(s) in {step_key}: {err_summary}",
             )
-        current_assembled = AssembledPrompt(
-            prompt_id=assembled.prompt_id,
-            role_name=assembled.role_name,
-            role_instructions=assembled.role_instructions,
-            skills_block=assembled.skills_block,
-            protocol_block=assembled.protocol_block,
+        current_assembled = replace(
+            assembled,
             task_payload=(
                 f"你上一次的输出未通过严格 Schema 校验，具体错误如下：\n{err_summary}\n\n"
                 f"请精准修复上述字段问题，并返回符合 Schema 的合法 JSON 对象。\n\n"

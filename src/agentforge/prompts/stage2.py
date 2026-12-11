@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from agentforge.config.roles import ResolvedRole
 from agentforge.prompts.assembler import AssembledPrompt, assemble_prompt
-from agentforge.prompts.guidance import GUIDANCE
 
 
 def build_req_context_prompt(
@@ -17,7 +16,6 @@ def build_req_context_prompt(
     mode_hint = "轻量快速澄清（最多提出 3 个最关键的问题）" if lite else "完整的仓库上下文分析与需求澄清"
     protocol = (
         f"你当前以【只读模式】为 AgentForge 执行：{mode_hint}。\n"
-        f"{GUIDANCE['stage2.clarify']}\n"
         "请用中文输出一份清晰的 Markdown 格式仓库上下文说明（`repo-context.md`），然后换行输出精确分隔符：\n"
         "===QUESTIONS_JSON===\n"
         "并在分隔符后输出一个 JSON 对象，格式如下：\n"
@@ -56,7 +54,6 @@ def build_plan_dag_prompt(
         else ""
     )
     protocol = (
-        f"{GUIDANCE['stage2.plan_dag']}\n"
         "强约束规则：\n"
         "- 每个任务使用 `TASK-001`、`TASK-002` 等递增编号。\n"
         "- 预计修改文件（`expected_files`）存在交集的任务，必须通过 `depends_on` 声明串行依赖，严禁同波次并行修改同一文件。\n"
@@ -79,7 +76,6 @@ def build_task_coding_prompt(
 ) -> AssembledPrompt:
     protocol = (
         "你当前处于【读写模式】，运行在本次任务专属的隔离 Git Worktree 中。\n"
-        f"{GUIDANCE['stage2.task_coding']}\n"
         "红线约束：\n"
         "- 仅改动与本任务相关的文件，禁止修改 `.agentforge/runs/*/spec/*` 及无关模块。\n"
         "- 严禁遗留 `TODO:`、`FIXME:`、`NotImplementedError`、`todo!()` 等占位符或空实现。\n"
@@ -102,7 +98,6 @@ def build_merge_conflict_prompt(
 ) -> AssembledPrompt:
     protocol = (
         "你当前处于【读写模式】，正在隔离的任务 Worktree 中解决 Git 合并冲突。\n"
-        f"{GUIDANCE['stage2.merge_conflict']}"
     )
     payload = f"任务 ID：{task_id}\n冲突文件：{', '.join(conflicted_files)}"
     return assemble_prompt("stage2.merge_conflict", protocol=protocol, payload=payload, role=role)
@@ -115,7 +110,6 @@ def build_rework_prompt(
     role: ResolvedRole | None = None,
 ) -> AssembledPrompt:
     protocol = (
-        f"{GUIDANCE['stage2.rework']}\n"
         "红线约束：严禁修改 `.agentforge/runs/*/spec/*`，严禁硬编码密钥或遗留占位符。"
     )
     payload = f"失败详情：\n{failure_report[:6000]}\n\n规格参考：\n{spec_summary[:4000]}"

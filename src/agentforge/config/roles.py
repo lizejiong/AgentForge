@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -115,11 +116,20 @@ class RoleResolver:
         self.repo_root = repo_root.resolve() if repo_root else None
         self.org_config_path = org_config_path.resolve() if org_config_path else None
         self.layer_agent_dicts = layer_agent_dicts or {}
+        self._frozen_prompts: dict[str, str] = {}
         self.skill_loader = SkillLoader(
             settings=config.agent.skills,
             repo_root=self.repo_root,
             org_config_path=self.org_config_path,
         )
+
+    def with_frozen_config(
+        self, config: AgentForgeConfig, prompts: dict[str, str]
+    ) -> RoleResolver:
+        resolver = copy(self)
+        resolver.config = config
+        resolver._frozen_prompts = prompts
+        return resolver
 
     def _allowed_prompt_roots(self) -> list[Path]:
         roots: list[Path] = []
@@ -223,10 +233,13 @@ class RoleResolver:
 
         # 3. Prompt & rules (role-scoped)
         prompt_parts: list[str] = []
-        if role_cfg.prompt_file:
-            prompt_parts.append(self._load_prompt_file(role_cfg.prompt_file))
-        if role_cfg.prompt and role_cfg.prompt.strip():
-            prompt_parts.append(role_cfg.prompt.strip())
+        if role_name in self._frozen_prompts:
+            prompt_parts.append(self._frozen_prompts[role_name])
+        else:
+            if role_cfg.prompt_file:
+                prompt_parts.append(self._load_prompt_file(role_cfg.prompt_file))
+            if role_cfg.prompt and role_cfg.prompt.strip():
+                prompt_parts.append(role_cfg.prompt.strip())
         prompt_text = "\n\n".join(p for p in prompt_parts if p)
         if prompt_text:
             field_sources["prompt"] = (

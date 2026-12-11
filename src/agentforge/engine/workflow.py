@@ -10,6 +10,7 @@ from typing import Any, Callable
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
 from agentforge.config.loader import build_role_resolver, load_config
+from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
@@ -84,11 +85,13 @@ class WorkflowEngine:
     def review_snapshot_path(self, run_slug: str) -> Path:
         return self.run_state_dir(run_slug) / "configuration_snapshot.json"
 
-    def _freeze_review_configuration(self, run: RunRecord, resolver) -> ConfigurationSnapshot:
+    def _freeze_review_configuration(self, run: RunRecord, resolver: RoleResolver) -> ConfigurationSnapshot:
         path = self.review_snapshot_path(run.run_slug)
         if path.is_file():
             return ConfigurationSnapshot.model_validate_json(path.read_bytes())
-        snapshot = ReviewDatabase().snapshot(resolver, run.project_id)
+        database = ReviewDatabase()
+        database.migrate(resolver, run.project_id)
+        snapshot = database.snapshot(resolver, run.project_id)
         revision_path = self.run_state_dir(run.run_slug) / "source_revision.txt"
         revision_path.write_text(source_revision() or "", encoding="utf-8")
         with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
@@ -196,10 +199,9 @@ class WorkflowEngine:
                 config_override=self._explicit_config,
             )
             frozen_configuration = self._freeze_review_configuration(run, role_resolver)
-            effective_config = role_resolver.config.model_copy(update={
-                "guardrails": frozen_configuration.guardrails(role_resolver.config.guardrails)
-            })
-            # Persist immutable role_snapshot.json once per run for future eval/retro attribution
+            role_resolver = frozen_configuration.apply(role_resolver)
+            effective_config = role_resolver.config
+            # Snapshot the same resolved roles used by stage invocations.
             snap_path = self.run_state_dir(run.run_slug) / "role_snapshot.json"
             if not snap_path.is_file():
                 snap_path.parent.mkdir(parents=True, exist_ok=True)

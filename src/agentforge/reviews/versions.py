@@ -13,9 +13,13 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
-from agentforge.config.loader import CONFIG_REL_PATH, default_global_config_path
+from agentforge.config.loader import (
+    CONFIG_REL_PATH,
+    default_global_config_path,
+    load_config_with_layers,
+)
 from agentforge.config.roles import RoleResolver
-from agentforge.config.schema import ALL_ROLES, GuardrailsConfig
+from agentforge.config.schema import ALL_ROLES, GuardrailsConfig, RoleConfig
 from agentforge.kernel.store import utc_now_iso
 from agentforge.prompts.guidance import GUIDANCE
 
@@ -31,12 +35,20 @@ def fingerprint(data: object) -> str:
 class PublishedValue(BaseModel):
     revision: int = 0
     value: Value
-    follow_shared: bool = False
 
 
 class ConfigurationSnapshot(BaseModel):
     values: dict[str, PublishedValue]
     role_prompts: dict[str, str] = Field(default_factory=dict)
+
+    def apply(self, resolver: RoleResolver) -> RoleResolver:
+        config = resolver.config.model_copy(deep=True)
+        config.guardrails = self.guardrails(config.guardrails)
+        for role in ALL_ROLES:
+            entry = self.values.get(f"roles.{role}.rules")
+            if entry and isinstance(entry.value, list):
+                config.agent.roles.setdefault(role, RoleConfig()).rules = entry.value
+        return resolver.with_frozen_config(config, self.role_prompts)
 
     def guardrails(self, original: GuardrailsConfig) -> GuardrailsConfig:
         raw = original.model_dump()
@@ -68,19 +80,20 @@ def validate_change(target: str, value: Value) -> None:
 class ReviewDatabase:
     def __init__(self, path: Path | None = None):
         configured = os.environ.get("AGENTFORGE_REVIEW_DB")
+        self._initialized = False
         self.path = path or (
             Path(configured).expanduser().resolve()
             if configured
             else default_global_config_path().with_name("run-reviews.db")
         )
 
-    @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=15)
-        conn.row_factory = sqlite3.Row
-        try:
+    def _initialize(self, conn: sqlite3.Connection) -> None:
+        if self._initialized:
+            return
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS versions (
                     revision INTEGER PRIMARY KEY, scope TEXT NOT NULL, target TEXT NOT NULL,
                     value TEXT, created_at TEXT NOT NULL, review_id TEXT, suggestion_id TEXT
@@ -95,12 +108,50 @@ class ReviewDatabase:
                     review_id TEXT NOT NULL, suggestion_id TEXT NOT NULL, action TEXT NOT NULL,
                     result TEXT NOT NULL, PRIMARY KEY(review_id, suggestion_id, action)
                 );
+                CREATE TABLE IF NOT EXISTS migrated_projects (project_id TEXT PRIMARY KEY);
+                PRAGMA user_version=1;
+                COMMIT;
             """)
-            conn.execute("BEGIN IMMEDIATE")
+        self._initialized = True
+
+    @contextmanager
+    def transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            self._initialize(conn)
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
         finally:
             conn.close()
+
+    def migrate(self, resolver: RoleResolver, project_id: str) -> None:
+        """Import effective values for explicit project settings once."""
+        lookup = "SELECT 1 FROM migrated_projects WHERE project_id=?"
+        with self.transaction(write=False) as conn:
+            if conn.execute(lookup, (project_id,)).fetchone():
+                return
+        targets = _legacy_targets(resolver)
+        with self.transaction() as conn:
+            if conn.execute(lookup, (project_id,)).fetchone():
+                return
+            existing = {
+                row["target"]
+                for row in conn.execute(
+                    "SELECT DISTINCT target FROM versions WHERE scope=?", (project_id,)
+                )
+            }
+            for target in sorted(targets - existing):
+                _, name, *_ = target.split(".")
+                value = (
+                    list(resolver.resolve(name, load_skills=False).rules)
+                    if target.startswith("roles.")
+                    else getattr(resolver.config.guardrails, name)
+                )
+                self.publish(conn, project_id, target, value, None, None)
+            conn.execute("INSERT INTO migrated_projects VALUES (?)", (project_id,))
 
     @staticmethod
     def active(
@@ -118,12 +169,11 @@ class ReviewDatabase:
         active = {}
         for row in entries:
             value = json.loads(row["value"])
-            inheritance = isinstance(value, dict) and value.get("follow_shared") is True
-            active[(row["scope"], row["target"])] = PublishedValue(
-                revision=row["revision"],
-                value=None if inheritance else value,
-                follow_shared=inheritance,
-            )
+            # Previous builds represented an inherited value with a marker.
+            if not isinstance(value, dict):
+                active[(row["scope"], row["target"])] = PublishedValue(
+                    revision=row["revision"], value=value
+                )
         return active
 
     @staticmethod
@@ -132,10 +182,9 @@ class ReviewDatabase:
         scope: str,
         target: str,
         value: Value,
-        review_id: str,
-        suggestion_id: str,
+        review_id: str | None,
+        suggestion_id: str | None,
         *,
-        inherit: bool = False,
         clear: bool = False,
     ) -> int:
         cursor = conn.execute(
@@ -146,9 +195,7 @@ class ReviewDatabase:
             (
                 scope,
                 target,
-                None
-                if clear
-                else json.dumps({"follow_shared": True} if inherit else value, ensure_ascii=False),
+                None if clear else json.dumps(value, ensure_ascii=False),
                 utc_now_iso(),
                 review_id,
                 suggestion_id,
@@ -167,35 +214,34 @@ class ReviewDatabase:
         if conn is not None:
             published = self.active(conn, project_id)
         elif self.path.is_file():
-            with self.transaction() as tx:
+            with self.transaction(write=False) as tx:
                 published = self.active(tx, project_id)
         else:
             published = {}
         if exclude is not None:
             published.pop(exclude, None)
-        resolved = resolver.resolve_all(load_skills=False)
+        baseline, _, _ = load_config_with_layers(resolver.repo_root, organization_only=True)
         defaults = {f"prompts.{key}": value for key, value in GUIDANCE.items()}
-        defaults.update({f"roles.{key}.rules": list(role.rules) for key, role in resolved.items()})
         defaults.update(
-            {f"steps.{key}": getattr(resolver.config.guardrails, key) for key in FIELDS}
+            {
+                f"roles.{key}.rules": baseline.agent.roles.get(key, RoleConfig()).rules
+                for key in ALL_ROLES
+            }
         )
-        overrides = local_targets(resolver)
-        values = {}
-        for key, value in defaults.items():
-            local = published.get((project_id, key))
-            shared = published.get((SHARED, key))
-            if local and not local.follow_shared:
-                values[key] = local
-            elif shared and (local or key not in overrides):
-                values[key] = shared
-            else:
-                values[key] = PublishedValue(value=value)
+        defaults.update({f"steps.{key}": getattr(baseline.guardrails, key) for key in FIELDS})
+        values = {
+            key: published.get(
+                (project_id, key), published.get((SHARED, key), PublishedValue(value=value))
+            )
+            for key, value in defaults.items()
+        }
+        resolved = resolver.resolve_all(load_skills=False)
         return ConfigurationSnapshot(
             values=values, role_prompts={key: role.prompt_text for key, role in resolved.items()}
         )
 
 
-def local_targets(resolver: RoleResolver) -> set[str]:
+def _legacy_targets(resolver: RoleResolver) -> set[str]:
     """Targets already overridden by a repository or requirement before managed versions."""
     targets = set()
     for layer in ("project", "repo"):
