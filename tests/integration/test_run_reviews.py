@@ -392,16 +392,23 @@ def test_preview_migrates_an_older_run_and_warns_once_on_legacy_config_edits(
     assert "roles.reviewer.rules" in caplog.text
 
 
-@pytest.mark.parametrize("web_exit", [0, 1])
+@pytest.mark.parametrize(
+    "web_exit, symlink", [(0, None), (1, None), (0, "mount"), (0, "destination")]
+)
 async def test_stage_draft_builds_from_staged_web_and_only_stages_fresh_assets(
     tmp_path,
     monkeypatch,
     web_exit,
+    symlink,
 ):
     from agentforge.reviews import github
     from tests.integration.helpers import git_command
 
     repo = init_sample_git_repo(tmp_path)
+    if symlink == "mount":
+        mount = tmp_path / "mount"
+        mount.symlink_to(tmp_path, target_is_directory=True)
+        repo = mount / repo.name
     web = repo / "web"
     web.mkdir()
     (web / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
@@ -417,6 +424,11 @@ async def test_stage_draft_builds_from_staged_web_and_only_stages_fresh_assets(
     (dist / "index.html").write_text("agent supplied build")
     (dist / "leftover.js").write_text("ignore this")
 
+    if symlink == "destination":
+        original = repo / "redirected"
+        dist.rename(original)
+        dist.symlink_to(original, target_is_directory=True)
+
     async def fake_check(workspace, name, args, env):
         assert workspace != web
         assert (workspace / "index.html").read_text() == "approved web source"
@@ -429,11 +441,15 @@ async def test_stage_draft_builds_from_staged_web_and_only_stages_fresh_assets(
 
     monkeypatch.setattr(github, "_check", fake_check)
     results = await github.stage_draft(repo, base)
-    assert all(check.passed for check in results) == (web_exit == 0)
+    failed = bool(web_exit) or symlink == "destination"
+    assert all(check.passed for check in results) == (not failed)
+    if symlink == "destination":
+        assert results[-1].status == "无法写入产物"
+        assert (original / "index.html").read_text() == "agent supplied build"
     changed = git_command(repo, "diff", "--cached", "--name-only").splitlines()
     assert "web/index.html" in changed
     assert f"{github.UI_DIST}/leftover.js" not in changed
-    if web_exit:
+    if failed:
         assert changed == ["web/index.html"]
     else:
         assert f"{github.UI_DIST}/font.woff2" in changed

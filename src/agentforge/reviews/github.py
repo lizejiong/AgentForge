@@ -158,7 +158,7 @@ async def build_web(workspace: Path) -> list[CheckResult]:
         if build.passed:
             if not (output / "index.html").is_file():
                 return [install, CheckResult("Web 构建", "缺少产物", "构建未生成 index.html。")]
-            destination = workspace / UI_DIST
+            destination = workspace.resolve() / UI_DIST
             if destination.resolve() != destination:
                 return [install, CheckResult("Web 构建", "无法写入产物", "目标目录包含符号链接。")]
             destination.parent.mkdir(parents=True, exist_ok=True)
