@@ -9,6 +9,7 @@ import re
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from agentforge.kernel.redactor import redact_text
 from agentforge.reviews.report import SOURCE_REPO, Review, Suggestion
@@ -67,29 +68,46 @@ async def command(cwd: Path, *argv: str) -> str:
     return stdout
 
 
+def draft_environment(workspace: Path, state_root: Path) -> dict[str, str]:
+    return {
+        "PYTHONPATH": str(workspace / "src"),
+        "AGENTFORGE_HUB": str(state_root),
+        "AGENTFORGE_ORG_CONFIG": str(state_root / "org-config.yaml"),
+        "AGENTFORGE_REVIEW_DB": str(state_root / "run-reviews.db"),
+        "GITHUB_TOKEN": "",
+        "GH_TOKEN": "",
+        "GITHUB_ENTERPRISE_TOKEN": "",
+        "GH_ENTERPRISE_TOKEN": "",
+        "GH_CONFIG_DIR": str(state_root / "gh"),
+    }
+
+
 async def verify(workspace: Path) -> str:
     checks = (
         ("Ruff", ("-m", "ruff", "check", "src", "tests")),
         ("Pytest", ("-m", "pytest", "-q", "-m", "not live")),
     )
     reports = []
-    for label, args in checks:
-        try:
-            code, out, err = await _run(
-                workspace,
-                (sys.executable, *args),
-                timeout=300,
-                env_extra={"PYTHONPATH": str(workspace / "src")},
-            )
-            summary = redact_text("\n".join(part for part in (out, err) if part))[-1600:]
-            reports.append(
-                f"### {label}（退出码 {code}）\n\n"
-                + "\n".join(f"    {line}" for line in summary.splitlines())
-            )
-        except TimeoutError:
-            reports.append(f"### {label}（超过 300 秒）")
-        except ValueError as exc:
-            reports.append(f"### {label}（启动失败）\n\n{exc}")
+    with TemporaryDirectory(prefix="agentforge-pr-check-", dir=workspace.parent) as scratch:
+        state_root = Path(scratch)
+        verify_env = draft_environment(workspace, state_root)
+        for label, args in checks:
+            try:
+                code, out, err = await _run(
+                    workspace,
+                    (sys.executable, *args),
+                    timeout=300,
+                    env_extra=verify_env,
+                )
+                summary = redact_text("\n".join(part for part in (out, err) if part))[-1600:]
+                reports.append(
+                    f"### {label}（退出码 {code}）\n\n"
+                    + "\n".join(f"    {line}" for line in summary.splitlines())
+                )
+            except TimeoutError:
+                reports.append(f"### {label}（超过 300 秒）")
+            except ValueError as exc:
+                reports.append(f"### {label}（启动失败）\n\n{exc}")
     return "\n\n".join(reports)
 
 

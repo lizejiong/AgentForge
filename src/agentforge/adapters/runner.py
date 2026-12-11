@@ -76,12 +76,15 @@ class InvocationRunner:
         run_slug: str,
         event_log: EventLog | None = None,
         run_lock: RunLock | None = None,
+        *,
+        env_overrides: dict[str, str] | None = None,
     ) -> None:
         self.store = store
         self.state_root = state_root
         self.run_slug = run_slug
         self.event_log = event_log
         self.run_lock = run_lock
+        self.env_overrides = env_overrides or {}
         self._caps_cache: dict[str, CapabilityMatrix] = {}
 
     async def get_capabilities(self, adapter: AgentAdapter) -> CapabilityMatrix:
@@ -180,6 +183,7 @@ class InvocationRunner:
 
             env = os.environ.copy()
             env.update(plan.env_extra)
+            env.update(self.env_overrides)
 
             proc = await asyncio.create_subprocess_exec(
                 plan.program,

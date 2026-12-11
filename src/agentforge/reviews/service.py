@@ -24,7 +24,7 @@ from agentforge.config.schema import AgentName
 from agentforge.kernel.redactor import redact_obj, redact_text
 from agentforge.kernel.store import EventLog, SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.assembler import extract_json_block
-from agentforge.reviews.github import create_draft, source_repository
+from agentforge.reviews.github import create_draft, draft_environment, source_repository
 from agentforge.reviews.report import (
     SOURCE,
     STOPPED,
@@ -288,7 +288,12 @@ class ReviewService:
         cli = TypeAdapter(AgentName).validate_python(cli_override) if cli_override else resolved.cli
         use_role_defaults = cli == resolved.cli
         model = os.environ.get(f"{prefix}_MODEL", resolved.model if use_role_defaults else None)
-        runner = InvocationRunner(SqliteStateStore(root / "telemetry.db"), root, "review")
+        runner = InvocationRunner(
+            SqliteStateStore(root / "telemetry.db"),
+            root,
+            "review",
+            env_overrides=draft_environment(workspace, root / "draft-state") if write else None,
+        )
         result = await runner.invoke(
             ctrl.adapter_factory(cli),
             TaskDelegation(

@@ -199,7 +199,10 @@ async def test_code_suggestion_creates_one_draft_only_after_confirmation(
         if delegation.step_key == "Review-Implement":
             assert delegation.workspace_path.name == "source"
             assert "固定回归用例" in delegation.prompt
-            return MockResponse(text_output="固定回归用例通过")
+            return MockResponse(
+                text_output="固定回归用例通过",
+                custom_python_code="import os; assert '/draft-state/' in os.environ['AGENTFORGE_REVIEW_DB']",
+            )
         return MockResponse()
 
     ctrl = mock_workflow(repo, handler)
