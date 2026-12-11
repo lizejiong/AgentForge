@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable
 
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
 from agentforge.config.loader import build_role_resolver, load_config
+from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
@@ -16,6 +18,8 @@ from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.reconciler import Reconciler
 from agentforge.kernel.store import EventLog, RunRecord, StateStore
+from agentforge.reviews.report import source_revision
+from agentforge.reviews.versions import ConfigurationSnapshot, ReviewDatabase
 from agentforge.stages.context import CrossStageRollbackSignal, StageContext, StagePauseSignal
 from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
@@ -77,6 +81,28 @@ class WorkflowEngine:
             return json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             return {}
+
+    def review_snapshot_path(self, run_slug: str) -> Path:
+        return self.run_state_dir(run_slug) / "configuration_snapshot.json"
+
+    def _freeze_review_configuration(self, run: RunRecord, resolver: RoleResolver) -> ConfigurationSnapshot:
+        path = self.review_snapshot_path(run.run_slug)
+        if path.is_file():
+            return ConfigurationSnapshot.model_validate_json(path.read_bytes())
+        database = ReviewDatabase()
+        database.migrate(resolver, run.project_id)
+        snapshot = database.snapshot(resolver, run.project_id)
+        revision_path = self.run_state_dir(run.run_slug) / "source_revision.txt"
+        revision_path.write_text(source_revision() or "", encoding="utf-8")
+        with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            try:
+                handle.write(snapshot.model_dump_json().encode())
+                handle.close()
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+        return snapshot
 
     async def execute_run(
         self,
@@ -172,8 +198,10 @@ class WorkflowEngine:
                 project_agent_override=project_agent_override if isinstance(project_agent_override, dict) else None,
                 config_override=self._explicit_config,
             )
+            frozen_configuration = self._freeze_review_configuration(run, role_resolver)
+            role_resolver = frozen_configuration.apply(role_resolver)
             effective_config = role_resolver.config
-            # Persist immutable role_snapshot.json once per run for future eval/retro attribution
+            # Snapshot the same resolved roles used by stage invocations.
             snap_path = self.run_state_dir(run.run_slug) / "role_snapshot.json"
             if not snap_path.is_file():
                 snap_path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,6 +234,7 @@ class WorkflowEngine:
                 run_lock=lock,
                 adapter_factory=self.adapter_factory,
                 role_resolver=role_resolver,
+                review_configuration=frozen_configuration,
                 skip_plan_approval=bool(meta.get("skip_plan_approval", False)),
                 requirement_text=str(meta.get("requirement_text", "")),
                 manual_spec_text=str(meta.get("manual_spec_text", "")),
@@ -246,13 +275,13 @@ class WorkflowEngine:
                 idx += 1
             except CrossStageRollbackSignal as rb:
                 new_rollbacks = ctx.run.cross_stage_rollbacks + 1
-                if new_rollbacks > self.config.guardrails.max_cross_stage_rollbacks:
+                if new_rollbacks > ctx.config.guardrails.max_cross_stage_rollbacks:
                     ctx.run = self.store.update_run(
                         ctx.run.run_id,
                         status="ESCALATED",
                         pause_reason="ESCALATED_CHECK_FAILED",
                         pause_context={
-                            "message": f"Cross-stage rollback cap ({self.config.guardrails.max_cross_stage_rollbacks}) exceeded: {rb.reason}",
+                            "message": f"Cross-stage rollback cap ({ctx.config.guardrails.max_cross_stage_rollbacks}) exceeded: {rb.reason}",
                             "rollback_target": rb.target_stage,
                         },
                         paused_head_sha=self.git.get_head_sha(ctx.integration_dir),

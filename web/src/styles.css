@@ -3259,3 +3259,22 @@ tbody tr:hover td {
   gap: 8px;
   margin-top: 12px;
 }
+
+.run-review .finding-card {
+  margin-top: 12px;
+}
+
+.review-diff {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 12px;
+}
+
+.review-diff pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-project {
+  margin-inline-start: 12px;
+}

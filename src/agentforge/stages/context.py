@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -28,6 +28,7 @@ from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.store import EventLog, RunRecord, StateStore, StepStateRecord, utc_now_iso
 from agentforge.prompts.assembler import AssembledPrompt, extract_json_block
+from agentforge.reviews.versions import ConfigurationSnapshot
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -66,6 +67,7 @@ class StageContext:
     run_lock: RunLock | None = None
     adapter_factory: Callable[[str], AgentAdapter] = get_adapter
     role_resolver: RoleResolver | None = None
+    review_configuration: ConfigurationSnapshot | None = None
     skip_plan_approval: bool = False
     requirement_text: str = ""
     manual_spec_text: str = ""
@@ -99,6 +101,13 @@ class StageContext:
         resolved = self.role_resolver.resolve(role)
         adapter = self.adapter_factory(resolved.cli)
         return adapter, resolved
+
+    def render_prompt(self, assembled: AssembledPrompt) -> str:
+        if self.review_configuration is not None and assembled.guidance_block:
+            guidance = self.review_configuration.values.get(f"prompts.{assembled.prompt_id}")
+            if guidance and isinstance(guidance.value, str):
+                assembled = replace(assembled, guidance_block=guidance.value)
+        return assembled.render()
 
     def check_session_resume(
         self,
@@ -154,7 +163,7 @@ class StageContext:
             task_id=task_id,
             mode="workspace_write",
             objective=objective,
-            prompt=assembled.render(),
+            prompt=self.render_prompt(assembled),
             workspace_path=workspace_path,
             workspace_commit_sha=workspace_commit_sha,
             output_dir=workspace_path,
@@ -263,6 +272,10 @@ class StageContext:
             sig,
             threshold=self.config.guardrails.max_same_error_repeats,
         )
+        self.event_log.append("step.error", step_key=step_key, payload={
+            "cycle": self.run.current_cycle, "category": category, "message": error_text[:800],
+            "repeated": new_cnt,
+        })
         attempt = (existing.attempt + 1) if existing else 1
         rec = self.upsert_step(
             step_key,
@@ -320,7 +333,7 @@ async def invoke_readonly_isolated(
         step_key=step_key,
         mode="read_only",
         objective=objective,
-        prompt=assembled.render(),
+        prompt=ctx.render_prompt(assembled),
         workspace_path=ro_wt,
         workspace_commit_sha=integ_head,
         output_dir=output_dir,
@@ -445,12 +458,8 @@ async def invoke_structured_with_self_heal(
             _, tripped = ctx.record_step_error(step_key, stage, err_msg, category="agent_exec")
             if tripped or attempt_idx >= max_retries:
                 ctx.escalate(step_key, "ESCALATED_OTHER", f"Step {step_key} failed: {err_msg}")
-            current_assembled = AssembledPrompt(
-                prompt_id=assembled.prompt_id,
-                role_name=assembled.role_name,
-                role_instructions=assembled.role_instructions,
-                skills_block=assembled.skills_block,
-                protocol_block=assembled.protocol_block,
+            current_assembled = replace(
+                assembled,
                 task_payload=(
                     f"上一次调用执行失败：\n{err_msg}\n\n请重新完成本次任务：\n{assembled.task_payload}"
                 ),
@@ -479,12 +488,8 @@ async def invoke_structured_with_self_heal(
                 "ESCALATED_CHECK_FAILED",
                 f"Schema validation failed after {attempt_idx + 1} attempt(s) in {step_key}: {err_summary}",
             )
-        current_assembled = AssembledPrompt(
-            prompt_id=assembled.prompt_id,
-            role_name=assembled.role_name,
-            role_instructions=assembled.role_instructions,
-            skills_block=assembled.skills_block,
-            protocol_block=assembled.protocol_block,
+        current_assembled = replace(
+            assembled,
             task_payload=(
                 f"你上一次的输出未通过严格 Schema 校验，具体错误如下：\n{err_summary}\n\n"
                 f"请精准修复上述字段问题，并返回符合 Schema 的合法 JSON 对象。\n\n"

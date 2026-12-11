@@ -6,7 +6,7 @@ ADD https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-exec-s
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl git ripgrep \
+    && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl gh git ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=bind,from=codex_archives,target=/tmp/codex-release set -eu; \
@@ -29,7 +29,7 @@ WORKDIR /opt/agentforge
 COPY pyproject.toml ./
 COPY docs/PRD.md ./docs/
 COPY src ./src
-RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' \
+RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' 'pytest-asyncio>=0.24.0' 'httpx>=0.27.0' 'ruff>=0.7.0' \
     && useradd --create-home --uid 1000 agentforge \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.codex \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.gemini \

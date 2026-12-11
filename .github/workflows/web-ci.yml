@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "web/**"
+      - "src/agentforge/ui_dist/**"
       - ".github/workflows/web-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "web/**"
+      - "src/agentforge/ui_dist/**"
       - ".github/workflows/web-ci.yml"
 
 concurrency:
@@ -39,3 +41,10 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
+      - name: Verify committed Web assets
+        run: |
+          changes="$(git status --porcelain -- ../src/agentforge/ui_dist)"
+          if [ -n "$changes" ]; then
+            printf '%s\n' "$changes"
+            exit 1
+          fi

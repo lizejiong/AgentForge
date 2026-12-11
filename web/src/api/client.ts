@@ -163,6 +163,7 @@ export interface CostBreakdown {
 }
 
 export interface RunSnapshot {
+  configuration_versions?: Record<string, number>;
   run_id: string;
   project_id: string;
   run_slug: string;

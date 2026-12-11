@@ -134,6 +134,7 @@ def load_config_with_layers(
     repo_root: Path | None = None,
     *,
     project_agent_override: dict[str, Any] | None = None,
+    organization_only: bool = False,
 ) -> tuple[AgentForgeConfig, dict[str, dict[str, Any]], Path | None]:
     """Load 4-layer config and return (config, per-layer agent dicts, org_config_path).
 
@@ -180,6 +181,9 @@ def load_config_with_layers(
                 merged = _deep_merge(merged, profile_cfg)
     if global_agent_acc:
         layer_agent_dicts["global"] = global_agent_acc
+
+    if organization_only:
+        return AgentForgeConfig.model_validate(merged), layer_agent_dicts, org_path
 
     if project_agent_override:
         _validate_agent_cli_switches(merged.get("agent") or {}, project_agent_override)

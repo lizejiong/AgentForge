@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from agentforge.config.roles import ResolvedRole
 from agentforge.config.schema import RoleName
 from agentforge.contracts.spec import QuestionsPayload
+from agentforge.prompts.guidance import GUIDANCE
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class AssembledPrompt:
     role_name: RoleName | None = None
     role_instructions: str = ""
     skills_block: str = ""
+    guidance_block: str = ""
 
     def render(self) -> str:
         sections: list[str] = []
@@ -45,6 +47,12 @@ class AssembledPrompt:
                 f"<protocol_constraints prompt_id=\"{self.prompt_id}\">\n"
                 f"{self.protocol_block.strip()}\n"
                 "</protocol_constraints>"
+            )
+        if self.guidance_block.strip():
+            sections.append(
+                f'<step_guidance prompt_id="{self.prompt_id}">\n'
+                f"{self.guidance_block.strip()}\n"
+                "</step_guidance>"
             )
         if self.task_payload.strip():
             sections.append(
@@ -96,6 +104,7 @@ def assemble_prompt(
         role_instructions=_render_role_instructions(role) if role is not None else "",
         skills_block=_render_skills_block(role) if role is not None else "",
         protocol_block=protocol,
+        guidance_block=GUIDANCE.get(prompt_id, ""),
         task_payload=payload,
     )
 
