@@ -4,6 +4,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from agentforge.config.loader import build_role_resolver, load_config, save_config
 from agentforge.config.schema import RoleConfig
 from agentforge.prompts.guidance import GUIDANCE
@@ -137,8 +139,9 @@ async def test_manual_review_project_and_shared_publication(tmp_path: Path, monk
         )
 
 
+@pytest.mark.parametrize("check_exit", [0, 1])
 async def test_code_suggestion_creates_one_draft_only_after_confirmation(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, check_exit: int
 ) -> None:
     from agentforge.reviews import github
 
@@ -165,13 +168,19 @@ async def test_code_suggestion_creates_one_draft_only_after_confirmation(
             assert "--draft" in argv and "internal/AgentForge" in argv
             body = Path(argv[-1]).read_text()
             assert "固定回归用例" in body
-            assert "Pytest（退出码 0）" in body
+            assert f"Pytest（退出码 {check_exit}）" in body
+            assert ("[Checks Failed]" in argv[argv.index("--title") + 1]) == bool(check_exit)
+            assert body.startswith("**程序检查未通过") == bool(check_exit)
+            commit_args = next(command for command in commands if "commit" in command)
+            reports, status = github._previous_checks("Fix\n\n" + commit_args[-1])
+            assert status == ("failed" if check_exit else "passed")
+            assert f"Pytest（退出码 {check_exit}）" in reports
             return "https://github.com/internal/AgentForge/pull/7"
         return ""
 
     async def fake_verify(workspace):
         assert (workspace / "src").is_dir()
-        return "### Pytest（退出码 0）"
+        return [github.CheckResult("Pytest", f"退出码 {check_exit}")]
 
     monkeypatch.setattr(github, "command", fake_command)
     monkeypatch.setattr(github, "verify", fake_verify)
@@ -273,3 +282,160 @@ async def test_first_run_migrates_project_settings_and_records_the_effective_rol
     assert calls[-1].timeout_sec == 125
     assert "原项目审查规则" in calls[-1].prompt
     assert "过期 YAML 的改动" not in calls[-1].prompt
+
+
+def test_list_persists_interrupted_jobs_without_overwriting_completed_review(tmp_path, monkeypatch):
+    from agentforge.kernel.store import utc_now_iso
+    from agentforge.reviews.report import Review, Suggestion
+    from agentforge.reviews.service import Action, ReviewService
+
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(tmp_path / "reviews.db"))
+    ctrl = mock_workflow(init_sample_git_repo(tmp_path), lambda _: MockResponse())
+    run = create_run(ctrl)
+    service = ReviewService(lambda _: ctrl)
+    item = Suggestion(
+        id="item",
+        kind="code",
+        title="Fix",
+        rationale="Failure observed",
+        verification="Retest",
+        evidence_ids=["run"],
+        proposed_fix="Repair output validation",
+    )
+
+    def pending(review_id):
+        return Review(
+            id=review_id,
+            run_id=run.run_id,
+            project_id=run.project_id,
+            run_revision=run.updated_at,
+            created_at=utc_now_iso(),
+            metrics=[],
+            evidence=[],
+            suggestions=[item],
+        )
+
+    interrupted = pending("interrupted")
+    stale = pending("already-done")
+    completed = stale.model_copy(update={"state": "completed", "conclusion": "完成"})
+    with service.db.transaction() as conn:
+        service._save_review(conn, interrupted)
+        service._save_review(conn, completed)
+        service._save_action(conn, interrupted, item, "pr", Action(status="running"))
+    with service._lease(f"report-{run.run_id}"), service._lease(f"pr-{interrupted.id}-{item.id}"):
+        listing = service.list(run.run_id)
+        assert next(r for r in listing["reviews"] if r.id == interrupted.id).state == "running"
+        assert listing["actions"][f"{interrupted.id}/{item.id}/pr"].status == "running"
+    listing = service.list(run.run_id)
+    assert next(r for r in listing["reviews"] if r.id == interrupted.id).state == "failed"
+    assert service._recover_review(stale) == completed
+    with service.db.transaction(write=False) as conn:
+        assert service._review(conn, run.run_id, interrupted.id).state == "failed"
+        assert service._action(conn, interrupted.id, item.id, "pr").status == "failed"
+
+
+def test_preview_migrates_an_older_run_and_warns_once_on_legacy_config_edits(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    from agentforge.kernel.store import utc_now_iso
+    from agentforge.reviews.report import Review, Suggestion
+    from agentforge.reviews.service import PublishOptions, ReviewService
+
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(tmp_path / "reviews.db"))
+    repo = init_sample_git_repo(tmp_path)
+    config = load_config(repo)
+    config.agent.roles["reviewer"] = RoleConfig(rules=["旧规则"])
+    save_config(repo, config)
+    ctrl = mock_workflow(repo, lambda _: MockResponse())
+    run = create_run(ctrl)
+    ctrl.store.update_run(run.run_id, status="FAILED")
+    run = ctrl.store.get_run(run.run_id)
+    item = Suggestion(
+        id="item",
+        kind="configuration",
+        title="Fix",
+        rationale="Failure observed",
+        verification="Retest",
+        evidence_ids=["run"],
+        target="roles.reviewer.rules",
+        before=["旧规则"],
+        after=["更新规则"],
+    )
+    report = Review(
+        id="legacy",
+        run_id=run.run_id,
+        project_id=run.project_id,
+        state="completed",
+        run_revision=run.updated_at,
+        created_at=utc_now_iso(),
+        metrics=[],
+        evidence=[],
+        suggestions=[item],
+    )
+    service = ReviewService(lambda _: ctrl)
+    with service.db.transaction() as conn:
+        service._save_review(conn, report)
+
+    options = PublishOptions(scope="project")
+    preview = service.preview(run.run_id, report.id, item.id, options)
+    assert preview.before == ["旧规则"]
+    assert preview.after == ["更新规则"]
+    assert "旧 YAML 受管配置已改动" not in caplog.text
+
+    config.agent.roles["reviewer"].rules = ["过期配置里的新规则"]
+    save_config(repo, config)
+    for _ in range(2):
+        assert service.preview(run.run_id, report.id, item.id, options).before == ["旧规则"]
+    assert caplog.text.count("旧 YAML 受管配置已改动") == 1
+    assert "roles.reviewer.rules" in caplog.text
+
+
+@pytest.mark.parametrize("web_exit", [0, 1])
+async def test_stage_draft_builds_from_staged_web_and_only_stages_fresh_assets(
+    tmp_path,
+    monkeypatch,
+    web_exit,
+):
+    from agentforge.reviews import github
+    from tests.integration.helpers import git_command
+
+    repo = init_sample_git_repo(tmp_path)
+    web = repo / "web"
+    web.mkdir()
+    (web / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (web / "index.html").write_text("before")
+    dist = repo / github.UI_DIST
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("old build")
+    (dist / "old.js").write_text("old bundle")
+    git_command(repo, "add", "web", github.UI_DIST)
+    git_command(repo, "commit", "-m", "Add embedded web fixture")
+    base = git_command(repo, "rev-parse", "HEAD").strip()
+    (web / "index.html").write_text("approved web source")
+    (dist / "index.html").write_text("agent supplied build")
+    (dist / "leftover.js").write_text("ignore this")
+
+    async def fake_check(workspace, name, args, env):
+        assert workspace != web
+        assert (workspace / "index.html").read_text() == "approved web source"
+        if args[1] == "build" and not web_exit:
+            generated = Path(args[-1])
+            generated.mkdir()
+            (generated / "index.html").write_text("program build")
+            (generated / "font.woff2").write_bytes(b"font")
+        return github.CheckResult(name, f"退出码 {web_exit if args[1] == 'build' else 0}")
+
+    monkeypatch.setattr(github, "_check", fake_check)
+    results = await github.stage_draft(repo, base)
+    assert all(check.passed for check in results) == (web_exit == 0)
+    changed = git_command(repo, "diff", "--cached", "--name-only").splitlines()
+    assert "web/index.html" in changed
+    assert f"{github.UI_DIST}/leftover.js" not in changed
+    if web_exit:
+        assert changed == ["web/index.html"]
+    else:
+        assert f"{github.UI_DIST}/font.woff2" in changed
+        assert f"{github.UI_DIST}/old.js" in changed
+        assert git_command(repo, "show", f":{github.UI_DIST}/index.html") == "program build"

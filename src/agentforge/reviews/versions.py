@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -26,6 +27,7 @@ from agentforge.prompts.guidance import GUIDANCE
 Value = str | list[str] | int | float | None
 FIELDS = frozenset(GuardrailsConfig.model_fields) - {"hitl_mode"}
 SHARED = "shared"
+logger = logging.getLogger(__name__)
 
 
 def fingerprint(data: object) -> str:
@@ -90,7 +92,7 @@ class ReviewDatabase:
     def _initialize(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
             return
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
                 BEGIN IMMEDIATE;
@@ -109,7 +111,10 @@ class ReviewDatabase:
                     result TEXT NOT NULL, PRIMARY KEY(review_id, suggestion_id, action)
                 );
                 CREATE TABLE IF NOT EXISTS migrated_projects (project_id TEXT PRIMARY KEY);
-                PRAGMA user_version=1;
+                CREATE TABLE IF NOT EXISTS legacy_project_config (
+                    project_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, last_warning TEXT
+                );
+                PRAGMA user_version=2;
                 COMMIT;
             """)
         self._initialized = True
@@ -128,30 +133,65 @@ class ReviewDatabase:
             conn.close()
 
     def migrate(self, resolver: RoleResolver, project_id: str) -> None:
-        """Import effective values for explicit project settings once."""
-        lookup = "SELECT 1 FROM migrated_projects WHERE project_id=?"
+        """Import legacy overrides once and flag later attempts to edit them in YAML."""
+        lookup = "SELECT baseline, last_warning FROM legacy_project_config WHERE project_id=?"
+        values = _legacy_values(resolver)
+        current = {key: fingerprint(value) for key, value in values.items()}
         with self.transaction(write=False) as conn:
-            if conn.execute(lookup, (project_id,)).fetchone():
-                return
-        targets = _legacy_targets(resolver)
+            legacy = conn.execute(lookup, (project_id,)).fetchone()
+        if legacy is not None and _legacy_warning(legacy, current) == legacy["last_warning"]:
+            return
+
+        changed = []
         with self.transaction() as conn:
-            if conn.execute(lookup, (project_id,)).fetchone():
-                return
-            existing = {
-                row["target"]
-                for row in conn.execute(
-                    "SELECT DISTINCT target FROM versions WHERE scope=?", (project_id,)
+            legacy = conn.execute(lookup, (project_id,)).fetchone()
+            if legacy is None:
+                migrated = conn.execute(
+                    "SELECT 1 FROM migrated_projects WHERE project_id=?", (project_id,)
+                ).fetchone()
+                baseline = dict(current)
+                if migrated:
+                    # Backfill the baseline from import records written before this schema upgrade.
+                    for row in conn.execute(
+                        """
+                        SELECT target, value FROM versions
+                        WHERE scope=? AND review_id IS NULL AND suggestion_id IS NULL
+                        AND value IS NOT NULL ORDER BY revision
+                    """,
+                        (project_id,),
+                    ):
+                        baseline[row["target"]] = fingerprint(json.loads(row["value"]))
+                else:
+                    existing = {
+                        row["target"]
+                        for row in conn.execute(
+                            "SELECT DISTINCT target FROM versions WHERE scope=?", (project_id,)
+                        )
+                    }
+                    for target in sorted(values.keys() - existing):
+                        self.publish(conn, project_id, target, values[target], None, None)
+                    conn.execute("INSERT INTO migrated_projects VALUES (?)", (project_id,))
+                conn.execute(
+                    "INSERT INTO legacy_project_config VALUES (?, ?, NULL)",
+                    (project_id, json.dumps(baseline)),
                 )
-            }
-            for target in sorted(targets - existing):
-                _, name, *_ = target.split(".")
-                value = (
-                    list(resolver.resolve(name, load_skills=False).rules)
-                    if target.startswith("roles.")
-                    else getattr(resolver.config.guardrails, name)
+                legacy = conn.execute(lookup, (project_id,)).fetchone()
+            warning = _legacy_warning(legacy, current)
+            if warning != legacy["last_warning"]:
+                conn.execute(
+                    "UPDATE legacy_project_config SET last_warning=? WHERE project_id=?",
+                    (warning, project_id),
                 )
-                self.publish(conn, project_id, target, value, None, None)
-            conn.execute("INSERT INTO migrated_projects VALUES (?)", (project_id,))
+                baseline = json.loads(legacy["baseline"])
+                changed = sorted(
+                    key for key, value in current.items() if baseline.get(key) != value
+                )
+        if changed:
+            logger.warning(
+                "项目 %s 的旧 YAML 受管配置已改动，运行继续使用 AgentForge 中发布的版本。请在 AgentForge 管理：%s",
+                project_id,
+                ", ".join(changed),
+            )
 
     @staticmethod
     def active(
@@ -257,3 +297,21 @@ def _legacy_targets(resolver: RoleResolver) -> set[str]:
             raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             targets.update(f"steps.{key}" for key in (raw.get("guardrails") or {}) if key in FIELDS)
     return targets
+
+
+def _legacy_values(resolver: RoleResolver) -> dict[str, Value]:
+    values = {}
+    for target in _legacy_targets(resolver):
+        _, name, *_ = target.split(".")
+        values[target] = (
+            list(resolver.resolve(name, load_skills=False).rules)
+            if target.startswith("roles.")
+            else getattr(resolver.config.guardrails, name)
+        )
+    return values
+
+
+def _legacy_warning(row: sqlite3.Row, current: dict[str, str]) -> str | None:
+    baseline = json.loads(row["baseline"])
+    changed = {key: value for key, value in current.items() if baseline.get(key) != value}
+    return fingerprint(changed) if changed else None

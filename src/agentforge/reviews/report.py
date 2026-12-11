@@ -6,14 +6,16 @@ import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
-from agentforge.control.models import RunSnapshot
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import EventLog
 from agentforge.reviews.versions import ConfigurationSnapshot, Value
+
+if TYPE_CHECKING:
+    from agentforge.control.models import RunSnapshot
 
 STOPPED = {"COMPLETED", "FAILED", "CANCELED", "ESCALATED"}
 RETRY = {

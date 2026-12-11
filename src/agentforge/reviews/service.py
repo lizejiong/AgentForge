@@ -83,6 +83,10 @@ class Action(BaseModel):
     error: str | None = None
 
 
+class JobBusyError(ValueError):
+    """The evaluation or draft job still owns its lease."""
+
+
 class ReviewService:
     def __init__(self, for_run: Callable[[str], WorkflowController]) -> None:
         self.for_run = for_run
@@ -102,7 +106,7 @@ class ReviewService:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ValueError("已有操作在执行，请稍后查看结果。") from exc
+                raise JobBusyError("已有操作在执行，请稍后查看结果。") from exc
             yield
 
     @staticmethod
@@ -166,34 +170,51 @@ class ReviewService:
                     (run_id,),
                 )
             ]
-            for index, report in enumerate(reviews):
-                if report.state != "running":
-                    continue
-                try:
-                    with self._lease(f"report-{run_id}"):
-                        report = report.model_copy(
-                            update={"state": "failed", "error": "评测已中断，可重新发起。"}
-                        )
-                        reviews[index] = report
-                except ValueError:
-                    pass
-            actions = {}
-            for row in conn.execute(
+            rows = conn.execute(
                 """
                 SELECT a.* FROM actions a JOIN reviews r ON r.id=a.review_id WHERE r.run_id=?
             """,
                 (run_id,),
-            ).fetchall():
-                review_id, item_id, action = row["review_id"], row["suggestion_id"], row["action"]
-                result = Action.model_validate_json(row["result"])
-                if action == "pr" and result.status == "running":
-                    try:
-                        with self._lease(f"pr-{review_id}-{item_id}"):
-                            result = Action(status="failed", error="创建 PR 已中断，可重试。")
-                    except ValueError:
-                        pass
-                actions[f"{review_id}/{item_id}/{action}"] = result
+            ).fetchall()
+        reviews = [
+            self._recover_review(report) if report.state == "running" else report
+            for report in reviews
+        ]
+        actions = {}
+        for row in rows:
+            review_id, item_id, action = row["review_id"], row["suggestion_id"], row["action"]
+            result = Action.model_validate_json(row["result"])
+            if action == "pr" and result.status == "running":
+                result = self._recover_pr(review_id, item_id, result)
+            actions[f"{review_id}/{item_id}/{action}"] = result
         return {"reviews": reviews, "actions": actions, "source_repo": source_repository()}
+
+    def _recover_review(self, report: Review) -> Review:
+        try:
+            with self._lease(f"report-{report.run_id}"), self.db.transaction() as conn:
+                latest = self._review(conn, report.run_id, report.id)
+                if latest.state == "running":
+                    latest = latest.model_copy(
+                        update={"state": "failed", "error": "评测已中断，可重新发起。"}
+                    )
+                    self._save_review(conn, latest)
+                return latest
+        except JobBusyError:
+            return report
+
+    def _recover_pr(self, review_id: str, suggestion_id: str, result: Action) -> Action:
+        try:
+            with self._lease(f"pr-{review_id}-{suggestion_id}"), self.db.transaction() as conn:
+                latest = self._action(conn, review_id, suggestion_id, "pr") or result
+                if latest.status == "running":
+                    latest = Action(status="failed", error="创建 PR 已中断，可重试。")
+                    conn.execute(
+                        "UPDATE actions SET result=? WHERE review_id=? AND suggestion_id=? AND action='pr'",
+                        (latest.model_dump_json(), review_id, suggestion_id),
+                    )
+                return latest
+        except JobBusyError:
+            return result
 
     def _run_details(self, ctrl: WorkflowController, run_id: str):
         run = ctrl.store.get_run(run_id)
@@ -213,7 +234,7 @@ class ReviewService:
             try:
                 lease = self._lease(f"report-{run_id}")
                 lease.__enter__()
-            except ValueError:
+            except JobBusyError:
                 row = conn.execute(
                     "SELECT report FROM reviews WHERE run_id=? AND state='running' ORDER BY rowid DESC LIMIT 1",
                     (run_id,),
@@ -438,29 +459,48 @@ class ReviewService:
             finally:
                 lease.__exit__(None, None, None)
 
+    def _prepare_project(self, run_id: str):
+        ctrl = self.for_run(run_id)
+        run, engine = self._run_details(ctrl, run_id)
+        metadata = engine.load_run_meta(run.run_slug)
+        resolver = build_role_resolver(
+            engine.repo_root, project_agent_override=metadata.get("project_agent_override")
+        )
+        self.db.migrate(resolver, run.project_id)
+        return run, resolver
+
     def _preview(
-        self, conn, review: Review, suggestion: Suggestion, options: PublishOptions
+        self, conn, review: Review, suggestion: Suggestion, options: PublishOptions, run, resolver
     ) -> PublishPreview:
         target = suggestion.target
         if suggestion.kind != "configuration" or target is None:
             raise ValueError("此建议需要通过 GitHub PR 提交。")
         if options.scope == "project" and (options.synchronize or options.synchronize_all):
             raise ValueError("请选择共享发布后再同步项目。")
-        ctrl = self.for_run(review.run_id)
-        run, engine = self._run_details(ctrl, review.run_id)
         if run.updated_at != review.run_revision or run.status not in STOPPED:
             raise ValueError("运行已经变化，请重新评测。")
-        metadata = engine.load_run_meta(run.run_slug)
-        config = build_role_resolver(
-            engine.repo_root, project_agent_override=metadata.get("project_agent_override")
-        )
-        current = self.db.snapshot(config, run.project_id, conn=conn).values[target]
+        current = self.db.snapshot(resolver, run.project_id, conn=conn).values[target]
         active = self.db.active(conn)
         project_version = active.get((run.project_id, target))
         already_applied = project_version and project_version.value == suggestion.after
-        if not already_applied and (
-            current.value != suggestion.before or current.revision != suggestion.base_revision
+        matching_revision = current.revision == suggestion.base_revision
+        if (
+            not matching_revision
+            and suggestion.base_revision == 0
+            and current.value == suggestion.before
         ):
+            # Older snapshots recorded a pre-import value with revision zero.
+            matching_revision = (
+                conn.execute(
+                    """
+                SELECT 1 FROM versions WHERE revision=? AND scope=?
+                AND review_id IS NULL AND suggestion_id IS NULL
+            """,
+                    (current.revision, run.project_id),
+                ).fetchone()
+                is not None
+            )
+        if not already_applied and (current.value != suggestion.before or not matching_revision):
             raise ValueError("原配置已经变化，请重新评测后审核当前差异。")
         after = suggestion.after
         local_overrides = {
@@ -505,22 +545,22 @@ class ReviewService:
     def preview(
         self, run_id: str, review_id: str, suggestion_id: str, options: PublishOptions
     ) -> PublishPreview:
-        self.for_run(run_id)
+        run, resolver = self._prepare_project(run_id)
         with self.db.transaction(write=False) as conn:
             review, suggestion = self._suggestion(conn, run_id, review_id, suggestion_id)
-            return self._preview(conn, review, suggestion, options)
+            return self._preview(conn, review, suggestion, options, run, resolver)
 
     def publish(
         self, run_id: str, review_id: str, suggestion_id: str, request: PublishRequest
     ) -> Action:
-        self.for_run(run_id)
+        run, resolver = self._prepare_project(run_id)
         with self.db.transaction() as conn:
             review, suggestion = self._suggestion(conn, run_id, review_id, suggestion_id)
             kind = request.scope
             existing = self._action(conn, review_id, suggestion_id, kind)
             if existing:
                 return existing
-            preview = self._preview(conn, review, suggestion, request)
+            preview = self._preview(conn, review, suggestion, request, run, resolver)
             if preview.token != request.token:
                 raise ValueError("配置已变化，请刷新差异后再确认。")
             scope = review.project_id if kind == "project" else SHARED
@@ -553,8 +593,8 @@ class ReviewService:
     def restore(
         self, run_id: str, review_id: str, suggestion_id: str, request: RestoreOptions
     ) -> PublishPreview | Action:
-        ctrl = self.for_run(run_id)
-        with self.db.transaction() as conn:
+        _, project = self._prepare_project(run_id)
+        with self.db.transaction(write=request.token is not None) as conn:
             review, suggestion = self._suggestion(conn, run_id, review_id, suggestion_id)
             if suggestion.kind != "configuration" or not suggestion.target:
                 raise ValueError("此建议没有配置版本。")
@@ -579,13 +619,6 @@ class ReviewService:
                 else None
             )
             clear = selected is None or selected["value"] is None or isinstance(after, dict)
-            run, engine = self._run_details(ctrl, run_id)
-            project = build_role_resolver(
-                engine.repo_root,
-                project_agent_override=engine.load_run_meta(run.run_slug).get(
-                    "project_agent_override"
-                ),
-            )
             # Resolve inherited values with the same precedence used by a newly started run.
             if request.scope == "shared":
                 resolver = build_role_resolver(None)
@@ -636,7 +669,7 @@ class ReviewService:
             try:
                 lease = self._lease(f"pr-{review_id}-{suggestion_id}")
                 lease.__enter__()
-            except ValueError:
+            except JobBusyError:
                 if existing:
                     return existing
                 raise
