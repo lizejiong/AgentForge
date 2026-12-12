@@ -22,6 +22,7 @@ from agentforge.adapters.base import ExitReason, InvocationResult, TaskDelegatio
 from agentforge.adapters.runner import InvocationRunner
 from agentforge.config.loader import build_role_resolver
 from agentforge.config.schema import AgentName
+from agentforge.control.resolver import make_project_id
 from agentforge.kernel.redactor import redact_obj, redact_text
 from agentforge.kernel.store import SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.assembler import extract_json_block
@@ -75,6 +76,7 @@ class PublishPreview(BaseModel):
     before: Value
     after: Value
     project_overrides: list[str]
+    project_labels: dict[str, str] = Field(default_factory=dict)
     override_values: dict[str, Value]
     synchronize: list[str]
     recommended_synchronize: list[str] = Field(default_factory=list)
@@ -1041,11 +1043,30 @@ class ReviewService:
             before=before,
             after=after,
             project_overrides=overrides,
+            project_labels=self._project_labels(review, overrides),
             override_values={key: entry.value for key, entry in local_overrides.items()},
             synchronize=selected,
             recommended_synchronize=recommended_sync,
             token=token,
         )
+
+    def _project_labels(self, review: Review, project_ids: list[str]) -> dict[str, str]:
+        if not project_ids:
+            return {}
+        labels: dict[str, str] = {}
+        for run in review.runs:
+            if run.project_id and run.repo_id and run.repo_id != "default":
+                labels[run.project_id] = run.repo_id
+        for proj in self.requirements.store.projects():
+            for repo in proj.repositories:
+                pid = make_project_id(repo.path)
+                labels.setdefault(pid, f"{proj.name} / {repo.repo_id}")
+        for entry in self.requirements.workflow.resolver.list_projects():
+            pid = entry.get("project_id", "")
+            raw_path = entry.get("repo_root", "")
+            if pid and raw_path:
+                labels.setdefault(pid, Path(raw_path).name)
+        return {pid: labels.get(pid, pid) for pid in project_ids}
 
     def preview(
         self, subject: Subject, review_id: str, suggestion_id: str, options: PublishOptions

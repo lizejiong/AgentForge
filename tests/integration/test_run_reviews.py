@@ -1163,6 +1163,7 @@ async def test_requirement_review_landing_staleness_and_pr_body(
         ).status_code == 409
         sprev = (await client.post(f"{shared_url}/preview", json={"scope": "shared"})).json()
         assert ord_ctrl.default_project.project_id in sprev["recommended_synchronize"]
+        assert sprev["project_labels"][ord_ctrl.default_project.project_id] == "orders"
 
         # 3. PR body includes requirement ID, runs, and affected repos
         pr_url = f"{base}/{review['id']}/suggestions/{code_sug['id']}/pull-request"

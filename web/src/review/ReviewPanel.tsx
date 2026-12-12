@@ -80,6 +80,7 @@ export type Preview = {
   after: Value;
   token: string;
   project_overrides: string[];
+  project_labels?: Record<string, string>;
   override_values: Record<string, Value>;
   synchronize: string[];
   recommended_synchronize?: string[];
@@ -162,7 +163,10 @@ export function SuggestionCard({
   const [syncAll, setSyncAll] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [overrides, setOverrides] = useState<string[]>([]);
+  const [overrideLabels, setOverrideLabels] = useState<Record<string, string>>({});
+  const [recommendedSync, setRecommendedSync] = useState<string[]>([]);
   const [preview, setPreview] = useState<Preview>();
+  const labelFor = (id: string) => overrideLabels[id] || preview?.project_labels?.[id] || id;
   const [versions, setVersions] = useState<Version[]>();
   const [restore, setRestore] = useState<{ revision: number; scope: PublishScope; preview: Preview }>();
   const [message, setMessage] = useState("");
@@ -294,6 +298,8 @@ export function SuggestionCard({
                     setPreview(undefined);
                     const next = await send<Preview>(url + "/preview", options);
                     setOverrides(next.project_overrides);
+                    setOverrideLabels(next.project_labels ?? {});
+                    setRecommendedSync(next.recommended_synchronize ?? []);
                     setPreview(next);
                   })
                 }
@@ -342,7 +348,10 @@ export function SuggestionCard({
                       setPreview(undefined);
                     }}
                   />{" "}
-                  {id}
+                  <span title={id}>{labelFor(id)}</span>
+                  {recommendedSync.includes(id) && (
+                    <>{" "}<span className="managed-source-tag review">建议同步</span></>
+                  )}
                 </label>
               ))}
             </fieldset>
@@ -355,13 +364,13 @@ export function SuggestionCard({
                 <p>
                   继承共享配置的项目将使用新版。
                   {preview.synchronize.length > 0
-                    ? "将同步 " + preview.synchronize.join("、") + " 在此目标上的覆盖配置。"
+                    ? "将同步 " + preview.synchronize.map(labelFor).join("、") + " 在此目标上的覆盖配置。"
                     : "已有项目覆盖继续生效。"}
                 </p>
               )}
               {preview.synchronize.map((id) => (
                 <div key={id}>
-                  <code>{id}</code>
+                  <code title={id}>{labelFor(id)}</code>
                   <ConfigurationDiff before={preview.override_values[id]} after={preview.after} />
                 </div>
               ))}
