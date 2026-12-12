@@ -1063,9 +1063,9 @@ class ReviewService:
                 labels.setdefault(pid, f"{proj.name} / {repo.repo_id}")
         for entry in self.requirements.workflow.resolver.list_projects():
             pid = entry.get("project_id", "")
-            raw_path = entry.get("repo_root", "")
-            if pid and raw_path:
-                labels.setdefault(pid, Path(raw_path).name)
+            name = entry.get("name", "")
+            if pid and name:
+                labels.setdefault(pid, name)
         return {pid: labels.get(pid, pid) for pid in project_ids}
 
     def preview(

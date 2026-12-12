@@ -255,19 +255,20 @@ def _list_available_scopes(requirements: RequirementController) -> tuple[list[di
 
     for entry in requirements.workflow.resolver.list_projects():
         pid = entry.get("project_id", "")
-        raw_path = entry.get("repo_root", "")
+        name = entry.get("name", "")
         if not pid or pid in seen:
             continue
         seen.add(pid)
-        path = Path(raw_path) if raw_path else None
-        if path is not None:
-            repo_paths[pid] = path
+        try:
+            repo_paths[pid] = requirements.workflow.resolver.resolve_repo_root(pid)
+        except KeyError:
+            pass
         scopes.append(
             {
                 "id": pid,
-                "label": path.name if path else pid,
+                "label": name or pid,
                 "kind": "repo",
-                "repo_path": raw_path or None,
+                "repo_path": None,
             }
         )
 

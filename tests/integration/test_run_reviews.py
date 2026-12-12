@@ -277,6 +277,7 @@ async def test_manual_review_project_and_shared_publication(tmp_path: Path, monk
         share = {"scope": "shared", "synchronize_all": True}
         shared_preview = (await client.post(f"{url}/preview", json=share)).json()
         assert shared_preview["synchronize"] == [ctrl.default_project.project_id]
+        assert shared_preview["project_labels"][ctrl.default_project.project_id] == ctrl.default_project.name
         promoted = await client.post(
             f"{url}/publish", json={**share, "token": shared_preview["token"]}
         )
