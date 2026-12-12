@@ -310,6 +310,7 @@ class WorkflowController:
                 "manual_spec_text": req.manual_spec_text,
                 "skip_plan_approval": req.skip_plan_approval,
                 "include_stage3": req.include_stage3,
+                **({"requirement_id": frozen.requirement_id} if frozen else {}),
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
                 **({"image_paths": frozen.image_paths} if frozen and frozen.image_paths else {}),
                 **(
@@ -534,6 +535,7 @@ class WorkflowController:
             report_validity_detail=report_detail,
             artifacts_list=art_files,
             configuration_versions=configuration_versions,
+            requirement_id=meta.get("requirement_id"),
         )
 
     # -- Artifacts Read / Safe Draft Edit (TD §8.1) --

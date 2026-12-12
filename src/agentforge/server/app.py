@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from agentforge.control.controller import WorkflowController
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.store import RequirementStore
+from agentforge.server.managed_config import build_managed_config_router
 from agentforge.server.requirements import build_requirement_router
 from agentforge.server.reviews import build_review_router
 from agentforge.server.routes import build_api_router
@@ -57,7 +58,8 @@ def create_app(
     requirements = RequirementController(controller, requirement_store)
     app.include_router(build_api_router(controller, requirements.for_run))
     app.include_router(build_requirement_router(requirements))
-    app.include_router(build_review_router(requirements.for_run))
+    app.include_router(build_review_router(requirements))
+    app.include_router(build_managed_config_router(requirements))
 
     assets_dir = UI_DIST_DIR / "assets"
     if assets_dir.is_dir():

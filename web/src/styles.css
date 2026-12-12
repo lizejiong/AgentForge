@@ -3278,3 +3278,472 @@ tbody tr:hover td {
 .review-project {
   margin-inline-start: 12px;
 }
+
+.review-repo-table {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+
+.review-scope-group {
+  margin-top: 16px;
+}
+
+.review-scope-group > h4 {
+  margin-bottom: 8px;
+}
+
+.review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+/* ============================================================================
+   Upgraded Roles & Runtime Policy Drawer
+   ============================================================================ */
+
+.config-drawer-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  align-self: flex-start;
+}
+
+.config-drawer-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  min-height: 32px;
+  border: 0;
+  border-radius: calc(var(--radius) - 3px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 560;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.config-drawer-tab:hover:not(.active) {
+  color: var(--text);
+  background: rgba(0, 0, 0, 0.03);
+}
+
+.config-drawer-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 640;
+  box-shadow: var(--shadow-xs);
+}
+
+.config-tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+
+.config-tab-count.has-override {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.drawer-save-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.drawer-save-status.is-dirty {
+  color: var(--warning);
+  font-weight: 560;
+}
+
+.status-dot-amber {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--warning);
+  flex: 0 0 auto;
+}
+
+.roles-list-head-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.segmented-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.segmented-pill {
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 540;
+  padding: 4px 10px;
+  min-height: 26px;
+}
+
+.segmented-pills.compact .segmented-pill {
+  font-size: 11.5px;
+  padding: 2px 9px;
+  min-height: 24px;
+}
+
+.segmented-pill.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 620;
+  box-shadow: var(--shadow-xs);
+}
+
+.role-rules-pill {
+  font-size: 11px;
+  font-weight: 560;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.role-subgroup-label {
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+
+.roles-stack-fields .role-subgroup-label {
+  margin-bottom: 0;
+}
+
+.role-rules-field {
+  display: grid;
+  gap: 6px;
+}
+
+.role-rules-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.role-rules-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.role-rules-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Runtime Policy Tab */
+
+.policy-tab-root {
+  display: grid;
+  gap: 14px;
+}
+
+.policy-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.policy-search-input {
+  flex: 1 1 200px;
+  max-width: 280px;
+  min-height: 32px;
+  font-size: 12.5px;
+}
+
+.policy-section {
+  display: grid;
+  gap: 10px;
+}
+
+.policy-subgroup {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.policy-subgroup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.policy-subgroup-head h4 {
+  font-size: 12.5px;
+  font-weight: 640;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.policy-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .policy-steps-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.policy-step-card {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.policy-step-card:hover {
+  border-color: var(--border-strong);
+}
+
+.policy-step-card.is-modified {
+  border-left: 3px solid var(--accent);
+}
+
+.policy-step-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.policy-step-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.policy-step-title strong {
+  font-size: 13px;
+  font-weight: 640;
+  color: var(--text);
+}
+
+.policy-step-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.policy-step-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.policy-step-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.policy-step-input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.policy-unit {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.policy-step-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.policy-default-ref {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border);
+  background: var(--surface);
+}
+
+.policy-default-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 640;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.policy-default-ref p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.policy-item-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.policy-empty {
+  padding: 24px 16px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+/* Lightweight Managed History */
+
+.managed-source-tag,
+.managed-dot-tag,
+.managed-current-tag {
+  font-size: 10.5px;
+  font-weight: 620;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.managed-source-tag.review {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.managed-source-tag.manual {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.managed-source-tag.inherited {
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+
+.managed-dot-tag.dirty {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
+}
+
+.managed-current-tag {
+  background: var(--good-soft, rgba(16, 185, 129, 0.12));
+  color: var(--good, #059669);
+}
+
+.managed-history-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: grid;
+  gap: 8px;
+}
+
+.managed-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.managed-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.managed-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.managed-history-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: grid;
+  gap: 3px;
+}
+
+.managed-history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.managed-history-preview {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

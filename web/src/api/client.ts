@@ -164,6 +164,7 @@ export interface CostBreakdown {
 
 export interface RunSnapshot {
   configuration_versions?: Record<string, number>;
+  requirement_id?: string | null;
   run_id: string;
   project_id: string;
   run_slug: string;
@@ -283,6 +284,67 @@ export interface SSEEvent {
   payload: Record<string, unknown>;
 }
 
+
+export type ManagedValue = string | string[] | number | null;
+
+export interface ManagedScopeOption {
+  id: string;
+  label: string;
+  kind: "shared" | "repo";
+  repo_path?: string | null;
+}
+
+export interface ManagedConfigItem {
+  target: string;
+  group: "roles" | "steps" | "prompts";
+  stage?: "stage2" | "stage3" | null;
+  label: string;
+  description: string;
+  value_type: "string_list" | "int" | "float_nullable" | "text";
+  unit?: string | null;
+  min?: number | null;
+  max?: number | null;
+  default_value: ManagedValue;
+  shared_value: ManagedValue;
+  effective_value: ManagedValue;
+  scope_override: ManagedValue;
+  is_overridden: boolean;
+  inherited_from: "scope" | "shared" | "default";
+  source: "manual" | "review" | "default";
+  review_id?: string | null;
+  revision: number;
+  updated_at?: string | null;
+}
+
+export interface ManagedConfigResponse {
+  scope: string;
+  scopes: ManagedScopeOption[];
+  items: ManagedConfigItem[];
+}
+
+export interface ManagedChangeItem {
+  target: string;
+  value?: ManagedValue;
+  reset?: boolean;
+}
+
+export interface ManagedHistoryEntry {
+  revision: number;
+  scope: string;
+  target: string;
+  value: ManagedValue;
+  cleared: boolean;
+  source: "manual" | "review";
+  review_id?: string | null;
+  created_at: string;
+}
+
+export interface ManagedHistoryResponse {
+  scope: string;
+  target: string;
+  entries: ManagedHistoryEntry[];
+}
+
 export type StreamStatus = "connecting" | "connected" | "reconnecting" | "offline";
 
 export class ApiError extends Error {
@@ -334,6 +396,22 @@ export const api = {
     apiFetch<GlobalRolesResponse>("/api/config/roles", {
       method: "PUT",
       body: JSON.stringify(agent),
+    }),
+  getManagedConfig: (scope = "shared", signal?: AbortSignal) =>
+    apiFetch<ManagedConfigResponse>(`/api/config/managed?scope=${encodeURIComponent(scope)}`, { signal }),
+  putManagedConfig: (scope: string, items: ManagedChangeItem[]) =>
+    apiFetch<ManagedConfigResponse>("/api/config/managed", {
+      method: "PUT",
+      body: JSON.stringify({ scope, items }),
+    }),
+  getManagedHistory: (target: string, scope = "shared", limit = 10) =>
+    apiFetch<ManagedHistoryResponse>(
+      `/api/config/managed/${encodePath(target)}/history?scope=${encodeURIComponent(scope)}&limit=${limit}`,
+    ),
+  restoreManagedTarget: (target: string, scope = "shared", revision: number | null = null) =>
+    apiFetch<ManagedConfigResponse>(`/api/config/managed/${encodePath(target)}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ scope, revision }),
     }),
   listRuns: (signal?: AbortSignal) => apiFetch<{ runs: RunSnapshot[] }>("/api/runs", { signal }),
   getRun: (runId: string, signal?: AbortSignal) =>
