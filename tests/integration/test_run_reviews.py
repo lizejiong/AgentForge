@@ -1136,9 +1136,17 @@ async def test_requirement_review_landing_staleness_and_pr_body(
             != AFTER
         )
 
-        # history & restore on repository suggestion use payment's project_id
+        # repository suggestion in requirement review cannot preview or restore as shared (409)
+        assert (
+            await client.post(f"{repo_url}/preview", json={"scope": "shared"})
+        ).status_code == 409
+        assert (
+            await client.post(f"{repo_url}/restore", json={"scope": "shared", "revision": 0})
+        ).status_code == 409
+
+        # history & restore on repository suggestion use payment's project_id only
         hist = (await client.get(f"{repo_url}/versions")).json()
-        assert any(v["scope"] == pay_ctrl.default_project.project_id for v in hist)
+        assert hist and all(v["scope"] == pay_ctrl.default_project.project_id for v in hist)
         rprev = (
             await client.post(f"{repo_url}/restore", json={"scope": "project", "revision": 0})
         ).json()

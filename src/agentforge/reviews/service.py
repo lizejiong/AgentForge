@@ -968,16 +968,7 @@ class ReviewService:
         target = suggestion.target
         if suggestion.kind != "configuration" or target is None:
             raise ValueError("此建议需要通过 GitHub PR 提交。")
-        if suggestion.scope == "shared" and options.scope != "shared":
-            raise ValueError("共享配置建议只允许发布为共享默认。")
-        if (
-            suggestion.scope == "requirement"
-            and len(review.runs) > 1
-            and options.scope != "shared"
-        ):
-            raise ValueError("多仓需求的需求流程配置建议只允许发布为共享默认。")
-        if options.scope == "project" and project_id is None:
-            raise ValueError("该建议没有对应的项目作用域，请选择共享默认。")
+        _validate_suggestion_scope(review, suggestion, options.scope, project_id)
         if options.scope == "project" and (options.synchronize or options.synchronize_all):
             raise ValueError("请选择共享发布后再同步项目。")
 
@@ -1100,7 +1091,18 @@ class ReviewService:
         with self.db.transaction(write=False) as conn:
             review, suggestion = self._suggestion(conn, subject, review_id, suggestion_id)
             project_id, _ = self._prepare_project(ctx, review, suggestion)
-            scopes = [SHARED] if project_id is None else [project_id, SHARED]
+            if suggestion.scope == "shared" or (
+                suggestion.scope == "requirement" and len(review.runs) > 1
+            ):
+                scopes = [SHARED]
+            elif (
+                review.subject.kind == "requirement"
+                and suggestion.scope == "repository"
+                and project_id is not None
+            ):
+                scopes = [project_id]
+            else:
+                scopes = [SHARED] if project_id is None else [project_id, SHARED]
             placeholders = ", ".join("?" for _ in scopes)
             return [
                 dict(row)
@@ -1124,8 +1126,7 @@ class ReviewService:
             review, suggestion = self._suggestion(conn, subject, review_id, suggestion_id)
             if suggestion.kind != "configuration" or not suggestion.target:
                 raise ValueError("此建议没有配置版本。")
-            if request.scope == "project" and project_id is None:
-                raise ValueError("该建议没有对应的项目作用域。")
+            _validate_suggestion_scope(review, suggestion, request.scope, project_id)
             target = suggestion.target
             scope = project_id if request.scope == "project" and project_id is not None else SHARED
             current = conn.execute(
@@ -1231,6 +1232,31 @@ class ReviewService:
                     self._save_action(conn, review, suggestion, "pr", result)
             finally:
                 lease.__exit__(None, None, None)
+
+
+
+def _validate_suggestion_scope(
+    review: Review,
+    suggestion: Suggestion,
+    requested_scope: str,
+    project_id: str | None,
+) -> None:
+    if suggestion.scope == "shared" and requested_scope != "shared":
+        raise ValueError("共享配置建议只允许发布为共享默认。")
+    if (
+        suggestion.scope == "requirement"
+        and len(review.runs) > 1
+        and requested_scope != "shared"
+    ):
+        raise ValueError("多仓需求的需求流程配置建议只允许发布为共享默认。")
+    if (
+        review.subject.kind == "requirement"
+        and suggestion.scope == "repository"
+        and requested_scope != "project"
+    ):
+        raise ValueError("单仓配置建议只允许在对应仓库生效。")
+    if requested_scope == "project" and project_id is None:
+        raise ValueError("该建议没有对应的项目作用域，请选择共享默认。")
 
 
 def _merge_rules(before: list[str], after: list[str], shared: Value) -> list[str]:

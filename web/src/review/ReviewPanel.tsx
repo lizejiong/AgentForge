@@ -146,6 +146,15 @@ export function SuggestionCard({
   const sharedOnly =
     item.scope === "shared" ||
     (item.scope === "requirement" && report.runs.length > 1);
+  const repoOnly =
+    report.subject.kind === "requirement" && item.scope === "repository";
+  const targetRepoLabel =
+    item.basis_repo_id && item.basis_repo_id !== "default"
+      ? item.basis_repo_id
+      : item.repo_ids.length === 1 && item.repo_ids[0] !== "default"
+        ? item.repo_ids[0]
+        : "";
+  const projectScopeLabel = targetRepoLabel ? `仓库：${targetRepoLabel}` : "当前项目";
   const defaultScope: PublishScope =
     sharedOnly || item.scope === "requirement" ? "shared" : "project";
 
@@ -253,22 +262,28 @@ export function SuggestionCard({
           <p><code>{item.target}</code></p>
           <ConfigurationDiff before={item.before} after={item.after} />
           <div className="inline-actions">
-            <label>
-              发布范围{" "}
-              <select
-                value={scope}
-                disabled={sharedOnly}
-                onChange={(event) => {
-                  setScope(event.target.value as PublishScope);
-                  setPreview(undefined);
-                  setSyncAll(false);
-                  setSelected([]);
-                }}
-              >
-                {!sharedOnly && <option value="project">当前项目</option>}
-                <option value="shared">共享默认</option>
-              </select>
-            </label>
+            {repoOnly ? (
+              <span className="field-hint">
+                发布范围 <span className="file-chip">{projectScopeLabel}</span>
+              </span>
+            ) : (
+              <label>
+                发布范围{" "}
+                <select
+                  value={scope}
+                  disabled={sharedOnly}
+                  onChange={(event) => {
+                    setScope(event.target.value as PublishScope);
+                    setPreview(undefined);
+                    setSyncAll(false);
+                    setSelected([]);
+                  }}
+                >
+                  {!sharedOnly && <option value="project">{projectScopeLabel}</option>}
+                  <option value="shared">共享默认</option>
+                </select>
+              </label>
+            )}
             {!published && (
               <button
                 type="button"
@@ -279,14 +294,6 @@ export function SuggestionCard({
                     setPreview(undefined);
                     const next = await send<Preview>(url + "/preview", options);
                     setOverrides(next.project_overrides);
-                    if (
-                      scope === "shared" &&
-                      !syncAll &&
-                      selected.length === 0 &&
-                      (next.recommended_synchronize?.length ?? 0) > 0
-                    ) {
-                      setSelected(next.recommended_synchronize ?? []);
-                    }
                     setPreview(next);
                   })
                 }
@@ -342,7 +349,7 @@ export function SuggestionCard({
           )}
           {preview && !published && (
             <section className="finding-card" aria-label="发布预览">
-              <strong>{scope === "shared" ? "共享默认值" : "当前项目"} · 发布预览</strong>
+              <strong>{scope === "shared" ? "共享默认值" : projectScopeLabel} · 发布预览</strong>
               <ConfigurationDiff before={preview.before} after={preview.after} />
               {scope === "shared" && (
                 <p>
@@ -422,7 +429,7 @@ export function SuggestionCard({
       )}
       {restore && (
         <section className="finding-card" aria-label="恢复预览">
-          <strong>恢复预览 · {restore.scope === "shared" ? "共享默认" : "当前项目"}</strong>
+          <strong>恢复预览 · {restore.scope === "shared" ? "共享默认" : projectScopeLabel}</strong>
           <ConfigurationDiff before={restore.preview.before} after={restore.preview.after} />
           <button
             type="button"
