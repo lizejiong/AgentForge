@@ -76,6 +76,7 @@ from agentforge.requirements.workspace import (
     make_writable_and_remove,
     repository_root,
 )
+from agentforge.reviews.versions import SHARED, ReviewDatabase
 
 DEPENDENCY_RULES = (
     "dependencies 仅用于声明必须串行的跨仓执行顺序（consumer 需等待 producer 产出受验提交后才能启动），"
@@ -102,6 +103,13 @@ class RequirementController:
 
     def event_log_path(self, requirement_id: str) -> Path:
         return self.store.root / "requirements" / requirement_id / "events.jsonl"
+
+    def analysis_configuration_path(self, requirement_id: str) -> Path:
+        return self.store.root / "analysis" / "runs" / requirement_id / "configuration_snapshot.json"
+
+    def is_dispatching(self, requirement_id: str) -> bool:
+        worker = self._workers.get(requirement_id)
+        return bool(worker and not worker.done())
 
     def _event_log(self, requirement_id: str) -> EventLog:
         return EventLog(self.event_log_path(requirement_id), run_id=requirement_id)
@@ -463,8 +471,26 @@ class RequirementController:
             analysis_repo_root,
             project_agent_override=project_override,
         )
+        review_db = ReviewDatabase()
+        if analysis_repo_root is not None:
+            analysis_scope = make_project_id(analysis_repo_root)
+            review_db.migrate(role_resolver, analysis_scope)
+        else:
+            analysis_scope = SHARED
+        frozen_analysis_config = review_db.snapshot(role_resolver, analysis_scope)
+        role_resolver = frozen_analysis_config.apply(role_resolver)
         resolved_role = role_resolver.resolve("analyst")
         adapter = self.workflow.adapter_factory(resolved_role.cli)
+        analysis_cfg_path = self.analysis_configuration_path(requirement_id)
+        analysis_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=analysis_cfg_path.parent, delete=False) as handle:
+            temp_cfg = Path(handle.name)
+            try:
+                handle.write(frozen_analysis_config.model_dump_json().encode("utf-8"))
+                handle.close()
+                temp_cfg.replace(analysis_cfg_path)
+            finally:
+                temp_cfg.unlink(missing_ok=True)
         analysis_snap_path = self.store.root / "analysis" / "runs" / requirement_id / "role_snapshot.json"
         analysis_snap_path.parent.mkdir(parents=True, exist_ok=True)
         analysis_snap_path.write_text(

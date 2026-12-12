@@ -291,8 +291,15 @@ class ProjectCommandsConfig(BaseModel):
         return self.self_check or self.test
 
 
+class ReviewConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auto: Literal["off", "on_failure", "always"] = "off"
+
+
 class AgentForgeConfig(BaseModel):
     schema_version: Literal["0.1"] = "0.1"
     agent: AgentConfig = Field(default_factory=AgentConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     project: ProjectCommandsConfig = Field(default_factory=ProjectCommandsConfig)
+    review: ReviewConfig = Field(default_factory=ReviewConfig)

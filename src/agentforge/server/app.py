@@ -57,7 +57,7 @@ def create_app(
     requirements = RequirementController(controller, requirement_store)
     app.include_router(build_api_router(controller, requirements.for_run))
     app.include_router(build_requirement_router(requirements))
-    app.include_router(build_review_router(requirements.for_run))
+    app.include_router(build_review_router(requirements))
 
     assets_dir = UI_DIST_DIR / "assets"
     if assets_dir.is_dir():

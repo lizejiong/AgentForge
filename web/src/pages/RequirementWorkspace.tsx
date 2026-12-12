@@ -20,6 +20,7 @@ import {
   IconRefresh,
 } from "../components/Icons";
 import { PlanSpecSection } from "../requirements/PlanSpecSection";
+import { RequirementReviewPanel, getRequirementReviewAvailability } from "../review/RequirementReviewPanel";
 import { useRequirementEvents } from "../requirements/useRequirementEvents";
 import {
   describeEvent,
@@ -850,6 +851,23 @@ export function RequirementWorkspace({
           </div>
         </div>
 
+        {approved && getRequirementReviewAvailability(snapshot).canStart && (
+          <div className="notice info review-banner" role="status">
+            <span>所有仓库运行已停止，可以对本次需求发起复盘评测。</span>
+            <button
+              type="button"
+              className="secondary compact"
+              onClick={() => {
+                setSelectedStage("stage3");
+                window.setTimeout(() => {
+                  document.getElementById("requirement-review")?.scrollIntoView({ behavior: "smooth" });
+                }, 60);
+              }}
+            >
+              评测本次需求
+            </button>
+          </div>
+        )}
         <div className="run-telemetry">
           <div className="telemetry-items">
             <span className="telemetry-item">
@@ -1134,6 +1152,14 @@ export function RequirementWorkspace({
                 );
               })}
             </section>
+          )}
+          {approved && (
+            <div id="requirement-review">
+              <RequirementReviewPanel
+                snapshot={snapshot}
+                onSelectRepo={(repoId) => setSelectedRepoId(repoId)}
+              />
+            </div>
           )}
           {approved && renderRepoSwitcher()}
           {renderSelectedRepoBody("stage3")}

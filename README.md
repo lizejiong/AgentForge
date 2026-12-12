@@ -29,15 +29,18 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 ---
 
 
-## 运行复盘
+## 需求复盘
 
-运行停止后，在 Web 运行详情点击 **评测本次运行**。评测默认使用组织级的审计角色执行器，结合运行证据和 AgentForge 源码，给出一句结论、关键指标和有实际影响的建议。
+需求下的所有已启动仓库运行均停止后，可在 Web 需求详情页顶部的 **评测本次需求** 提示栏或「需求复盘」区域发起一次需求级复盘（不再为需求下的单个 Run 单独发起复盘；不属于任何需求的独立 `af run` 仍可在运行详情页发起单 Run 复盘）。
 
-- **配置建议**可预览后发给当前项目，或发布为共享默认。已有覆盖的项目可以显式同步。版本记录支持查看和恢复，旧运行保留自己使用的配置快照。
-- **代码建议**点击 **创建草稿 PR** 后，由组织级的编码角色在 AgentForge 源码副本里实现并验证。请在运行 AgentForge 的机器上配置 GitHub CLI 登录和目标仓库写权限。默认目标是 `lizejiong/AgentForge`，内部镜像可用 `AGENTFORGE_SOURCE_REPO=owner/repo` 指定。
+- **统一采集与一次诊断**：确定性采集需求 PRD、交付计划、澄清记录、跨仓依赖与联调证据，以及各仓库的运行轨迹与产物（未启动的仓库记录为未启动），再由组织级审计角色执行器做一次统一诊断，输出整体结论、汇总指标、每仓一句话结论、跨仓问题和去重消解冲突后的建议。若当前需求由上一版本修订而来，评测会自动带上上一版本的复盘摘要与建议落地状态以供对照。
+- **按作用域分组落地**：
+  - **配置建议**按作用域分为「需求流程（`roles.analyst.rules`，需求分析阶段会自动读取并冻结）」「共享默认（多仓共性问题，仅发布为共享默认并提示需同步的覆盖项目）」和「单仓配置（仅发布至对应仓库项目）」。版本记录支持查看和恢复，旧运行与旧分析保留各自使用的配置快照。
+  - **代码建议**（需求流程或 AgentForge 引擎缺陷）点击 **创建草稿 PR** 后，由组织级的编码角色在 AgentForge 源码副本里实现并验证，PR 正文会附带需求 ID、关联 Run 列表与受影响仓库。请在运行 AgentForge 的机器上配置 GitHub CLI 登录和目标仓库写权限；默认目标是 `lizejiong/AgentForge`，内部镜像可用 `AGENTFORGE_SOURCE_REPO=owner/repo` 指定。
+- **覆盖反查与配置入口**：需求下单个 Run 的运行详情页会显示「需求复盘覆盖」卡片（含最新结论、本仓结论与直达需求复盘的链接）。`config.yaml` 预留 `review.auto`（`off` / `on_failure` / `always`，默认 `off`），当前版本始终通过页面手动触发。
 - 每个项目首次运行时，AgentForge 会把 YAML 中显式设置的角色规则和可发布步骤参数导入为项目初始版本。此后这些字段由 AgentForge 发布的版本管理，原 YAML 文件保留供追溯。如果后来修改了旧 YAML 中已导入的字段，日志会提示改在 AgentForge 页面维护。
 - 可用 `AGENTFORGE_REVIEW_CLI` / `AGENTFORGE_REVIEW_MODEL` 配置专用评测执行器，用 `AGENTFORGE_REVIEW_FIX_CLI` / `AGENTFORGE_REVIEW_FIX_MODEL` 配置专用源码修复执行器。代码 PR 暂存 `src/`、`tests/`、`web/` 下受支持的改动，运行 Ruff 和非实时 Pytest 后记录检查结果。前端改动还需要 Node 和 pnpm，系统会重新构建并同时提交 Web 产物。无法完成检查时，草稿 PR 会在标题和正文顶部标明。
-- 复盘和发布版本默认保存在全局组织配置旁的 `run-reviews.db`。同一部署内的项目使用同一数据库，路径可通过 `AGENTFORGE_REVIEW_DB` 配置。打包部署可用 `AGENTFORGE_SOURCE_REVISION` 标记运行对应的源码提交。
+- 复盘和发布版本默认保存在全局组织配置旁的 `run-reviews.db`（包含 `reviews` 与 `review_runs` 反查表）。同一部署内的项目使用同一数据库，路径可通过 `AGENTFORGE_REVIEW_DB` 配置。打包部署可用 `AGENTFORGE_SOURCE_REVISION` 标记运行对应的源码提交。
 
 ## 环境要求
 

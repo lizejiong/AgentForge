@@ -37,6 +37,7 @@ import {
 } from "./model";
 import { RunActivity } from "./RunActivity";
 import { InvocationsView, StageStepsView, TaskWavesView } from "./RunDetails";
+import { RunCoverageCard } from "../review/RunCoverageCard";
 import { RunReviewPanel } from "./RunReviewPanel";
 import { RunDiff, RunFindings } from "./RunReview";
 import { useRunMonitor } from "./useRunMonitor";
@@ -305,7 +306,11 @@ export function RunStageBody({
       )}
 
       {["COMPLETED", "FAILED", "CANCELED", "ESCALATED"].includes(run.status) && (
-        <RunReviewPanel key={runId} run={run} />
+        run.requirement_id ? (
+          <RunCoverageCard key={runId} runId={runId} requirementId={run.requirement_id} />
+        ) : (
+          <RunReviewPanel key={runId} run={run} />
+        )
       )}
 
       {pauseMessage && (

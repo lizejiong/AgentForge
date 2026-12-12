@@ -26,6 +26,7 @@ from agentforge.prompts.guidance import GUIDANCE
 
 Value = str | list[str] | int | float | None
 FIELDS = frozenset(GuardrailsConfig.model_fields) - {"hitl_mode"}
+REQUIREMENT_CONFIG_TARGETS = frozenset({"roles.analyst.rules"})
 SHARED = "shared"
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ def validate_change(target: str, value: Value) -> None:
         if (
             isinstance(value, list)
             and len(value) <= 100
-            and all(s.strip() and len(s) <= 2000 for s in value)
+            and all(isinstance(s, str) and s.strip() and len(s) <= 2000 for s in value)
         ):
             return
     if target.startswith("steps."):
@@ -92,7 +93,7 @@ class ReviewDatabase:
     def _initialize(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
             return
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 3:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
                 BEGIN IMMEDIATE;
@@ -102,10 +103,22 @@ class ReviewDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS version_targets ON versions(scope, target, revision);
                 CREATE TABLE IF NOT EXISTS reviews (
-                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, state TEXT NOT NULL,
-                    created_at TEXT NOT NULL, report TEXT NOT NULL
+                    id TEXT PRIMARY KEY,
+                    subject_kind TEXT NOT NULL,
+                    subject_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    report TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS reviews_by_run ON reviews(run_id, created_at);
+                CREATE INDEX IF NOT EXISTS reviews_by_subject
+                    ON reviews(subject_kind, subject_id, created_at);
+                CREATE TABLE IF NOT EXISTS review_runs (
+                    review_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    repo_id TEXT NOT NULL,
+                    PRIMARY KEY (review_id, run_id)
+                );
+                CREATE INDEX IF NOT EXISTS review_runs_by_run ON review_runs(run_id, review_id);
                 CREATE TABLE IF NOT EXISTS actions (
                     review_id TEXT NOT NULL, suggestion_id TEXT NOT NULL, action TEXT NOT NULL,
                     result TEXT NOT NULL, PRIMARY KEY(review_id, suggestion_id, action)
@@ -114,7 +127,7 @@ class ReviewDatabase:
                 CREATE TABLE IF NOT EXISTS legacy_project_config (
                     project_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, last_warning TEXT
                 );
-                PRAGMA user_version=2;
+                PRAGMA user_version=3;
                 COMMIT;
             """)
         self._initialized = True

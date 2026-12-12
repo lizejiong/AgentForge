@@ -3278,3 +3278,24 @@ tbody tr:hover td {
 .review-project {
   margin-inline-start: 12px;
 }
+
+.review-repo-table {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+
+.review-scope-group {
+  margin-top: 16px;
+}
+
+.review-scope-group > h4 {
+  margin-bottom: 8px;
+}
+
+.review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
