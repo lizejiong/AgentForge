@@ -1,5 +1,7 @@
 # AgentForge 产品需求文档（PRD）
 
+> **当前实现演进说明**：本文档保留 `v1.2.4` 冻结基线（单仓核心引擎设计）。当前代码已将原单仓 Stage 1 升级为统一的单仓/多仓需求交付中心（`src/agentforge/requirements/`），顶层 CLI 入口已收口为 `af requirement ...` 与 `af ui`（不再提供独立顶层 `af run`/`implement`/`verify` 命令），并新增了复盘自进化（`src/agentforge/reviews/`）与 `agy` 适配器。最新入口与架构约定请以 [README.md](../README.md) 和 [AGENTS.md](../AGENTS.md) 为准。
+
 | 属性 | 内容 |
 | --- | --- |
 | **文档编号** | `PRD-AF-001` |

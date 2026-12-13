@@ -1,5 +1,7 @@
 # AgentForge 技术设计文档（TD）
 
+> **当前实现演进说明**：本文档保留 `v1.1.2` 冻结基线（确定性工程内核与单仓运行引擎设计）。当前实现已在此基线上扩展了多仓需求交付中心（`src/agentforge/requirements/`）、复盘与版本化配置治理（`src/agentforge/reviews/`）、Antigravity CLI（`agy`）适配器，以及架构与源码体积静态守卫（`tests/unit/test_architecture_guardrails.py`）；CLI 发起入口已收口为 `af requirement ...` 与 `af ui`。最新分层与工程规范请见 [AGENTS.md](../AGENTS.md)。
+
 | 属性 | 内容 |
 | --- | --- |
 | **文档编号** | `TD-AF-001` |

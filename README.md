@@ -4,18 +4,19 @@
 
 AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **「外部 Coding Agent（Claude Code / Codex / Antigravity CLI `agy`）+ 确定性工程内核（AgentForge Kernel）」** 的二元极简架构，把需求转化为经过门禁验证、实跑测试取证、全链路可追溯的交付分支。
 
-- 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` Frozen）
-- 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` Frozen）
+- 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` 基线）
+- 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` 基线）
+- 角色与治理设计：[docs/TD-roles.md](./docs/TD-roles.md)
+- 工程协作与架构规范：[AGENTS.md](./AGENTS.md) · 前端视觉规范：[DESIGN.md](./DESIGN.md)
 
 ---
 
 ## 核心特性
 
-1. **三阶段标准流水线 + 四种入口**：
-   - `af run`：完整三阶段（Stage 1 规格设计 → Stage 2 隔离实现 → Stage 3 质量验证）
-   - `af run --lite`：快车模式，跳过 PRD/TD，直接轻量澄清/规划 → 编码 → 验证
-   - `af implement --spec <方案.md>`：接入已有手写技术方案，直接进入 Stage 2（可选串联 Stage 3）
-   - `af verify [--base <ref>]`：对任意现有分支独立做 Code Review、补测试与实跑验证
+1. **统一需求交付中心（单仓 / 多仓一体）与三种交付模式**：
+   - 统一通过 `af ui` 本地控制台或 `af requirement` 命令发起需求，支持多模态输入（Markdown、Word、PDF、Schema/Proto/SQL 与截图）并自动整理为企业标准 PRD / 可选 TD；
+   - 支持 **`standard`**（需求分析与规格冻结 → Stage 2 隔离实现 → Stage 3 质量验证）、**`lite`**（快车模式，轻量规划 → 编码 → 验证）与 **`verify`**（仅对指定分支独立审查、补测与实跑验证）；
+   - 多仓需求支持按跨仓依赖拓扑顺序派发各仓子 Run，并在验收阶段统一执行跨仓联调取证与单仓 Merge / 创建 PR。
 2. **全程不碰用户原分支**：所有改动都在专属集成分支 `af/<run-slug>` 与临时 Worktree 中完成；只读步骤使用无软链临时 detached Worktree，并在结束时执行双层事后核对。
 3. **波内先完先合 + 崩溃幂等恢复**：
    - 同波次任务并行编码，单任务自检通过立即串行 Squash 合入集成分支；任一任务失败则保留同波已合入成果，阻断下一波与准出。
@@ -31,7 +32,7 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 
 ## 需求复盘
 
-需求下的所有已启动仓库运行均停止后，可在 Web 需求详情页顶部的 **评测本次需求** 提示栏或「需求复盘」区域发起一次需求级复盘（不再为需求下的单个 Run 单独发起复盘；不属于任何需求的独立 `af run` 仍可在运行详情页发起单 Run 复盘）。
+需求下的所有已启动仓库运行均停止后，可在 Web 需求详情页顶部的 **评测本次需求** 提示栏或「需求复盘」区域发起一次需求级复盘（不再为需求下的单个 Run 单独发起复盘；不属于任何需求的独立 Run 仍可在运行详情页发起单 Run 复盘）。
 
 - **统一采集与一次诊断**：确定性采集需求 PRD、交付计划、澄清记录、跨仓依赖与联调证据，以及各仓库的运行轨迹与产物（未启动的仓库记录为未启动），再由组织级审计角色执行器做一次统一诊断，输出整体结论、汇总指标、每仓一句话结论、跨仓问题和去重消解冲突后的建议。若当前需求由上一版本修订而来，评测会自动带上上一版本的复盘摘要与建议落地状态以供对照。
 - **按作用域分组落地**：
@@ -79,18 +80,19 @@ uv pip install -e ".[dev]"
 # 1. 初始化配置（自动探测 Python / JS(TS) / Go 的构建/测试命令并更新 .gitignore）
 af init
 
-# 2. 环境预检：检查 Git 健康度及 Claude Code / Codex 能力矩阵
+# 2. 环境预检：检查 Git 健康度及 Claude Code / Codex / Antigravity (`agy`) 能力矩阵
 af doctor
 
-# 3. 发起任务
-af run "为订单模块新增退款接口与幂等校验"          # 完整三阶段（默认 standard HITL）
-af run --lite "修复结算金额四舍五入精度问题"        # 快车模式（跳过 PRD/TD）
-af run --lite --auto "修复空指针异常"               # 全自动模式
-af implement --spec ./my-design.md                 # 导入手写方案进入 Stage 2 → 3
-af verify --base main                              # 对当前分支独立审查与测试
+# 3. 发起需求（推荐通过 Web 控制台 `af ui` 或 `af requirement` 统一管理单仓/多仓需求）
+af ui --port 8765                                  # 启动单机本地 Web 控制台（仅监听 127.0.0.1，免装 Node.js）
+af requirement project project.yaml                # 登记业务项目与仓库
+af requirement create requirement.yaml --doc 需求.docx --doc 截图.png
+af requirement analyze <requirement-id> > plan.json
+af requirement approve <requirement-id> --plan plan.json
+af requirement run <requirement-id>                # 按依赖派发各仓 Stage 2 → Stage 3
 
-# 4. 审批、观测与恢复
-af status                  # 查看所有运行实例
+# 4. 仓内审批、观测与恢复（单仓 Run 运维命令）
+af status                  # 查看当前工作区所有 Run
 af review <run-id>         # 查看当前待审批草稿
 af approve <run-id>        # 批准离开当前门禁（离开前强制重跑全套校验）
 af reject <run-id> -m "请补充并发边界处理"
@@ -100,9 +102,6 @@ af cost <run-id>           # 查看外部 Agent 调用明细、耗时与费用
 af resume <run-id>         # 中断或人工修复后幂等恢复
 af cancel <run-id>         # 跨进程协作取消
 af clean                   # 清理无占用的残留 Worktree
-
-# 5. 启动单机本地 Web 控制台（仅监听 127.0.0.1，免装 Node.js）
-af ui --port 8765
 ```
 
 ### Docker 本机控制台
