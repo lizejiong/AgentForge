@@ -79,6 +79,57 @@ class Metric(BaseModel):
     value: str
 
 
+class RoleBreakdown(BaseModel):
+    role: str
+    label: str
+    calls: int = 0
+    duration_ms: int = 0
+    tokens: int = 0
+
+
+class BottleneckItem(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    repo_id: str | None = None
+    impact: str = Field(default="", max_length=240)
+    cause: str = Field(default="", max_length=600)
+
+
+ROLE_LABELS: dict[str, str] = {
+    "analyst": "需求分析",
+    "planner": "任务规划",
+    "coder": "代码实现",
+    "reviewer": "代码审查",
+    "rereviewer": "问题复审",
+    "fixer": "审查修复",
+    "testgen": "测试补齐",
+    "triage": "失败排查",
+    "auditor": "准出审计",
+}
+
+
+def format_duration_cn(seconds: float) -> str:
+    if seconds <= 0:
+        return "0 秒"
+    if seconds < 60:
+        return f"{seconds:.1f} 秒"
+    total_sec = int(round(seconds))
+    mins, secs = divmod(total_sec, 60)
+    if mins < 60:
+        return f"{mins} 分 {secs} 秒" if secs else f"{mins} 分钟"
+    hours, rem_mins = divmod(mins, 60)
+    return f"{hours} 小时 {rem_mins} 分" if rem_mins else f"{hours} 小时"
+
+
+def format_tokens_short(count: int) -> str:
+    if count <= 0:
+        return "0"
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return str(count)
+
+
 class ReviewRun(BaseModel):
     repo_id: str
     run_id: str | None = None
@@ -96,6 +147,7 @@ class SuggestionDraft(BaseModel):
     basis_repo_id: str | None = None
     title: str = Field(min_length=1, max_length=160)
     rationale: str = Field(min_length=1, max_length=2000)
+    expected_impact: str = Field(default="", max_length=300)
     verification: str = Field(min_length=1, max_length=1600)
     evidence_ids: list[str] = Field(min_length=1, max_length=12)
     target: str | None = None
@@ -104,7 +156,10 @@ class SuggestionDraft(BaseModel):
 
 
 class Diagnosis(BaseModel):
+    health: Literal["smooth", "optimizable", "needs_attention"] = "smooth"
     conclusion: str = Field(min_length=1, max_length=500)
+    highlights: list[str] = Field(default_factory=list, max_length=4)
+    bottlenecks: list[BottleneckItem] = Field(default_factory=list, max_length=5)
     evidence_ids: list[str] = Field(default_factory=list, max_length=12)
     key_metrics: list[str] = Field(default_factory=list, max_length=6)
     repo_findings: dict[str, str] = Field(default_factory=dict)
@@ -127,7 +182,12 @@ class Review(BaseModel):
     source_revisions: list[str] = Field(default_factory=list)
     metrics: list[Metric] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
+    health: Literal["smooth", "optimizable", "needs_attention"] | None = None
     conclusion: str | None = None
+    highlights: list[str] = Field(default_factory=list)
+    bottlenecks: list[BottleneckItem] = Field(default_factory=list)
+    role_breakdown: list[RoleBreakdown] = Field(default_factory=list)
+    timing_summary: dict[str, float | int] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
     repo_findings: dict[str, str] = Field(default_factory=dict)
     cross_repo_findings: list[str] = Field(default_factory=list)
@@ -139,6 +199,8 @@ class Review(BaseModel):
 @dataclass
 class RunStats:
     retries: int = 0
+    rollbacks: int = 0
+    escalations: int = 0
     retry_duration_ms: int = 0
     total_duration_ms: int = 0
     total_tokens: int = 0
@@ -149,6 +211,7 @@ class RunStats:
     wall_sec: float = 0.0
     created_at: str | None = None
     updated_at: str | None = None
+    by_role: dict[str, dict[str, int]] | None = None
 
 
 @dataclass
@@ -231,6 +294,7 @@ def collect_review(
     calls = snapshot.invocations
     retries = 0
     retry_duration = 0
+    by_role: dict[str, dict[str, int]] = {}
     evidence = [
         Evidence(
             id=f"{prefix}run",
@@ -242,16 +306,24 @@ def collect_review(
         )
     ]
     for call in calls:
+        cycle_num = int(call.get("cycle") or 1)
         retry = (call.get("attempt") or 1) > 1 or call.get("trigger_reason") in RETRY
+        is_rework_call = retry or cycle_num > 1
         retries += int(retry)
-        if retry:
+        if is_rework_call:
             retry_duration += int(call.get("duration_ms") or 0)
+        role_key = str(call.get("role_name") or "other")
+        role_bucket = by_role.setdefault(role_key, {"calls": 0, "duration_ms": 0, "tokens": 0})
+        role_bucket["calls"] += 1
+        role_bucket["duration_ms"] += int(call.get("duration_ms") or 0)
+        role_bucket["tokens"] += int(call.get("input_tokens") or 0) + int(call.get("output_tokens") or 0)
         inv_id = call["invocation_id"]
         detail = redact_text(
-            f"{call['role_name']} {call.get('prompt_id') or ''} · "
+            f"{ROLE_LABELS.get(role_key, role_key)}（第 {cycle_num} 轮）· "
             f"{call.get('trigger_reason')} · {call['exit_reason']} · "
-            f"{call['duration_ms']}ms · 输入 Token {call.get('input_tokens')} · "
-            f"输出 Token {call.get('output_tokens')} · {call.get('error_summary') or ''}"
+            f"{format_duration_cn(int(call.get('duration_ms') or 0) / 1000)} · "
+            f"模型用量 {format_tokens_short(int(call.get('input_tokens') or 0) + int(call.get('output_tokens') or 0))}"
+            f"{' · ' + str(call.get('error_summary')) if call.get('error_summary') else ''}"
         )[:600]
         evidence.append(
             Evidence(
@@ -265,7 +337,10 @@ def collect_review(
 
     history = events.read_since()
     events_by_seq: dict[int, str] = {}
+    escalations = 0
     for event in history:
+        if event.event_type == "run.escalated":
+            escalations += 1
         if event.event_type.startswith(
             (
                 "invocation.progress",
@@ -285,6 +360,8 @@ def collect_review(
                 detail=redact_text(f"{event.event_type} {event.payload}")[:650],
             )
         )
+    rollbacks = max(int(snapshot.cross_stage_rollbacks or 0), max(0, int(snapshot.current_cycle or 1) - 1))
+    rework_total = retries + rollbacks
     expected = [rel for stage in snapshot.planned_stages for rel in ARTIFACTS.get(stage, ())]
     missing = [rel for rel in expected if rel not in snapshot.artifacts_list]
     evidence.append(
@@ -303,7 +380,7 @@ def collect_review(
     )
     token_total = snapshot.cost.total_input_tokens + snapshot.cost.total_output_tokens
     token_text = (
-        f"{token_total:,}（{token_calls}/{len(calls)} 次调用上报）" if token_calls else "未上报"
+        f"{format_tokens_short(token_total)}（{len(calls)} 次调用）" if token_calls else "未上报"
     )
     wall = max(
         0.0,
@@ -312,9 +389,19 @@ def collect_review(
             - datetime.fromisoformat(snapshot.created_at)
         ).total_seconds(),
     )
+    rework_label = f"{rework_total} 次"
+    if rollbacks > 0 or escalations > 0:
+        parts = []
+        if rollbacks > 0:
+            parts.append(f"打回 {rollbacks} 轮")
+        if escalations > 0:
+            parts.append(f"拦截 {escalations} 次")
+        if retries > 0:
+            parts.append(f"重试 {retries} 次")
+        rework_label = f"{rework_total} 次（{'，'.join(parts)}）"
     metrics = [
-        Metric(label="重试或返工", value=f"{retries} 次"),
-        Metric(label="累计调用耗时", value=f"{snapshot.cost.total_duration_ms / 1000:.1f} 秒"),
+        Metric(label="重试或返工", value=rework_label),
+        Metric(label="累计调用耗时", value=format_duration_cn(snapshot.cost.total_duration_ms / 1000)),
         Metric(label="Token", value=token_text),
         Metric(label="关键产物", value=f"{len(expected) - len(missing)}/{len(expected)} 项"),
     ]
@@ -324,6 +411,8 @@ def collect_review(
         metrics.append(Metric(label="运行跨度（含等待）", value=f"{wall:.1f} 秒"))
     stats = RunStats(
         retries=retries,
+        rollbacks=rollbacks,
+        escalations=escalations,
         retry_duration_ms=retry_duration,
         total_duration_ms=snapshot.cost.total_duration_ms,
         total_tokens=token_total,
@@ -334,6 +423,7 @@ def collect_review(
         wall_sec=wall,
         created_at=snapshot.created_at,
         updated_at=snapshot.updated_at,
+        by_role=by_role,
     )
     return metrics, evidence, stats, events_by_seq
 

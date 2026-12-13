@@ -14,11 +14,15 @@ from agentforge.kernel.store import EventLog, SqliteStateStore
 from agentforge.reviews import report as report_mod
 from agentforge.reviews.report import (
     MAX_ARTIFACT_CHARS,
+    ROLE_LABELS,
     Evidence,
     Metric,
     ReviewRun,
+    RoleBreakdown,
     RunStats,
     collect_run_evidence,
+    format_duration_cn,
+    format_tokens_short,
     read_configuration,
 )
 from agentforge.reviews.versions import ConfigurationSnapshot
@@ -40,6 +44,8 @@ class RequirementBundle:
     previous_requirement_id: str | None = None
     truncated: dict[str, int] = field(default_factory=dict)
     integration_summary: list[str] = field(default_factory=list)
+    role_breakdown: list[RoleBreakdown] = field(default_factory=list)
+    timing_summary: dict[str, float | int] = field(default_factory=dict)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -311,12 +317,26 @@ def collect_requirement_evidence(
         repo_parts.append(f"{len(not_started_repos)} 仓未启动（{'、'.join(not_started_repos)}）")
 
     total_retries = sum(s.retries for s in stats_by_repo.values())
-    top_retry_repo = (
-        max(stats_by_repo.items(), key=lambda pair: pair[1].retries) if stats_by_repo else None
+    total_rollbacks = sum(s.rollbacks for s in stats_by_repo.values())
+    total_escalations = sum(s.escalations for s in stats_by_repo.values())
+    total_rework = total_retries + total_rollbacks
+    rework_duration_ms = sum(s.retry_duration_ms for s in stats_by_repo.values())
+    top_rework_repo = (
+        max(stats_by_repo.items(), key=lambda pair: pair[1].retries + pair[1].rollbacks)
+        if stats_by_repo
+        else None
     )
-    retry_text = f"{total_retries} 次"
-    if total_retries > 0 and top_retry_repo and top_retry_repo[1].retries > 0:
-        retry_text += f"（最多：{top_retry_repo[0]} {top_retry_repo[1].retries} 次）"
+    retry_text = f"{total_rework} 次"
+    if total_rework > 0 and top_rework_repo and (top_rework_repo[1].retries + top_rework_repo[1].rollbacks) > 0:
+        rework_parts = []
+        if total_rollbacks > 0:
+            rework_parts.append(f"跨阶段打回 {total_rollbacks} 轮")
+        if total_escalations > 0:
+            rework_parts.append(f"门禁拦截 {total_escalations} 次")
+        if total_retries > 0:
+            rework_parts.append(f"单步重试 {total_retries} 次")
+        detail_str = "，".join(rework_parts) if rework_parts else f"最多：{top_rework_repo[0]}"
+        retry_text += f"（{detail_str}）"
 
     total_duration_ms = sum(s.total_duration_ms for s in stats_by_repo.values()) + sum(
         int(c.get("duration_ms") or 0) for c in analysis_calls
@@ -330,8 +350,33 @@ def collect_requirement_evidence(
     token_calls = sum(s.token_calls for s in stats_by_repo.values()) + analysis_token_calls
     total_calls = sum(s.total_calls for s in stats_by_repo.values()) + len(analysis_calls)
     token_text = (
-        f"{total_tokens:,}（{token_calls}/{total_calls} 次调用上报）" if token_calls else "未上报"
+        f"{format_tokens_short(total_tokens)}（{total_calls} 次调用）" if token_calls else "未上报"
     )
+
+    # Aggregate role breakdown across analysis + all repos
+    role_acc: dict[str, dict[str, int]] = {}
+    for c in analysis_calls:
+        rk = str(c.get("role_name") or "analyst")
+        b = role_acc.setdefault(rk, {"calls": 0, "duration_ms": 0, "tokens": 0})
+        b["calls"] += 1
+        b["duration_ms"] += int(c.get("duration_ms") or 0)
+        b["tokens"] += int(c.get("input_tokens") or 0) + int(c.get("output_tokens") or 0)
+    for s in stats_by_repo.values():
+        for rk, vals in (s.by_role or {}).items():
+            b = role_acc.setdefault(rk, {"calls": 0, "duration_ms": 0, "tokens": 0})
+            b["calls"] += vals.get("calls", 0)
+            b["duration_ms"] += vals.get("duration_ms", 0)
+            b["tokens"] += vals.get("tokens", 0)
+    role_breakdown = [
+        RoleBreakdown(
+            role=rk,
+            label=ROLE_LABELS.get(rk, rk),
+            calls=vals["calls"],
+            duration_ms=vals["duration_ms"],
+            tokens=vals["tokens"],
+        )
+        for rk, vals in sorted(role_acc.items(), key=lambda item: item[1]["duration_ms"], reverse=True)
+    ]
 
     metrics = [
         Metric(label="仓库完成情况", value="，".join(repo_parts)),
@@ -340,13 +385,13 @@ def collect_requirement_evidence(
         metrics.append(
             Metric(
                 label="跨仓联调",
-                value=f"必选 {req_int_total} 项，通过 {req_int_passed}，失败 {req_int_failed}，未提交 {req_int_pending}",
+                value=f"必选 {req_int_total} 项，通过 {req_int_passed}，失败 {req_int_failed}，待联调 {req_int_pending}",
             )
         )
     metrics.extend(
         [
             Metric(label="重试或返工", value=retry_text),
-            Metric(label="累计调用耗时", value=f"{total_duration_ms / 1000:.1f} 秒"),
+            Metric(label="累计调用耗时", value=format_duration_cn(total_duration_ms / 1000)),
             Metric(label="Token", value=token_text),
         ]
     )
@@ -355,18 +400,33 @@ def collect_requirement_evidence(
     end_candidates = [
         ts for ts in (_parse_iso(s.updated_at) for s in stats_by_repo.values()) if ts is not None
     ]
+    span_sec = 0.0
     if start_ts and end_candidates:
         span_sec = max(0.0, (max(end_candidates) - start_ts).total_seconds())
-        metrics.append(Metric(label="需求跨度（含等待）", value=f"{span_sec:.1f} 秒"))
+        metrics.append(Metric(label="需求总跨度", value=format_duration_cn(span_sec)))
 
     dep_wait, hitl_wait = _compute_wait_seconds(req_events)
+    ai_sec = total_duration_ms / 1000.0
+    human_wait_sec = max(hitl_wait, max(0.0, span_sec - ai_sec)) if span_sec > 0 else hitl_wait
     if dep_wait > 0 or hitl_wait > 0:
         metrics.append(
             Metric(
-                label="关键阶段等待耗时",
-                value=f"依赖等待 {dep_wait:.1f} 秒，人工审批 {hitl_wait:.1f} 秒",
+                label="人工与依赖等待",
+                value=f"依赖等待 {format_duration_cn(dep_wait)}，人工等待 {format_duration_cn(human_wait_sec)}",
             )
         )
+
+    timing_summary: dict[str, float | int] = {
+        "ai_duration_ms": total_duration_ms,
+        "wall_sec": round(span_sec, 1),
+        "human_wait_sec": round(human_wait_sec, 1),
+        "rework_duration_ms": rework_duration_ms,
+        "rollbacks": total_rollbacks,
+        "escalations": total_escalations,
+        "retries": total_retries,
+        "total_tokens": total_tokens,
+        "total_calls": total_calls,
+    }
 
     analysis_config = read_configuration(req_ctrl.analysis_configuration_path(requirement_id))
     return RequirementBundle(
@@ -381,4 +441,6 @@ def collect_requirement_evidence(
         previous_requirement_id=record.previous_requirement_id,
         truncated=truncated,
         integration_summary=integration_summary,
+        role_breakdown=role_breakdown,
+        timing_summary=timing_summary,
     )

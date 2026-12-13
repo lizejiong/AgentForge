@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "../api/client";
-import { stepName } from "../run/model";
+import { formatDuration, formatTokens, statusInfo, stepName, Tone } from "../run/model";
 
 export type Value = string | string[] | number | null;
 export type PublishScope = "project" | "shared";
@@ -34,6 +34,35 @@ export type ReviewRunInfo = {
   metrics: Metric[];
 };
 
+export type RoleBreakdown = {
+  role: string;
+  label: string;
+  calls: number;
+  duration_ms: number;
+  tokens: number;
+};
+
+export type BottleneckItem = {
+  title: string;
+  repo_id?: string | null;
+  impact?: string;
+  cause?: string;
+};
+
+export type TimingSummary = {
+  ai_duration_ms?: number;
+  wall_sec?: number;
+  human_wait_sec?: number;
+  rework_duration_ms?: number;
+  rollbacks?: number;
+  escalations?: number;
+  retries?: number;
+  total_tokens?: number;
+  total_calls?: number;
+};
+
+export type ReviewHealth = "smooth" | "optimizable" | "needs_attention";
+
 export type Suggestion = {
   id: string;
   kind: "configuration" | "code";
@@ -42,6 +71,7 @@ export type Suggestion = {
   basis_repo_id?: string | null;
   title: string;
   rationale: string;
+  expected_impact?: string;
   verification: string;
   evidence_ids: string[];
   target?: string | null;
@@ -55,7 +85,12 @@ export type ReviewReport = {
   subject: { kind: "requirement" | "run"; id: string };
   runs: ReviewRunInfo[];
   state: "running" | "completed" | "failed";
+  health?: ReviewHealth | null;
   conclusion?: string | null;
+  highlights?: string[];
+  bottlenecks?: BottleneckItem[];
+  role_breakdown?: RoleBreakdown[];
+  timing_summary?: TimingSummary;
   created_at: string;
   source_revisions: string[];
   metrics: Metric[];
@@ -66,6 +101,12 @@ export type ReviewReport = {
   suggestions: Suggestion[];
   error?: string | null;
   previous_requirement_id?: string | null;
+};
+
+const HEALTH_META: Record<ReviewHealth, { label: string; tone: Tone }> = {
+  smooth: { label: "执行顺畅", tone: "good" },
+  optimizable: { label: "存在可优化点", tone: "warning" },
+  needs_attention: { label: "返工较多 · 建议优化", tone: "danger" },
 };
 
 export type ReviewList = {
@@ -213,6 +254,11 @@ export function SuggestionCard({
         )}
       </div>
       <p>{item.rationale}</p>
+      {item.expected_impact && (
+        <p className="retro-impact-line">
+          <span className="badge good">预期收益</span> {item.expected_impact}
+        </p>
+      )}
       <p><strong>验证方式</strong> {item.verification}</p>
       <p className="muted">
         证据{" "}
@@ -263,8 +309,12 @@ export function SuggestionCard({
         </>
       ) : (
         <>
-          <p><code>{item.target}</code></p>
-          <ConfigurationDiff before={item.before} after={item.after} />
+          <details className="req-details">
+            <summary>
+              查看配置改动对比 · <code>{item.target}</code>
+            </summary>
+            <ConfigurationDiff before={item.before} after={item.after} />
+          </details>
           <div className="inline-actions">
             {repoOnly ? (
               <span className="field-hint">
@@ -590,21 +640,147 @@ export function ReviewPanel({
         </label>
       )}
       {report && data && (
-        <>
-          {report.conclusion && (
-            <p>
-              <strong>{report.conclusion}</strong>
-            </p>
-          )}
-          {report.error && <p role="alert" className="notice danger">{report.error}</p>}
-          <div className="file-chips">
-            {report.metrics.map((item) => (
-              <span key={item.label} className="file-chip">
-                {item.label} {item.value}
-              </span>
-            ))}
+        <div className="retro-body form-stack">
+          {/* Health & Conclusion Banner */}
+          <div className={`retro-hero-card tone-${report.health ? HEALTH_META[report.health].tone : "neutral"}`}>
+            <div className="inline-actions" style={{ gap: 8 }}>
+              {report.health && (
+                <span className={`badge ${HEALTH_META[report.health].tone}`}>
+                  <span className="badge-dot" aria-hidden="true" />
+                  {HEALTH_META[report.health].label}
+                </span>
+              )}
+              {report.state === "running" && (
+                <span className="badge active">
+                  <span className="badge-dot" aria-hidden="true" />
+                  正在分析本次执行效能…
+                </span>
+              )}
+            </div>
+            {report.conclusion && <p className="retro-conclusion">{report.conclusion}</p>}
+            {report.error && <p role="alert" className="notice danger">{report.error}</p>}
           </div>
+
           {stale && <p className="notice warning">此报告对应较早的运行状态，请重新评测。</p>}
+
+          {/* Structured 4-KPI Efficiency Summary (when timing_summary exists) */}
+          {report.timing_summary && Object.keys(report.timing_summary).length > 0 ? (
+            <div className="acc-kpi-row">
+              <div className="acc-kpi-tile">
+                <span className="muted">AI 实际执行耗时</span>
+                <strong>{formatDuration(report.timing_summary.ai_duration_ms ?? 0)}</strong>
+                <small className="muted">共 {report.timing_summary.total_calls ?? 0} 次调用</small>
+              </div>
+              <div className="acc-kpi-tile">
+                <span className="muted">人工审批与等待</span>
+                <strong>{formatDuration((report.timing_summary.human_wait_sec ?? 0) * 1000)}</strong>
+                <small className="muted">
+                  总跨度 {formatDuration((report.timing_summary.wall_sec ?? 0) * 1000)}
+                </small>
+              </div>
+              <div className="acc-kpi-tile">
+                <span className="muted">返工与门禁拦截</span>
+                <strong>
+                  {(report.timing_summary.rollbacks ?? 0) + (report.timing_summary.retries ?? 0)} 次
+                </strong>
+                <small className="muted">
+                  打回 {report.timing_summary.rollbacks ?? 0} 轮 · 拦截 {report.timing_summary.escalations ?? 0} 次
+                  {(report.timing_summary.rework_duration_ms ?? 0) > 0
+                    ? ` · 额外 ${formatDuration(report.timing_summary.rework_duration_ms ?? 0)}`
+                    : ""}
+                </small>
+              </div>
+              <div className="acc-kpi-tile">
+                <span className="muted">模型总用量</span>
+                <strong>{formatTokens(report.timing_summary.total_tokens ?? 0)}</strong>
+                <small className="muted">累计输入与输出</small>
+              </div>
+            </div>
+          ) : (
+            <div className="file-chips">
+              {report.metrics.map((item) => (
+                <span key={item.label} className="file-chip">
+                  {item.label} {item.value}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Role Duration & Usage Breakdown Bars */}
+          {report.role_breakdown && report.role_breakdown.length > 0 && (() => {
+            const totalRoleMs = Math.max(
+              1,
+              report.role_breakdown.reduce((sum, item) => sum + item.duration_ms, 0),
+            );
+            return (
+              <div className="retro-section form-stack">
+                <h4>各环节耗时分布</h4>
+                <div className="retro-role-bars">
+                  {report.role_breakdown.map((rb) => {
+                    const pct = Math.max(2, Math.round((rb.duration_ms / totalRoleMs) * 100));
+                    return (
+                      <div key={rb.role} className="retro-role-row">
+                        <div className="retro-role-meta">
+                          <strong>{rb.label}</strong>
+                          <span className="muted">
+                            {formatDuration(rb.duration_ms)}（{pct}%）· {rb.calls} 次 · 用量 {formatTokens(rb.tokens)}
+                          </span>
+                        </div>
+                        <div className="retro-bar-track">
+                          <div className="retro-bar-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Bottlenecks (Most important actionable insights) */}
+          {report.bottlenecks && report.bottlenecks.length > 0 && (
+            <div className="retro-section form-stack">
+              <h4>主要卡点与返工回放（{report.bottlenecks.length}）</h4>
+              <div className="retro-bottleneck-list">
+                {report.bottlenecks.map((b, idx) => (
+                  <article key={idx} className="retro-bottleneck-card">
+                    <div className="req-row-head">
+                      <div className="inline-actions" style={{ gap: 6 }}>
+                        <strong>{b.title}</strong>
+                        {b.repo_id && (
+                          onSelectRepo ? (
+                            <button
+                              type="button"
+                              className="file-chip diff-file-nav-btn"
+                              onClick={() => onSelectRepo(b.repo_id!)}
+                            >
+                              {b.repo_id}
+                            </button>
+                          ) : (
+                            <span className="file-chip">{b.repo_id}</span>
+                          )
+                        )}
+                      </div>
+                      {b.impact && <span className="badge warning">{b.impact}</span>}
+                    </div>
+                    {b.cause && <p className="muted" style={{ margin: "6px 0 0", fontSize: 13 }}>{b.cause}</p>}
+                  </article>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Highlights */}
+          {report.highlights && report.highlights.length > 0 && (
+            <div className="retro-section form-stack">
+              <h4>执行亮点</h4>
+              <ul className="retro-highlight-list">
+                {report.highlights.map((h, idx) => (
+                  <li key={idx}>{h}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {showRepoBreakdown && report.runs.length > 0 && (
             <div className="review-repo-table">
@@ -612,38 +788,41 @@ export function ReviewPanel({
                 <thead>
                   <tr>
                     <th>仓库</th>
-                    <th>终态</th>
-                    <th>重试</th>
-                    <th>耗时</th>
-                    <th>Token</th>
-                    <th>关键产物</th>
-                    <th>一句话结论</th>
+                    <th>状态</th>
+                    <th>返工/重试</th>
+                    <th>执行耗时</th>
+                    <th>模型用量</th>
+                    <th>结论摘要</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {report.runs.map((runItem) => (
-                    <tr key={runItem.repo_id}>
-                      <td>
-                        {onSelectRepo ? (
-                          <button
-                            type="button"
-                            className="ghost compact"
-                            onClick={() => onSelectRepo(runItem.repo_id)}
-                          >
-                            {runItem.repo_id}
-                          </button>
-                        ) : (
-                          <strong>{runItem.repo_id}</strong>
-                        )}
-                      </td>
-                      <td>{runItem.status}</td>
-                      <td>{metricOf(runItem.metrics, "重试或返工")}</td>
-                      <td>{metricOf(runItem.metrics, "累计调用耗时")}</td>
-                      <td>{metricOf(runItem.metrics, "Token")}</td>
-                      <td>{metricOf(runItem.metrics, "关键产物")}</td>
-                      <td>{report.repo_findings[runItem.repo_id] ?? "-"}</td>
-                    </tr>
-                  ))}
+                  {report.runs.map((runItem) => {
+                    const st = statusInfo(runItem.status);
+                    return (
+                      <tr key={runItem.repo_id}>
+                        <td>
+                          {onSelectRepo ? (
+                            <button
+                              type="button"
+                              className="ghost compact"
+                              onClick={() => onSelectRepo(runItem.repo_id)}
+                            >
+                              {runItem.repo_id}
+                            </button>
+                          ) : (
+                            <strong>{runItem.repo_id}</strong>
+                          )}
+                        </td>
+                        <td>
+                          <span className={`badge ${st.tone}`}>{st.label}</span>
+                        </td>
+                        <td>{metricOf(runItem.metrics, "重试或返工")}</td>
+                        <td>{metricOf(runItem.metrics, "累计调用耗时")}</td>
+                        <td>{metricOf(runItem.metrics, "Token")}</td>
+                        <td>{report.repo_findings[runItem.repo_id] ?? "—"}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -651,7 +830,7 @@ export function ReviewPanel({
 
           {report.cross_repo_findings.length > 0 && (
             <div className="finding-card">
-              <h4>跨仓问题</h4>
+              <h4>跨仓协作观察</h4>
               <ul>
                 {report.cross_repo_findings.map((finding, idx) => (
                   <li key={idx}>{finding}</li>
@@ -661,29 +840,8 @@ export function ReviewPanel({
           )}
 
           {report.state === "completed" && report.suggestions.length === 0 && (
-            <p className="muted">本次没有可应用的改进建议。</p>
+            <p className="muted">本次没有需要立即修改的配置或源码建议。</p>
           )}
-
-          <details>
-            <summary>查看运行证据</summary>
-            <ul>
-              {(visibleEvidence.length ? visibleEvidence : report.evidence.slice(0, 12)).map(
-                (entry) => (
-                  <li key={entry.id} id={report.id + "-" + entry.id}>
-                    {entry.repo_id && entry.repo_id !== "default" && (
-                      <span className="file-chip">{entry.repo_id}</span>
-                    )}{" "}
-                    {entry.step && <strong>{stepName(entry.step)} · </strong>}
-                    {entry.detail}
-                    {entry.event_seq && <span className="muted"> · 事件 #{entry.event_seq}</span>}
-                    {entry.invocation_id && (
-                      <span className="muted"> · {entry.invocation_id}</span>
-                    )}
-                  </li>
-                ),
-              )}
-            </ul>
-          </details>
 
           {groupByScope
             ? SCOPE_GROUPS.map((group) => {
@@ -715,7 +873,25 @@ export function ReviewPanel({
                   url={[baseUrl, report.id, "suggestions", item.id].join("/")}
                 />
               ))}
-        </>
+
+          <details className="req-details">
+            <summary>查看底层运行证据（{visibleEvidence.length || Math.min(12, report.evidence.length)} 条）</summary>
+            <ul>
+              {(visibleEvidence.length ? visibleEvidence : report.evidence.slice(0, 12)).map(
+                (entry) => (
+                  <li key={entry.id} id={report.id + "-" + entry.id}>
+                    {entry.repo_id && entry.repo_id !== "default" && (
+                      <span className="file-chip">{entry.repo_id}</span>
+                    )}{" "}
+                    {entry.step && <strong>{stepName(entry.step)} · </strong>}
+                    {entry.detail}
+                    {entry.event_seq && <span className="muted"> · 事件 #{entry.event_seq}</span>}
+                  </li>
+                ),
+              )}
+            </ul>
+          </details>
+        </div>
       )}
     </section>
   );

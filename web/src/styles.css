@@ -4373,3 +4373,113 @@ tbody tr:hover td {
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
 }
+
+/* AI Efficiency Retro Health Report */
+
+.retro-body {
+  margin-top: 12px;
+}
+
+.retro-hero-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.retro-hero-card.tone-good {
+  border-left-color: var(--good);
+}
+
+.retro-hero-card.tone-warning {
+  border-left-color: var(--warning);
+}
+
+.retro-hero-card.tone-danger {
+  border-left-color: var(--danger);
+}
+
+.retro-conclusion {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 560;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.retro-section > h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.retro-role-bars {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.retro-role-row {
+  display: grid;
+  gap: 4px;
+}
+
+.retro-role-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.retro-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.retro-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.retro-bottleneck-list {
+  display: grid;
+  gap: 8px;
+}
+
+.retro-bottleneck-card {
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.retro-highlight-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.retro-impact-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
