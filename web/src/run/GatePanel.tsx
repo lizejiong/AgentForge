@@ -18,7 +18,6 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
   const clarifying = kind === "clarify";
   const confirmingDiffGate = kind === "confirm_diff_gate";
   const canReject =
-    kind === "approve_plan" ||
     confirmingDiffGate ||
     (kind === "approve_final" && run.entry_mode !== "verify");
   const [questions, setQuestions] = useState<ClarificationQuestion[] | null>(null);
@@ -193,9 +192,7 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
                 <span>
                   {kind === "approve_final"
                     ? "打回修改意见（若不通过，填写修改说明或直接 Ctrl+V 贴图后将增量回退至实现阶段）"
-                    : confirmingDiffGate
-                      ? "补充修复意见（可选，打回后 AI 将自动恢复原有测试并修正告警）"
-                      : "修订意见（打回时填写，支持直接 Ctrl+V 粘贴截图）"}
+                    : "补充修复意见（可选，打回后 AI 将自动恢复原有测试并修正告警）"}
                 </span>
                 <input
                   value={feedback}
@@ -203,7 +200,7 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
                   placeholder={
                     kind === "approve_final"
                       ? "例如：按截图调整按钮对齐/补充边界校验…"
-                      : "若需要打回修订，请输入给执行器的修改说明，或直接粘贴截图…"
+                      : "可选：补充需要 AI 注意的测试恢复说明…"
                   }
                 />
               </label>
@@ -239,11 +236,7 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
                 }
                 onClick={() => action(() => api.reject(run.run_id, feedback, feedbackImages))}
               >
-                {kind === "approve_final"
-                  ? "打回补充修改"
-                  : confirmingDiffGate
-                    ? "打回 AI 恢复测试"
-                    : "打回修订"}
+                {kind === "approve_final" ? "打回补充修改" : "打回 AI 恢复测试"}
               </button>
             )}
           </div>

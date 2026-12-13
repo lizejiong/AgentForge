@@ -168,6 +168,7 @@ export interface RequirementRecord {
   candidates: Candidate[];
   sources: SourceDocument[];
   plan: DeliveryPlan | null;
+  td_markdown?: string;
   previous_requirement_id: string | null;
   run_ids: Record<string, string>;
   dispatch_error: string | null;
@@ -336,6 +337,20 @@ export const requirementsApi = {
     apiFetch<RequirementStatus>(urlFor(id, "/plan"), {
       method: "PUT",
       body: JSON.stringify(plan),
+    }),
+  generateTd: (id: string, feedback?: string, images?: File[]) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      if (feedback?.trim()) body.set("feedback", feedback.trim());
+      images.forEach((img) => body.append("images", img));
+      return apiFetch<RequirementStatus>(urlFor(id, "/td"), { method: "POST", body });
+    }
+    return post(id, "/td", feedback?.trim() ? { feedback: feedback.trim() } : undefined);
+  },
+  saveTd: (id: string, tdMarkdown: string) =>
+    apiFetch<RequirementStatus>(urlFor(id, "/td"), {
+      method: "PUT",
+      body: JSON.stringify({ td_markdown: tdMarkdown }),
     }),
   approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
   dispatch: (id: string) => post(id, "/run"),

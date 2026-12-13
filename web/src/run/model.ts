@@ -82,6 +82,7 @@ const stepNames: Record<string, string> = {
   "R-Analyze": "分析资料与仓库",
   "R-Impact": "筛选候选仓库",
   "R-Plan": "编制交付计划",
+  "R-TD": "编制技术设计 (TD)",
   "R-Dispatch": "派发仓库运行",
   "R-Integration": "跨仓联调验收",
   init: "准备运行",
@@ -115,6 +116,7 @@ export interface ArtifactItem {
 
 const artifactNames: Record<string, string> = {
   "spec/prd.md": "需求规格",
+  "spec/td.md": "技术设计 (TD)",
   "spec/context.md": "交付上下文与契约",
   "spec/requirement.json": "需求溯源信息",
   "spec/repo-context.md": "仓库上下文",
@@ -137,7 +139,7 @@ const artifactNames: Record<string, string> = {
 };
 
 const leadArtifacts: Record<Stage, string[]> = {
-  stage1: ["spec/prd.md", "spec/context.md"],
+  stage1: ["spec/prd.md", "spec/td.md", "spec/context.md"],
   stage2: ["impl/tasks.md", "$diff", "impl/diff-summary.md"],
   stage3: [
     "$acceptance",
@@ -210,6 +212,7 @@ export function eventStage(event: SSEEvent): Stage | undefined {
 export function artifactForEvent(event: SSEEvent): string | undefined {
   const step = event.step_key ?? "";
   if (step.includes("PRD")) return "spec/prd.md";
+  if (step === "R-TD") return "spec/td.md";
   if (step.startsWith("S2-Task") || event.event_type === "task.merged") return "$diff";
   if (step.startsWith("S2-Plan")) return "impl/tasks.md";
   if (step === "S3-AutoTests" || step.startsWith("S3-TestGen")) return "$tests";
@@ -256,6 +259,9 @@ export function describeEvent(event: SSEEvent, tasks: TaskDAGItem[] = []): { tit
     case "requirement.impact_selected": return { title: "已筛选候选仓库", tone: "good" };
     case "requirement.plan_generated": return { title: "已生成交付计划", tone: "good" };
     case "requirement.analysis_failed": return { title: "资料分析失败", tone: "danger" };
+    case "requirement.td_started": return { title: "开始编制技术设计 (TD)", tone: "active" };
+    case "requirement.td_generated": return { title: "已生成技术设计 (TD)", tone: "good" };
+    case "requirement.td_failed": return { title: "技术设计生成失败", tone: "danger" };
     case "requirement.plan_approved": return { title: "已批准交付计划", tone: "good" };
     case "requirement.repo_dispatched": return { title: (step || "派发仓库运行"), tone: "active" };
     case "requirement.integration_checked":

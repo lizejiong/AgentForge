@@ -122,7 +122,7 @@ def review(run_id: Optional[str] = typer.Argument(None), repo: Optional[Path] = 
 
 @app.command()
 def approve(run_id: Optional[str] = typer.Argument(None), repo: Optional[Path] = typer.Option(None)) -> None:
-    """批准当前人工审批门禁（离开前将重新执行完整校验 / Plan Gate）。"""
+    """批准当前人工审批门禁（离开前将重新执行完整校验）。"""
     ctrl = _controller(repo)
     rid = _resolve_run_id(ctrl, run_id)
     try:

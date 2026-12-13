@@ -114,6 +114,8 @@ export function RequirementWorkspace({
   const [integrationPresets, setIntegrationPresets] = useState<IntegrationPreset[]>([]);
   const [draftPlan, setDraftPlan] = useState<DeliveryPlan | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [draftTd, setDraftTd] = useState("");
+  const [tdDirty, setTdDirty] = useState(false);
   const [selectedStage, setSelectedStage] = useState<Stage | null>(null);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [railPref, setRailPref] = useState<boolean | null>(null);
@@ -134,11 +136,15 @@ export function RequirementWorkspace({
           if (dirty && !result.requirement.approved_at && prev) return prev;
           return result.requirement.plan;
         });
+        setDraftTd((prev) => {
+          if (tdDirty && !result.requirement.approved_at) return prev;
+          return result.requirement.td_markdown ?? "";
+        });
       } catch (cause) {
         if (!signal?.aborted) setError((cause as Error).message);
       }
     },
-    [id, dirty],
+    [id, dirty, tdDirty],
   );
 
   useEffect(() => {
@@ -223,6 +229,8 @@ export function RequirementWorkspace({
       if (clearDirty || next.requirement.approved_at) {
         setDraftPlan(next.requirement.plan);
         setDirty(false);
+        setDraftTd(next.requirement.td_markdown ?? "");
+        setTdDirty(false);
       }
       if (!approved && next.requirement.approved_at) {
         setSelectedStage("stage2");
@@ -703,12 +711,18 @@ export function RequirementWorkspace({
                 approved={approved}
                 plan={plan}
                 prdMarkdown={snapshot.prd_markdown}
+                tdMarkdown={tdDirty ? draftTd : (requirement.td_markdown ?? "")}
+                tdDirty={tdDirty}
                 integrationPresets={integrationPresets}
                 dirty={dirty}
                 pending={pending}
                 onChangePlan={(next) => {
                   setDraftPlan(next);
                   setDirty(true);
+                }}
+                onChangeTd={(next) => {
+                  setDraftTd(next);
+                  setTdDirty(true);
                 }}
                 onAnalyze={(feedback, images) =>
                   act(
@@ -722,13 +736,40 @@ export function RequirementWorkspace({
                     true,
                   )
                 }
+                onGenerateTd={(feedback, images) =>
+                  act(
+                    feedback || images?.length ? "正在修订 TD…" : "正在生成 TD…",
+                    async () => {
+                      if (dirty && plan) {
+                        await requirementsApi.savePlan(id, plan);
+                      }
+                      if (tdDirty) {
+                        await requirementsApi.saveTd(id, draftTd);
+                      }
+                      return requirementsApi.generateTd(id, feedback, images);
+                    },
+                    true,
+                  )
+                }
                 onSaveDraft={() => {
                   if (!plan) return;
                   void act("正在保存…", () => requirementsApi.savePlan(id, plan), true);
                 }}
+                onSaveTd={() => {
+                  void act("正在保存 TD…", () => requirementsApi.saveTd(id, draftTd), true);
+                }}
                 onApprove={() => {
                   if (!plan) return;
-                  void act("正在审批…", () => requirementsApi.approve(id, plan), true);
+                  void act(
+                    "正在审批…",
+                    async () => {
+                      if (tdDirty) {
+                        await requirementsApi.saveTd(id, draftTd);
+                      }
+                      return requirementsApi.approve(id, plan);
+                    },
+                    true,
+                  );
                 }}
               />
             ) : (

@@ -25,12 +25,17 @@ interface Props {
   approved: boolean;
   plan: DeliveryPlan | null;
   prdMarkdown: string;
+  tdMarkdown: string;
+  tdDirty: boolean;
   integrationPresets?: IntegrationPreset[];
   dirty: boolean;
   pending: string;
   onChangePlan: (next: DeliveryPlan) => void;
+  onChangeTd: (next: string) => void;
   onAnalyze: (feedback?: string, images?: File[]) => Promise<boolean> | void;
+  onGenerateTd: (feedback?: string, images?: File[]) => Promise<boolean> | void;
   onSaveDraft: () => void;
+  onSaveTd: () => void;
   onApprove: () => void;
 }
 
@@ -189,17 +194,26 @@ export function PlanSpecSection({
   approved,
   plan,
   prdMarkdown,
+  tdMarkdown,
+  tdDirty,
   integrationPresets = [],
   dirty,
   pending,
   onChangePlan,
+  onChangeTd,
   onAnalyze,
+  onGenerateTd,
   onSaveDraft,
+  onSaveTd,
   onApprove,
 }: Props) {
   const [feedback, setFeedback] = useState("");
   const [feedbackImages, setFeedbackImages] = useState<File[]>([]);
+  const [tdFeedback, setTdFeedback] = useState("");
+  const [tdFeedbackImages, setTdFeedbackImages] = useState<File[]>([]);
+  const [editingTd, setEditingTd] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedTd, setCopiedTd] = useState(false);
   const pasteSeqRef = useRef(1);
 
   const handleFeedbackPaste = (event: ClipboardEvent) => {
@@ -209,6 +223,16 @@ export function PlanSpecSection({
       setFeedbackImages((prev) => appendUniqueFiles(prev, pasted));
     }
   };
+
+  const handleTdFeedbackPaste = (event: ClipboardEvent) => {
+    if (pending) return;
+    const pasted = extractPastedImages(event, () => pasteSeqRef.current++, "TD修订截图");
+    if (pasted.length > 0) {
+      setTdFeedbackImages((prev) => appendUniqueFiles(prev, pasted));
+    }
+  };
+
+  const hasTd = Boolean(tdMarkdown.trim());
 
   const editable = !approved;
   const images = useMemo(() => record.sources.filter((s) => s.kind === "image"), [record.sources]);
@@ -298,6 +322,39 @@ export function PlanSpecSection({
       setFeedback("");
       setFeedbackImages([]);
     }
+  };
+
+  const submitTdRevision = async (event: FormEvent) => {
+    event.preventDefault();
+    if ((!tdFeedback.trim() && tdFeedbackImages.length === 0) || pending) return;
+    const ok = await onGenerateTd(tdFeedback.trim(), tdFeedbackImages);
+    if (ok !== false) {
+      setTdFeedback("");
+      setTdFeedbackImages([]);
+      setEditingTd(false);
+    }
+  };
+
+  const handleCopyTd = async () => {
+    if (!tdMarkdown.trim()) return;
+    try {
+      await navigator.clipboard.writeText(tdMarkdown);
+      setCopiedTd(true);
+      window.setTimeout(() => setCopiedTd(false), 1800);
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+  };
+
+  const handleDownloadTd = () => {
+    if (!tdMarkdown.trim()) return;
+    const blob = new Blob([tdMarkdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${record.requirement_id}-v${record.version}-TD.md`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const renderSourceAttachments = (defaultOpen = false) => (
@@ -410,10 +467,15 @@ export function PlanSpecSection({
                   <IconAlert size={13} />
                   {unresolvedClarifications.length} 项待澄清确认
                 </span>
+              ) : !hasTd ? (
+                <span className="badge good">
+                  <IconCheck size={13} />
+                  PRD 已就绪 · 下一步生成技术设计 (TD)
+                </span>
               ) : (
                 <span className="badge good">
                   <IconCheck size={13} />
-                  校验通过，可批准冻结
+                  PRD 与 TD 已就绪，可批准冻结
                 </span>
               )}
               <span className="muted" style={{ fontSize: 12.5 }}>
@@ -442,19 +504,40 @@ export function PlanSpecSection({
                 {pending === "正在保存…" ? pending : "保存草稿"}
               </button>
             )}
-            {editable && (
+            {editable && !hasTd && (
               <button
                 type="button"
                 className="primary"
+                disabled={Boolean(pending) || unresolvedClarifications.length > 0}
+                onClick={() => void onGenerateTd()}
+                title={
+                  unresolvedClarifications.length > 0
+                    ? "请先确认所有待澄清项再生成技术设计"
+                    : "基于当前 PRD 与仓库源码生成技术设计文档 (TD)"
+                }
+              >
+                {pending === "正在生成 TD…" ? pending : "生成技术设计 (TD)"}
+              </button>
+            )}
+            {editable && (
+              <button
+                type="button"
+                className={hasTd ? "primary" : "secondary"}
                 disabled={Boolean(pending) || unresolvedClarifications.length > 0}
                 onClick={onApprove}
                 title={
                   unresolvedClarifications.length > 0
                     ? "请先确认所有待澄清项再批准"
-                    : "冻结统一 PRD 并准备派发各仓执行"
+                    : hasTd
+                      ? "冻结 PRD 与 TD，并准备派发各仓全自动执行"
+                      : "跳过 TD，直接冻结 PRD 并派发执行"
                 }
               >
-                {pending === "正在审批…" ? pending : "批准并冻结 PRD"}
+                {pending === "正在审批…"
+                  ? pending
+                  : hasTd
+                    ? "批准并冻结 PRD 与 TD"
+                    : "直接批准 PRD"}
               </button>
             )}
           </div>
@@ -597,6 +680,125 @@ export function PlanSpecSection({
           <MarkdownContent content={effectiveMarkdown} />
         </div>
       </section>
+
+      {/* 2B. Stage 1 Technical Design (TD) Document */}
+      {(hasTd || editable) && (
+        <section className="panel form-stack" aria-label="技术设计文档 (TD)">
+          <div className="section-heading">
+            <div className="inline-actions">
+              <h2>技术设计文档 (TD)</h2>
+              {approved && hasTd ? (
+                <span className="badge good">已随规格冻结</span>
+              ) : hasTd ? (
+                <span className="badge warning">待审阅确认</span>
+              ) : (
+                <span className="badge">尚未生成</span>
+              )}
+            </div>
+            <div className="inline-actions">
+              {hasTd && (
+                <>
+                  <button
+                    type="button"
+                    className="secondary compact"
+                    onClick={() => void handleCopyTd()}
+                  >
+                    {copiedTd ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                    <span>{copiedTd ? "已复制" : "复制 TD"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary compact"
+                    onClick={handleDownloadTd}
+                  >
+                    <IconFileText size={13} />
+                    <span>下载 .md</span>
+                  </button>
+                </>
+              )}
+              {editable && hasTd && (
+                <button
+                  type="button"
+                  className="secondary compact"
+                  onClick={() => setEditingTd((prev) => !prev)}
+                >
+                  {editingTd ? "预览" : "编辑 TD"}
+                </button>
+              )}
+              {editable && tdDirty && (
+                <button
+                  type="button"
+                  className="secondary compact"
+                  disabled={Boolean(pending)}
+                  onClick={onSaveTd}
+                >
+                  {pending === "正在保存 TD…" ? pending : "保存 TD"}
+                </button>
+              )}
+              {editable && !hasTd && (
+                <button
+                  type="button"
+                  className="primary compact"
+                  disabled={Boolean(pending) || unresolvedClarifications.length > 0}
+                  onClick={() => void onGenerateTd()}
+                >
+                  {pending === "正在生成 TD…" ? pending : "生成技术设计 (TD)"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!hasTd ? (
+            <p className="muted" style={{ margin: 0 }}>
+              确认 PRD 澄清项后，点击「生成技术设计 (TD)」让 AI 基于所有参与仓库代码产出技术设计；审批冻结后 Stage 2 将全自动完成拆任务与编码。
+            </p>
+          ) : editingTd && editable ? (
+            <textarea
+              className="mono"
+              rows={18}
+              value={tdMarkdown}
+              onChange={(event) => onChangeTd(event.target.value)}
+            />
+          ) : (
+            <div className="prd-document-body">
+              <MarkdownContent content={tdMarkdown} />
+            </div>
+          )}
+
+          {editable && hasTd && (
+            <form
+              className="form-stack"
+              style={{ gap: 8, paddingTop: 10, borderTop: "1px solid var(--border)" }}
+              onSubmit={submitTdRevision}
+              onPaste={handleTdFeedbackPaste}
+            >
+              <div className="prd-feedback-bar" style={{ paddingTop: 0, borderTop: 0 }}>
+                <input
+                  value={tdFeedback}
+                  placeholder="对技术设计有修改意见？直接告诉 AI 调整，或直接 Ctrl+V 粘贴截图…"
+                  disabled={Boolean(pending)}
+                  onChange={(event) => setTdFeedback(event.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="secondary"
+                  disabled={Boolean(pending) || (!tdFeedback.trim() && tdFeedbackImages.length === 0)}
+                >
+                  <IconRefresh size={13} />
+                  <span>{pending === "正在修订 TD…" ? pending : "按意见修订 TD"}</span>
+                </button>
+              </div>
+              <ImageAttachmentBar
+                images={tdFeedbackImages}
+                disabled={Boolean(pending)}
+                label="附带修订截图"
+                onAdd={(incoming) => setTdFeedbackImages((prev) => appendUniqueFiles(prev, incoming))}
+                onRemove={(idx) => setTdFeedbackImages((prev) => prev.filter((_, i) => i !== idx))}
+              />
+            </form>
+          )}
+        </section>
+      )}
 
       {/* 3. Attached Screenshots & Original Raw Sources */}
       {(images.length > 0 || textSources.length > 0) && (

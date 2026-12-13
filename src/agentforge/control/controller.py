@@ -10,8 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-import yaml
-
 from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import AgentAdapter, CapabilityMatrix
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
@@ -22,7 +20,6 @@ from agentforge.config.roles import RoleResolutionError
 from agentforge.config.schema import ALL_ROLES, READONLY_ROLES
 from agentforge.config.skills import SkillLoadError
 from agentforge.contracts.base import ArtifactHeader
-from agentforge.contracts.impl import TaskDAGArtifact
 from agentforge.contracts.spec import (
     DecisionEntry,
     DecisionsArtifact,
@@ -48,7 +45,7 @@ from agentforge.control.models import (
 from agentforge.control.resolver import WorkspaceResolver
 from agentforge.engine.workflow import WorkflowEngine, planned_stages
 from agentforge.kernel.artifacts import ArtifactManager
-from agentforge.kernel.gates import check_report_validity, run_plan_gate
+from agentforge.kernel.gates import check_report_validity
 from agentforge.kernel.git_manager import GitError, GitManager, make_run_slug
 from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
 from agentforge.kernel.redactor import redact_text
@@ -308,7 +305,6 @@ class WorkflowController:
             {
                 "requirement_text": req.requirement_text,
                 "manual_spec_text": req.manual_spec_text,
-                "skip_plan_approval": req.skip_plan_approval,
                 "include_stage3": req.include_stage3,
                 **({"requirement_id": frozen.requirement_id} if frozen else {}),
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
@@ -341,9 +337,15 @@ class WorkflowController:
         if not validation.valid:
             raise ValueError("Invalid repository specification: " + " / ".join(validation.errors))
         artifacts = ArtifactManager(integration_dir, run.run_slug)
-        names = ("prd.md", "context.md", "requirement.json")
-        paths = [artifacts.rel_path("spec", name) for name in names]
-        for name, content in zip(names, (frozen.prd, frozen.context, frozen.provenance), strict=True):
+        entries: list[tuple[str, str]] = [
+            ("prd.md", frozen.prd),
+            ("context.md", frozen.context),
+            ("requirement.json", frozen.provenance),
+        ]
+        if frozen.td.strip():
+            entries.insert(1, ("td.md", frozen.td))
+        paths = [artifacts.rel_path("spec", name) for name, _ in entries]
+        for name, content in entries:
             artifacts.write_text("spec", name, content)
         bundle = SpecBundleArtifact(
             header=ArtifactHeader(
@@ -589,35 +591,13 @@ class WorkflowController:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
-        # Immediate validation according to artifact type
-        val_errors = self._validate_draft(run, clean_rel, content)
         return ArtifactContentResponse(
             run_id=run_id,
             rel_path=clean_rel,
             content=content,
             editable=True,
-            validation_errors=val_errors,
+            validation_errors=[],
         )
-
-    def _validate_draft(self, run: RunRecord, clean_rel: str, content: str) -> list[str]:
-        engine = self._engine_for_run(run)
-        integ_dir = engine.git.integration_dir(run.run_slug)
-        artifacts = ArtifactManager(integ_dir, run.run_slug)
-
-        if clean_rel == "impl/tasks.yaml":
-            try:
-                raw = yaml.safe_load(content)
-                dag = TaskDAGArtifact.model_validate(raw)
-            except Exception as exc:
-                return [f"Schema error: {exc}"]
-            req_acs = []
-            require_tasks_acs = run.entry_mode in ("lite", "manual")
-            if artifacts.abs_path("spec", "spec-bundle.yaml").is_file():
-                sb = artifacts.read_yaml("spec", "spec-bundle.yaml", SpecBundleArtifact)
-                req_acs = sb.required_acs
-                require_tasks_acs = sb.ac_source == "tasks.yaml"
-            return run_plan_gate(dag, required_acs=req_acs, require_tasks_acs=require_tasks_acs).errors
-        return []
 
     _FEEDBACK_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -707,9 +687,7 @@ class WorkflowController:
 
         kind = run.pause_context.get("kind", "")
         extra: dict[str, Any] = {}
-        if kind == "approve_plan":
-            extra["plan_approved"] = True
-        elif kind == "confirm_diff_gate":
+        if kind == "confirm_diff_gate":
             extra["approved_diff_gate_head"] = (
                 run.pause_context.get("head_sha") or run.paused_head_sha or ""
             )
@@ -766,7 +744,7 @@ class WorkflowController:
                 status=run.status,
                 message="独立验收模式不包含实现阶段，无法打回修改。",
             )
-        if kind not in ("approve_plan", "approve_final", "confirm_diff_gate"):
+        if kind not in ("approve_final", "confirm_diff_gate"):
             return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
 
         saved_images = self._save_feedback_images(run, images)
@@ -796,9 +774,7 @@ class WorkflowController:
             enriched = f"{enriched}\n\n{img_block}" if enriched else img_block
 
         extra: dict[str, Any] = {}
-        if kind == "approve_plan":
-            extra["plan_reject_feedback"] = enriched or "Please revise the Task DAG plan."
-        elif kind == "confirm_diff_gate":
+        if kind == "confirm_diff_gate":
             gate_errs = run.pause_context.get("diff_gate_errors") or []
             err_block = "\n".join(f"- {e}" for e in gate_errs) if isinstance(gate_errs, list) else ""
             base = (

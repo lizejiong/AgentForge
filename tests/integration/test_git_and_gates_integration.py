@@ -176,6 +176,7 @@ async def test_requirement_pipeline_api_and_missing_test_evidence(tmp_path: Path
         base_ref="HEAD",
         base_commit_sha=base_sha,
         prd="# 退款功能 PRD\n\n- REQ-001: 支持订单退款\n- AC-001: 已支付订单可退款并返回 refunded\n",
+        td="# 退款功能技术设计\n\n在 `src/orders.py` 新增 `refund_order`。\n",
         context="# 上下文\n单仓退款需求\n",
         provenance='{"requirement_id": "req_test_001"}\n',
         required_acs=["AC-001"],

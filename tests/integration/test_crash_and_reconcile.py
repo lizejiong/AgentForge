@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
 
 from agentforge.control.controller import WorkflowController
 from agentforge.kernel.git_manager import GitManager
@@ -119,10 +118,20 @@ def test_second_cycle_crash_does_not_falsely_match_first_cycle_commit(tmp_path: 
     assert c2_step is not None and c2_step.status == "PENDING" and c2_step.commit_sha is None
 
 
-async def test_hitl_draft_preserved_across_two_resumes_and_plan_gate_blocks_edited_cycle(tmp_path: Path) -> None:
+async def test_hitl_clarify_draft_preserved_across_two_resumes_and_auto_completes_plan_gate(tmp_path: Path) -> None:
+    from agentforge.control.models import ClarifyAnswer, ClarifySubmission
+
     repo = init_sample_git_repo(tmp_path)
 
     def _handler(d):
+        if d.step_key == "S2-LiteClarify":
+            return MockResponse(
+                text_output=(
+                    '# 上下文\nPython 项目\n===QUESTIONS_JSON===\n'
+                    '{"questions": [{"id": "Q-1", "question": "选择方案？", "blocker": false, "recommended_option": "A", '
+                    '"options": [{"key": "A", "label": "方案A", "description": "默认"}]}]}'
+                )
+            )
         if d.step_key == "S2-Plan":
             return plan_response(
                 planned_task("TASK-001", "src/s1.py"),
@@ -135,29 +144,21 @@ async def test_hitl_draft_preserved_across_two_resumes_and_plan_gate_blocks_edit
         return MockResponse()
 
     ctrl = mock_workflow(repo, _handler)
-    run = create_run(ctrl, "manual", "hitl-draft", hitl_mode="standard", include_stage3=False)
+    run = create_run(ctrl, "lite", "hitl-draft", hitl_mode="standard", include_stage3=False)
     paused = await ctrl.execute_run(run.run_id)
-    assert paused.status == "PAUSED_HITL" and paused.current_step == "S2-PlanGate"
-
-    data = yaml.safe_load(ctrl.get_artifact(run.run_id, "impl/tasks.yaml").content)
-    data["summary"] = "User draft with cycle"
-    data["tasks"][0]["depends_on"] = ["TASK-002"]
-    put_res = ctrl.put_artifact(run.run_id, "impl/tasks.yaml", yaml.safe_dump(data, sort_keys=False))
-    assert any("cycle" in e.lower() for e in put_res.validation_errors)
+    assert paused.status == "PAUSED_HITL" and paused.current_step == "S2-LiteClarifyDecision"
 
     for _ in range(2):
         assert (await ctrl.resume(run.run_id, background=False)).status == "PAUSED_HITL"
-        assert "User draft with cycle" in ctrl.get_artifact(run.run_id, "impl/tasks.yaml").content
+        assert "Q-1" in ctrl.get_artifact(run.run_id, "spec/questions.yaml").content
 
-    bad_approve = await ctrl.approve(run.run_id, background=False)
-    assert bad_approve.ok is False and bad_approve.status == "PAUSED_HITL"
-    assert any("cycle" in e.lower() for e in bad_approve.validation_errors)
-
-    data["tasks"][0]["depends_on"] = []
-    data["summary"] = "User valid draft"
-    ctrl.put_artifact(run.run_id, "impl/tasks.yaml", yaml.safe_dump(data, sort_keys=False))
-    good_approve = await ctrl.approve(run.run_id, background=False)
-    assert good_approve.ok is True and good_approve.status == "COMPLETED"
+    # Submitting clarify automatically runs S2-PlanGate & tasks and completes Stage 2 without plan approval pause
+    ctrl.submit_clarify(
+        run.run_id,
+        ClarifySubmission(answers=[ClarifyAnswer(question_id="Q-1", selected_option="A", rationale="ok")]),
+    )
+    finished = await ctrl.execute_run(run.run_id, proceed_from_hitl=True)
+    assert finished.status == "COMPLETED"
 
 
 async def test_manual_rescue_invalid_commit_reverified_and_fails_then_valid_commit_passes(tmp_path: Path) -> None:

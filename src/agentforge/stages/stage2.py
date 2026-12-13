@@ -345,7 +345,7 @@ def _build_spec_summary(ctx: StageContext, bundle: SpecBundleArtifact) -> str:
 
 
 async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_summary: str) -> TaskDAGArtifact:
-    """FR-S2-03 & FR-S2-04: Plan Task DAG, run deterministic Plan Gate (and re-run after manual HITL edits!)."""
+    """FR-S2-03 & FR-S2-04: Plan Task DAG and run deterministic Plan Gate (automatic freeze without HITL pause)."""
     gate_step = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, "S2-PlanGate")
     tasks_path = ctx.artifacts.abs_path("impl", "tasks.yaml")
     if gate_step and gate_step.status == "COMPLETED" and tasks_path.is_file():
@@ -441,43 +441,16 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
                 ctx.escalate("S2-PlanGate", "ESCALATED_CHECK_FAILED", f"Plan Gate failed: {err_msg}")
             feedback = f"Plan Gate rejected your plan with errors:\n{err_msg}\nFix all errors."
 
-    # Always reload & re-run FULL Plan Gate on current tasks.yaml (enforces TD §7.1 check on user-edited drafts!)
+    # Always reload & re-run FULL Plan Gate on current tasks.yaml before freezing
     try:
         dag = ctx.artifacts.read_yaml("impl", "tasks.yaml", TaskDAGArtifact)
     except Exception as exc:
-        if ctx.run.hitl_mode == "standard":
-            ctx.pause_hitl(
-                "S2-PlanGate",
-                [ctx.artifacts.rel_path("impl", "tasks.yaml")],
-                f"tasks.yaml schema error after manual edit: {exc}",
-                extra={"kind": "approve_plan", "validation_errors": [str(exc)]},
-            )
         ctx.escalate("S2-PlanGate", "ESCALATED_CHECK_FAILED", f"tasks.yaml schema error: {exc}")
 
     gate_res = run_plan_gate(dag, required_acs=bundle.required_acs, require_tasks_acs=require_tasks_acs)
     if not gate_res.passed:
         err_msg = "; ".join(gate_res.errors)
-        if ctx.run.hitl_mode == "standard":
-            ctx.pause_hitl(
-                "S2-PlanGate",
-                [ctx.artifacts.rel_path("impl", "tasks.yaml")],
-                f"Plan Gate blocked leaving approval gate (fix draft or reject): {err_msg}",
-                extra={"kind": "approve_plan", "validation_errors": gate_res.errors},
-            )
         ctx.escalate("S2-PlanGate", "ESCALATED_CHECK_FAILED", f"Plan Gate failed: {err_msg}")
-
-    # Standard mode HITL approval unless --skip-plan-approval or already approved
-    if (
-        ctx.run.hitl_mode == "standard"
-        and not ctx.skip_plan_approval
-        and not ctx.extra_state.pop("plan_approved", False)
-    ):
-        ctx.pause_hitl(
-            "S2-PlanGate",
-            [ctx.artifacts.rel_path("impl", "tasks.yaml")],
-            "Task DAG passed Plan Gate and is ready for approval.",
-            extra={"kind": "approve_plan"},
-        )
 
     # Freeze tasks.yaml (and freeze ACs for --lite / manual mode), render tasks.md, commit plan-freeze
     dag.header.status = "frozen"
@@ -957,12 +930,13 @@ async def _run_basic_and_diff_gates(ctx: StageContext, dag: TaskDAGArtifact, spe
                 if only_regression and ctx.run.hitl_mode == "standard":
                     ctx.pause_hitl(
                         "S2-DiffGate",
-                        kind="confirm_diff_gate",
-                        message=(
+                        [],
+                        (
                             "检测到测试防退化告警（自动修复未能消除），请人工确认是否为合理调整：\n"
                             f"{err_text[:800]}"
                         ),
                         extra={
+                            "kind": "confirm_diff_gate",
                             "diff_gate_errors": regression_errors,
                             "head_sha": current_head,
                         },

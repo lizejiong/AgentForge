@@ -24,6 +24,10 @@ class AnalyzeRequest(BaseModel):
     feedback: str = ""
 
 
+class SaveTdRequest(BaseModel):
+    td_markdown: str = ""
+
+
 @contextmanager
 def _errors() -> Iterator[None]:
     try:
@@ -182,6 +186,36 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
     def save_plan(requirement_id: str, plan: DeliveryPlan):
         with _errors():
             controller.save_plan(requirement_id, plan)
+            return controller.status(requirement_id)
+
+    @router.post("/requirements/{requirement_id}/td")
+    async def generate_td(requirement_id: str, request: Request):
+        with _errors():
+            feedback = ""
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    feedback = str(form.get("feedback") or "")
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
+                finally:
+                    await form.close()
+            else:
+                raw_body = await request.body()
+                if raw_body.strip():
+                    parsed = AnalyzeRequest.model_validate_json(raw_body)
+                    feedback = parsed.feedback
+            await controller.generate_td(requirement_id, feedback=feedback, images=images)
+            return controller.status(requirement_id)
+
+    @router.put("/requirements/{requirement_id}/td")
+    def save_td(requirement_id: str, body: SaveTdRequest):
+        with _errors():
+            controller.save_td(requirement_id, body.td_markdown)
             return controller.status(requirement_id)
 
     @router.post("/requirements/{requirement_id}/approve")

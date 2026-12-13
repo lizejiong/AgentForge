@@ -44,6 +44,7 @@ async def test_managed_config_crud_history_and_restore(tmp_path: Path, monkeypat
         assert repo_scope in scope_ids
 
         by_target = {item["target"]: item for item in payload["items"]}
+        assert "prompts.stage1.td" in by_target
         assert by_target["steps.step_timeout_sec"]["default_value"] == 900
         assert by_target["steps.step_timeout_sec"]["is_overridden"] is False
 

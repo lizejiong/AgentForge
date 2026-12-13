@@ -253,7 +253,6 @@ class GuardrailsConfig(BaseModel):
     max_budget_usd: float | None = Field(default=None, gt=0)
     # Default retry & rollback caps from PRD §5.3
     max_task_self_heal: int = Field(default=2, ge=0)
-    max_td_verify_revisions: int = Field(default=2, ge=0)
     max_plan_gate_retries: int = Field(default=2, ge=0)
     max_schema_self_heal: int = Field(default=2, ge=0)
     max_merge_conflict_retries: int = Field(default=1, ge=0)

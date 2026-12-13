@@ -94,3 +94,42 @@ def build_repair_plan_prompt(
     )
     payload = f"校验错误：{error}\n\n当前结构化 PRD：\n{current_plan_json}"
     return assemble_prompt("analyst.repair_plan", protocol=protocol, payload=payload, role=role)
+
+
+def build_requirement_td_prompt(
+    title: str,
+    *,
+    writable_repos: list[str],
+    image_hint: str = "",
+    revision_block: str = "",
+    role: ResolvedRole | None = None,
+) -> AssembledPrompt:
+    repo_scope = (
+        f"本次改动仓库为 `{writable_repos[0]}`。"
+        if len(writable_repos) == 1
+        else f"本次涉及多个改动仓库（{', '.join(writable_repos)}），请按仓库分节说明改动方案，并确保跨仓接口与数据契约完全对齐。"
+    )
+    protocol = (
+        "你当前以【只读模式】为 AgentForge Stage 1 编制技术设计文档（`td.md`）。\n"
+        "请完整阅读工作区内的 `prd.md`、`sources/` 原始资料以及 `repos/` 下各仓库的真实源码，"
+        "直接输出清晰、结构化的中文 Markdown 技术设计正文（不要包裹在多余的代码块或寒暄中），至少包含以下章节：\n"
+        "1. 总体方案与改动范围（基于 `repos/` 真实文件与模块职责）\n"
+        "2. 接口、数据结构与状态流转设计\n"
+        "3. 核心实现路径与关键边界/异常处理\n"
+        "4. 验收标准（`AC-*`）实现映射与测试策略\n"
+        "约束：\n"
+        f"- {repo_scope}\n"
+        "- 仅提出与 `prd.md` 直接相关的最小必要改动，遵循仓库现有架构与代码风格。\n"
+        "- 不要修改任何文件，只输出技术设计 Markdown 正文。"
+    )
+    payload_parts = [f"需求标题：{title}"]
+    if image_hint.strip():
+        payload_parts.append(image_hint.strip())
+    if revision_block.strip():
+        payload_parts.append(revision_block.strip())
+    return assemble_prompt(
+        "stage1.td",
+        protocol=protocol,
+        payload="\n\n".join(payload_parts),
+        role=role,
+    )

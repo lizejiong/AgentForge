@@ -235,7 +235,6 @@ class WorkflowEngine:
                 adapter_factory=self.adapter_factory,
                 role_resolver=role_resolver,
                 review_configuration=frozen_configuration,
-                skip_plan_approval=bool(meta.get("skip_plan_approval", False)),
                 requirement_text=str(meta.get("requirement_text", "")),
                 manual_spec_text=str(meta.get("manual_spec_text", "")),
                 reference_paths=meta.get("reference_paths", {}),

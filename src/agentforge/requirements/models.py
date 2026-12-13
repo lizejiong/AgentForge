@@ -166,6 +166,7 @@ class RequirementRecord(RequirementRequest):
     version: int = 1
     previous_requirement_id: str | None = None
     plan: DeliveryPlan | None = None
+    td_markdown: str = ""
     approved_at: str | None = None
     run_ids: dict[str, str] = Field(default_factory=dict)
     evidence: dict[str, EvidenceRecord] = Field(default_factory=dict)

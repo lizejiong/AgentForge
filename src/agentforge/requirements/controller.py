@@ -36,6 +36,7 @@ from agentforge.prompts.analyst import (
     build_repair_dependencies_prompt,
     build_repair_plan_prompt,
     build_requirement_plan_prompt,
+    build_requirement_td_prompt,
 )
 from agentforge.prompts.assembler import AssembledPrompt
 from agentforge.requirements.models import (
@@ -783,6 +784,227 @@ class RequirementController:
 
         return self.store.update(requirement_id, save)
 
+    def save_td(self, requirement_id: str, td_markdown: str) -> RequirementRecord:
+        def save(record: RequirementRecord) -> None:
+            self._require_draft(record)
+            record.td_markdown = td_markdown
+
+        return self.store.update(requirement_id, save)
+
+    async def generate_td(
+        self,
+        requirement_id: str,
+        feedback: str = "",
+        images: Sequence[tuple[str, bytes]] = (),
+    ) -> RequirementRecord:
+        """Stage 1 TD generation/revision right after PRD (read-only across planned repositories)."""
+        record = self.store.get(requirement_id)
+        self._require_draft(record)
+        if record.plan is None:
+            raise ValueError("Generate the PRD plan before creating the technical design (TD).")
+        verify_plan(record, record.plan)
+
+        pending_sources: list[tuple[SourceDocument, bytes]] = []
+        added_image_names: list[str] = []
+        if images:
+            start_idx = len(record.sources) + 1
+            for index, (name, data) in enumerate(images, start=start_idx):
+                src = read_source(f"S{index}", name, data)
+                if src.kind != "image":
+                    raise ValueError("审阅意见附件仅支持 PNG/JPG/WebP 图片截图。")
+                pending_sources.append((src, data))
+                added_image_names.append(f"`sources/images/{image_filename(src)}`（{src.name}）")
+
+        all_sources = [*record.sources, *(src for src, _ in pending_sources)]
+        pending_bytes = {src.source_id: data for src, data in pending_sources}
+
+        repositories = self._frozen_repositories(record)
+        project_override = self._project_agent_override(record.project_id)
+        analysis_repo_root = (
+            repositories[record.candidates[0].repo_id].path
+            if len(record.candidates) == 1
+            else None
+        )
+        role_resolver = build_role_resolver(
+            analysis_repo_root,
+            project_agent_override=project_override,
+        )
+        review_db = ReviewDatabase()
+        if analysis_repo_root is not None:
+            analysis_scope = make_project_id(analysis_repo_root)
+            review_db.migrate(role_resolver, analysis_scope)
+        else:
+            analysis_scope = SHARED
+        frozen_analysis_config = review_db.snapshot(role_resolver, analysis_scope)
+        role_resolver = frozen_analysis_config.apply(role_resolver)
+        resolved_role = role_resolver.resolve("planner")
+        adapter = self.workflow.adapter_factory(resolved_role.cli)
+
+        plan_store = SqliteStateStore(self.store.db_path)
+        event_log = self._event_log(requirement_id)
+        is_revision = bool((feedback.strip() or added_image_names) and record.td_markdown.strip())
+        event_log.append(
+            "requirement.td_started",
+            step_key="R-TD",
+            payload={
+                "stage": "stage1",
+                "message": (
+                    f"根据审阅意见修订技术设计 (TD){f'（附 {len(added_image_names)} 张新截图）' if added_image_names else ''}"
+                    if is_revision
+                    else "开始基于 PRD 与仓库代码编制技术设计 (TD)"
+                ),
+            },
+        )
+        runner = InvocationRunner(
+            plan_store,
+            self.store.root / "analysis",
+            requirement_id,
+            event_log=event_log,
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="af-req-td-") as temp:
+                workspace = Path(temp)
+                subprocess.run(["git", "-C", str(workspace), "init", "--quiet"], check=True)
+                documents = workspace / "sources"
+                documents.mkdir()
+                images_dir = documents / "images"
+                raw_dir = self.store.root / "sources"
+                image_paths: list[Path] = []
+                image_index_lines: list[str] = []
+
+                for source in all_sources:
+                    if source.kind == "image":
+                        raw_bytes = pending_bytes.get(source.source_id)
+                        if raw_bytes is None:
+                            raw_path = raw_dir / source.sha256
+                            if raw_path.is_file():
+                                raw_bytes = raw_path.read_bytes()
+                        if raw_bytes is not None:
+                            images_dir.mkdir(exist_ok=True)
+                            fname = image_filename(source)
+                            dest = images_dir / fname
+                            dest.write_bytes(raw_bytes)
+                            image_paths.append(dest)
+                            image_index_lines.append(
+                                f"- `sources/images/{fname}`（原始文件名：{source.name}）"
+                            )
+                        continue
+                    notes = "\n".join(f"> {n}" for n in source.notes)
+                    parts = [f"# {source.name}"]
+                    if notes:
+                        parts.append(notes)
+                    if source.content.strip():
+                        parts.append(source.content.strip())
+                    (documents / f"{source.source_id}.md").write_text(
+                        "\n\n".join(parts) + "\n", encoding="utf-8"
+                    )
+
+                prd_md = render_enterprise_prd(record, record.plan)
+                (workspace / "prd.md").write_text(prd_md, encoding="utf-8")
+
+                planned_ids = {r.repo_id for r in record.plan.repositories}
+                for candidate in record.candidates:
+                    if candidate.repo_id in planned_ids:
+                        export_commit(
+                            repositories[candidate.repo_id].path,
+                            candidate.base_commit_sha,
+                            workspace / "repos" / candidate.repo_id,
+                            read_only=True,
+                        )
+
+                image_hint = (
+                    "\n附带参考截图（请直接用 Read 工具或多模态输入查看）：\n"
+                    + "\n".join(image_index_lines)
+                    + "\n"
+                    if image_index_lines
+                    else ""
+                )
+                revision_parts: list[str] = []
+                if is_revision:
+                    revision_parts.append(f"当前版本技术设计（td.md）：\n{record.td_markdown[:8000]}")
+                if feedback.strip():
+                    revision_parts.append(f"人工审阅意见（请逐项吸收修订）：\n{feedback.strip()}")
+                if added_image_names:
+                    revision_parts.append("本轮新增参考截图：\n" + "\n".join(f"- {n}" for n in added_image_names))
+                revision_block = "\n\n".join(revision_parts)
+
+                writable_repos = [r.repo_id for r in record.plan.repositories if r.role == "write"]
+                assembled = build_requirement_td_prompt(
+                    record.title,
+                    writable_repos=writable_repos,
+                    image_hint=image_hint,
+                    revision_block=revision_block,
+                    role=resolved_role,
+                )
+                guidance_entry = frozen_analysis_config.values.get(f"prompts.{assembled.prompt_id}")
+                if guidance_entry and isinstance(guidance_entry.value, str):
+                    from dataclasses import replace
+
+                    assembled = replace(assembled, guidance_block=guidance_entry.value)
+
+                result = await runner.invoke(
+                    adapter,
+                    TaskDelegation(
+                        run_id=requirement_id,
+                        cycle=1,
+                        step_key="R-TD",
+                        mode="read_only",
+                        objective="Author Stage 1 technical design document (td.md)",
+                        prompt=assembled.render(),
+                        workspace_path=workspace,
+                        workspace_commit_sha=record.candidates[0].base_commit_sha,
+                        output_dir=workspace,
+                        role_name=resolved_role.role_name,
+                        prompt_id=assembled.prompt_id,
+                        trigger_reason="human_reject" if is_revision else "initial",
+                        model=resolved_role.model,
+                        reasoning_effort=resolved_role.reasoning_effort,
+                        skills_used=[s.name for s in resolved_role.skills],
+                        allowed_mcps=list(resolved_role.mcps),
+                        read_only_dirs=resolved_role.read_only_skill_dirs,
+                        image_paths=image_paths,
+                        timeout_sec=resolved_role.timeout_sec,
+                        max_budget_usd=resolved_role.max_budget_usd,
+                    ),
+                )
+                if result.record.exit_reason != ExitReason.SUCCEEDED:
+                    raise ValueError(result.record.error_summary or "TD generation failed at R-TD.")
+                td_text = result.text_output.strip()
+                if not td_text:
+                    raise ValueError("R-TD produced an empty technical design document.")
+        except Exception as exc:
+            event_log.append(
+                "requirement.td_failed",
+                step_key="R-TD",
+                payload={"stage": "stage1", "error": str(exc), "message": f"技术设计生成失败：{exc}"},
+            )
+            raise
+
+        if pending_sources:
+            raw_dir = self.store.root / "sources"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            for src, data in pending_sources:
+                dest = raw_dir / src.sha256
+                if not dest.exists():
+                    dest.write_bytes(data)
+
+        def _commit_td(row: RequirementRecord) -> None:
+            self._require_draft(row)
+            if pending_sources:
+                row.sources = [*row.sources, *(src for src, _ in pending_sources)]
+            row.td_markdown = td_text + "\n"
+
+        saved = self.store.update(requirement_id, _commit_td)
+        event_log.append(
+            "requirement.td_generated",
+            step_key="R-TD",
+            payload={
+                "stage": "stage1",
+                "message": f"{'已修订' if is_revision else '已生成'}技术设计文档 (TD)",
+            },
+        )
+        return saved
+
     def approve(self, requirement_id: str, plan: DeliveryPlan) -> RequirementRecord:
         def freeze(record: RequirementRecord) -> None:
             self._require_draft(record)
@@ -854,6 +1076,7 @@ class RequirementController:
                     "previous_requirement_id": requirement_id,
                     "version": record.version + 1,
                     "created_at": utc_now_iso(),
+                    "td_markdown": "",
                     "approved_at": utc_now_iso() if is_direct else None,
                     "candidates": candidates,
                     "run_ids": new_run_ids,
@@ -1130,6 +1353,7 @@ class RequirementController:
             base_ref=approved_repo.base_ref,
             base_commit_sha=approved_repo.base_commit_sha,
             prd=prd,
+            td=record.td_markdown,
             context=context,
             provenance=json.dumps(provenance, ensure_ascii=False, indent=2) + "\n",
             required_acs=[ac.id for ac in local if ac.required],
@@ -1308,8 +1532,10 @@ class RequirementController:
                 next_action = "待分析资料与规划"
             elif unresolved:
                 next_action = f"{unresolved} 项澄清待确认"
+            elif not record.td_markdown.strip():
+                next_action = "待生成技术设计 (TD)"
             else:
-                next_action = "待批准交付计划"
+                next_action = "待批准 PRD 与 TD"
         else:
             s2_statuses = []
             s3_statuses = []

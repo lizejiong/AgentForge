@@ -68,7 +68,6 @@ class StageContext:
     adapter_factory: Callable[[str], AgentAdapter] = get_adapter
     role_resolver: RoleResolver | None = None
     review_configuration: ConfigurationSnapshot | None = None
-    skip_plan_approval: bool = False
     requirement_text: str = ""
     manual_spec_text: str = ""
     reference_paths: dict[str, str] = field(default_factory=dict)

@@ -203,6 +203,22 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
             )
         if d.step_key == "S2-Plan":
             return plan_response(planned_task("TASK-001", "src/orders.py"))
+        if d.step_key == "S2-Task:TASK-001":
+            original = (d.workspace_path / "src/orders.py").read_text(encoding="utf-8")
+            return MockResponse(files_to_write={"src/orders.py": original + "\ndef refund_full(o):\n    return {**o, 'status': 'refunded'}\n"})
+        if d.step_key == "S3-CR":
+            return clean_review()
+        if d.step_key.startswith("S3-TestGen"):
+            return MockResponse(
+                files_to_write={
+                    "tests/test_refund_full.py": (
+                        "from src.orders import create_order, refund_full\n\n"
+                        "def test_refund_full():\n    assert refund_full(create_order(10))['status'] == 'refunded'\n"
+                    )
+                }
+            )
+        if d.step_key == "S3-Audit":
+            return passing_audit("test_refund_full")
         return MockResponse()
 
     ctrl = mock_workflow(repo, _clarify_handler)
@@ -257,4 +273,4 @@ async def test_cross_process_events_sse_last_event_id_redaction_and_clarify_rout
         )
         assert c_resp.status_code == 200 and c_resp.json()["status"] == "PAUSED_HITL"
         snap = (await api.get(f"/api/runs/{run.run_id}")).json()
-        assert (snap["current_step"], snap["title"], snap["planned_stages"]) == ("S2-PlanGate", "订单退款", ["stage2", "stage3"])
+        assert (snap["current_step"], snap["title"], snap["planned_stages"]) == ("S3-FinalApproval", "订单退款", ["stage2", "stage3"])

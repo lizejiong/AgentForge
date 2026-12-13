@@ -82,14 +82,6 @@ _STEP_META: dict[str, tuple[str, str, str, str, float | None, float | None]] = {
         0,
         None,
     ),
-    "max_td_verify_revisions": (
-        "技术设计核验修订上限",
-        "Stage 1 技术设计核验不通过时的最大修订次数",
-        "int",
-        "次",
-        0,
-        None,
-    ),
     "max_plan_gate_retries": (
         "计划门禁重试上限",
         "Task DAG 计划校验未通过时的最大重试次数",
@@ -149,6 +141,7 @@ _STEP_META: dict[str, tuple[str, str, str, str, float | None, float | None]] = {
 }
 
 _PROMPT_META: dict[str, tuple[str, str, str]] = {
+    "stage1.td": ("Stage 1 · 技术设计 (TD)", "stage1", "在 PRD 之后、派发实现前编制技术设计的指导"),
     "stage2.clarify": ("Stage 2 · 需求澄清", "stage2", "进入任务规划前的仓库调研与问题澄清指导"),
     "stage2.plan_dag": ("Stage 2 · Task DAG 拆解", "stage2", "拆解任务粒度、依赖与输出结构的指导"),
     "stage2.task_coding": ("Stage 2 · 任务编码实现", "stage2", "并行任务编码时的通用实现要求"),

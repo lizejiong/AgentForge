@@ -63,7 +63,7 @@ async def test_integration_worktree_bootstraps_venv_for_baseline_and_stage3(tmp_
         return MockResponse()
 
     ctrl = mock_workflow(repo, _handler)
-    run = create_run(ctrl, "lite", "venv-bootstrap", requirement_text="Add is_paid helper", skip_plan_approval=True)
+    run = create_run(ctrl, "lite", "venv-bootstrap", requirement_text="Add is_paid helper")
     assert (await ctrl.execute_run(run.run_id)).status == "COMPLETED"
 
     git = GitManager(repo)
@@ -122,7 +122,7 @@ async def test_final_approval_refreshes_stale_report_and_reuses_fresh_report(tmp
     ctrl = mock_workflow(repo, _handler)
     git = GitManager(repo)
     run = create_run(
-        ctrl, "lite", "final-approval", hitl_mode="standard", requirement_text="Keep orders working", skip_plan_approval=True
+        ctrl, "lite", "final-approval", hitl_mode="standard", requirement_text="Keep orders working"
     )
     paused = await ctrl.execute_run(run.run_id)
     assert paused.status == "PAUSED_HITL" and paused.current_step == "S3-FinalApproval"

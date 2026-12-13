@@ -404,6 +404,7 @@ async def test_requirement_unified_entry_modes_lite_and_verify(tmp_path: Path) -
 
 async def test_approval_feedback_supports_screenshots_across_all_stages(tmp_path: Path) -> None:
     orders = init_sample_git_repo(tmp_path / "orders")
+    td_image_counts: list[int] = []
     plan_image_counts: list[int] = []
     task_image_counts: list[int] = []
     r_plan_calls = 0
@@ -439,8 +440,16 @@ async def test_approval_feedback_supports_screenshots_across_all_stages(tmp_path
             if r_plan_calls == 2:
                 assert len(d.image_paths) == 1 and "按新图改文案" in d.prompt
             return MockResponse(structured_output=base_plan)
+        if d.step_key == "R-TD":
+            td_image_counts.append(len(d.image_paths))
+            assert (d.workspace_path / "prd.md").is_file()
+            assert (d.workspace_path / "repos/orders/src/orders.py").is_file()
+            if len(td_image_counts) == 2:
+                assert "按一阶段TD截图调整方案" in d.prompt
+            return MockResponse(text_output="# 技术设计\n\n更新 `src/orders.py` 按钮逻辑，覆盖 `AC-BTN`。\n")
         if d.step_key == "S2-Plan":
             plan_image_counts.append(len(d.image_paths))
+            assert "人工微调TD备注" in d.prompt
             if d.cycle == 2:
                 assert "按终审截图微调" in d.prompt
                 return plan_response(planned_task("TASK-002", "src/orders.py", ac_refs=("AC-BTN",)), ac_ids=())
@@ -495,32 +504,39 @@ async def test_approval_feedback_supports_screenshots_across_all_stages(tmp_path
         assert revised.status_code == 200, revised.text
         assert any(s["kind"] == "image" and s["name"] == "s1-review.png" for s in revised.json()["requirement"]["sources"])
 
+        # 1B. Stage 1: Generate TD after PRD, revise TD with a screenshot, edit TD manually, then approve & freeze
+        td_gen = await api.post(f"/api/requirements/{req_id}/td")
+        assert td_gen.status_code == 200, td_gen.text
+        assert td_image_counts == [1]
+        assert "技术设计" in td_gen.json()["requirement"]["td_markdown"]
+
+        td_rev = await api.post(
+            f"/api/requirements/{req_id}/td",
+            data={"feedback": "按一阶段TD截图调整方案"},
+            files=[("images", ("s1-td-feedback.png", _PNG_1X1 + b"2", "image/png"))],
+        )
+        assert td_rev.status_code == 200, td_rev.text
+        assert td_image_counts == [1, 2]
+
+        td_edit = await api.put(
+            f"/api/requirements/{req_id}/td",
+            json={"td_markdown": td_rev.json()["requirement"]["td_markdown"] + "\n人工微调TD备注\n"},
+        )
+        assert td_edit.status_code == 200, td_edit.text
+
         assert (await api.post(f"/api/requirements/{req_id}/approve", json=base_plan)).status_code == 200
         dispatched = await api.post(f"/api/requirements/{req_id}/run?sync=true")
         assert dispatched.status_code == 200, dispatched.text
         run_id = dispatched.json()["requirement"]["run_ids"]["orders"]
 
-        # Paused at Stage 2 Plan Approval (approve_plan)
-        snap = (await api.get(f"/api/runs/{run_id}")).json()
-        assert snap["status"] == "PAUSED_HITL" and snap["pause_context"]["kind"] == "approve_plan"
-        assert plan_image_counts == [1]
-
-        # 2. Stage 2: Reject Task DAG plan with a screenshot -> plan re-runs with 2 images
-        s2_reject = await api.post(
-            f"/api/runs/{run_id}/reject?sync=true",
-            data={"feedback": "按二阶段截图调整任务"},
-            files=[("images", ("s2-plan-feedback.png", _PNG_1X1 + b"2", "image/png"))],
-        )
-        assert s2_reject.status_code == 200, s2_reject.text
-        assert plan_image_counts == [1, 2]
-
-        # Approve Stage 2 plan -> executes TASK-001 (sees 2 images) -> pauses at Stage 3 approve_final
-        assert (await api.post(f"/api/runs/{run_id}/approve?sync=true")).status_code == 200
+        # 2. Stage 2 runs fully automatically (no TD or Plan HITL pause) -> pauses directly at Stage 3 approve_final
         snap = (await api.get(f"/api/runs/{run_id}")).json()
         assert snap["status"] == "PAUSED_HITL" and snap["pause_context"]["kind"] == "approve_final"
+        assert "spec/td.md" in snap["artifacts_list"]
+        assert plan_image_counts == [2]
         assert task_image_counts == [2]
 
-        # 3. Stage 3: Reject final approval with a screenshot -> rolls back to Stage 2 cycle 2 with 3 images
+        # 3. Stage 3: Reject final approval with a screenshot -> rolls back to Stage 2 cycle 2 (zero Stage 2 pause) -> pauses at approve_final
         s3_reject = await api.post(
             f"/api/runs/{run_id}/reject?sync=true",
             data={"feedback": "按终审截图微调"},
@@ -528,13 +544,13 @@ async def test_approval_feedback_supports_screenshots_across_all_stages(tmp_path
         )
         assert s3_reject.status_code == 200, s3_reject.text
         snap = (await api.get(f"/api/runs/{run_id}")).json()
-        assert snap["status"] == "PAUSED_HITL" and snap["pause_context"]["kind"] == "approve_plan"
-        assert snap["current_cycle"] == 2 and snap["verified_commit_sha"] is None
-        assert plan_image_counts == [1, 2, 3]
-
-        # Approve cycle 2 plan -> runs TASK-002 (sees 3 images) -> approve final -> COMPLETED
-        assert (await api.post(f"/api/runs/{run_id}/approve?sync=true")).status_code == 200
+        assert snap["status"] == "PAUSED_HITL" and snap["pause_context"]["kind"] == "approve_final"
+        assert snap["current_cycle"] == 2
+        assert td_image_counts == [1, 2]
+        assert plan_image_counts == [2, 3]
         assert task_image_counts == [2, 3]
+
+        # Approve cycle 2 final -> COMPLETED
         final_ok = await api.post(f"/api/runs/{run_id}/approve?sync=true")
         assert final_ok.status_code == 200 and final_ok.json()["status"] == "COMPLETED"
 

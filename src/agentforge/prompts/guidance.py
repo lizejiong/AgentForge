@@ -1,6 +1,7 @@
 """Editable instructions used by workflow prompts. Output contracts live in the builders."""
 
 GUIDANCE = {
+    "stage1.td": "请先阅读 `prd.md`、`sources/` 与 `repos/` 下的真实仓库代码及工程约定，输出简洁、可执行的技术设计文档（TD），重点说明各仓库改动模块、接口与数据模型变化、核心流程、边界条件与测试策略。",
     "stage2.clarify": "请先阅读仓库结构、技术栈、项目约定文件（如 CLAUDE.md / AGENTS.md）以及与本次需求相关的模块代码。",
     "stage2.plan_dag": "请设计本次实现的任务拆解与 Task DAG，并按给定 JSON Schema 输出（标题、目标、描述使用中文）。",
     "stage2.task_coding": "请严格按照以下任务目标完成代码实现，遵循仓库现有代码风格与工程约定。",

@@ -18,7 +18,6 @@ class RunRequest(BaseModel):
     requirement_text: str = ""
     manual_spec_text: str = ""
     base_ref: str | None = None
-    skip_plan_approval: bool = False
     include_stage3: bool = True
     slug_hint: str | None = None
 
@@ -36,6 +35,7 @@ class FrozenRunSpec:
     branch_start_sha: str | None = None
     submitted_commit_sha: str | None = None
     prd: str = ""
+    td: str = ""
     context: str = ""
     provenance: str = ""
     required_acs: list[str] = field(default_factory=list)
