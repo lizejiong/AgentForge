@@ -93,7 +93,8 @@ export function stepName(key: string, tasks: TaskDAGItem[] = []): string {
   const task = operation === "S2-Task" ? tasks.find((item) => item.id === suffix) : undefined;
   if (task) return task.title;
   const label = stepNames[operation];
-  return label ? [label, suffix].filter(Boolean).join(" · ") : key;
+  const friendlySuffix = suffix?.match(/^r(\d+)$/i) ? `第 ${suffix.slice(1)} 轮` : suffix;
+  return label ? [label, friendlySuffix].filter(Boolean).join(" · ") : key;
 }
 
 export function stageSteps(run: RunSnapshot, stage: Stage): StepState[] {
@@ -108,7 +109,7 @@ export function activeSteps(run: RunSnapshot): StepState[] {
 export interface ArtifactItem {
   id: string;
   title: string;
-  kind: "file" | "diff" | "findings";
+  kind: "file" | "diff" | "findings" | "acceptance" | "tests";
   technical?: boolean;
 }
 
@@ -138,7 +139,15 @@ const artifactNames: Record<string, string> = {
 const leadArtifacts: Record<Stage, string[]> = {
   stage1: ["spec/prd.md", "spec/context.md"],
   stage2: ["impl/tasks.md", "$diff", "impl/diff-summary.md"],
-  stage3: ["verify/acceptance-report.md", "verify/test-report.md", "$findings", "verify/delivery-summary.md"],
+  stage3: [
+    "$acceptance",
+    "verify/acceptance-report.md",
+    "$diff",
+    "$findings",
+    "$tests",
+    "verify/test-report.md",
+    "verify/delivery-summary.md",
+  ],
 };
 
 export function draftPaths(run: RunSnapshot): string[] {
@@ -153,14 +162,36 @@ export function artifactsForStage(run: RunSnapshot, stage: Stage): ArtifactItem[
   const scope = { stage1: "spec/", stage2: "impl/", stage3: "verify/" }[stage];
   const main = leadArtifacts[stage];
   const drafts = draftPaths(run);
-  const list: ArtifactItem[] = run.artifacts_list.filter((path) => path.startsWith(scope)).map((path) => ({
-    id: path,
-    title: artifactNames[path] ?? path.split("/").pop() ?? path,
-    kind: "file",
-    technical: !main.includes(path) && !drafts.includes(path) && !path.endsWith(".md"),
-  }));
-  if (stage === "stage2" && (list.length || run.submitted_commit_sha)) {
+  const hasStructuredAcceptance =
+    stage === "stage3" && run.artifacts_list.includes("verify/acceptance-report.yaml");
+  const hasStructuredTests =
+    stage === "stage3" && run.artifacts_list.includes("verify/test-report.yaml");
+  const list: ArtifactItem[] = run.artifacts_list
+    .filter((path) => path.startsWith(scope))
+    .map((path) => {
+      const replacedByStructured =
+        (path === "verify/acceptance-report.md" && hasStructuredAcceptance) ||
+        (path === "verify/test-report.md" && hasStructuredTests);
+      return {
+        id: path,
+        title: artifactNames[path] ?? path.split("/").pop() ?? path,
+        kind: "file",
+        technical:
+          replacedByStructured ||
+          (!main.includes(path) && !drafts.includes(path) && !path.endsWith(".md")),
+      };
+    });
+  if (
+    (stage === "stage2" || stage === "stage3") &&
+    (list.length || run.submitted_commit_sha || run.verified_commit_sha)
+  ) {
     list.push({ id: "$diff", title: "业务代码变更", kind: "diff" });
+  }
+  if (hasStructuredAcceptance) {
+    list.push({ id: "$acceptance", title: "验收报告", kind: "acceptance" });
+  }
+  if (hasStructuredTests) {
+    list.push({ id: "$tests", title: "测试证据", kind: "tests" });
   }
   if (stage === "stage3" && run.artifacts_list.includes("verify/findings.yaml")) {
     list.push({ id: "$findings", title: "审查问题", kind: "findings" });
@@ -181,9 +212,9 @@ export function artifactForEvent(event: SSEEvent): string | undefined {
   if (step.includes("PRD")) return "spec/prd.md";
   if (step.startsWith("S2-Task") || event.event_type === "task.merged") return "$diff";
   if (step.startsWith("S2-Plan")) return "impl/tasks.md";
-  if (step === "S3-AutoTests" || step.startsWith("S3-TestGen")) return "verify/test-report.md";
+  if (step === "S3-AutoTests" || step.startsWith("S3-TestGen")) return "$tests";
   if (step === "S3-CR" || step.startsWith("S3-ReReview")) return "$findings";
-  if (step === "S3-Audit" || event.event_type === "run.completed") return "verify/acceptance-report.md";
+  if (step === "S3-Audit" || event.event_type === "run.completed") return "$acceptance";
   return undefined;
 }
 

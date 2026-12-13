@@ -15,9 +15,11 @@ def build_code_review_prompt(
 ) -> AssembledPrompt:
     formatted_diff = format_diff_for_prompt(diff_text, max_chars=14000)
     protocol = (
-        f"你是一名独立的【只读】Code Reviewer（入口模式：`{entry_mode}`）。\n"
-        "请用中文撰写问题标题、描述与修复建议，输出结构化 Finding（`FND-001` 等），准确标注严重度（`Blocker`/`Critical`/`Major`/`Minor`）、文件与行号以及根因分类（`root_cause`）。\n"
-        "若未发现实质问题，请返回空的 `findings` 列表。"
+        f"你是一名独立的【只读】代码审查员（入口模式：`{entry_mode}`）。\n"
+        "请用简洁自然的中文撰写问题标题、描述与修复建议，输出结构化 Finding（`FND-001` 等），准确标注严重度（`Blocker`/`Critical`/`Major`/`Minor`）、文件与行号以及根因分类（`root_cause`）。\n"
+        "严重度判定原则：\n"
+        "- 仅针对明确违反需求规格、接口契约或会引发真实缺陷的问题提出阻断级问题（`Blocker`/`Critical`/`Major`）；若某缺陷确实导致必选验收标准不满足，请标为 `Major` 以便自动修复，不要标为 `Minor`。\n"
+        "- 不要针对超出需求契约范围的极端边缘字符或主观风格偏好吹毛求疵；若未发现实质问题，请返回空的 `findings` 列表。"
     )
     payload = f"规格上下文：\n{spec_summary[:4000]}\n\n待审查 Diff：\n{formatted_diff}"
     return assemble_prompt("stage3.code_review", protocol=protocol, payload=payload, role=role)
@@ -105,9 +107,11 @@ def build_audit_prompt(
     protocol = (
         "你是一名独立的【只读】准出审计员。\n"
         "严格审计原则：\n"
-        "- 每条判为 `Verified` 的 AC，必须在 `evidence_case_ids` 中绑定下方真实通过用例列表中的用例 ID。\n"
-        "- 抽查测试真实性与需求匹配度：请用 Read 工具抽查关键测试代码，若测试把被测核心逻辑本身 Mock 掉了，或测试内容与需求不符（例如测了下单却没测退款），即使测试全绿也严禁判为 `Verified`。\n"
-        "- 当 `test-report.yaml` 处于 `raw_output` 模式缺少可定位的 `cases[]` 证据时，必须将对应 AC 判为 `Unverifiable`。"
+        "- 每条判为 `Verified` 的验收标准，必须在 `evidence_case_ids` 中绑定下方真实通过用例列表中的用例 ID。\n"
+        "- 抽查测试真实性与需求匹配度：请用 Read 工具抽查关键测试代码，若测试把被测核心逻辑本身架空替换，或测试内容与需求不符（例如测了下单却没测退款），即使测试全绿也严禁判为 `Verified`。\n"
+        "- `Minor` 级别代码审查建议属于非阻断参考项，不得仅因存在 `Minor` 级别的未关闭建议而将测试已真实覆盖并通过的验收标准判为 `Failed`。\n"
+        "- 当 `test-report.yaml` 处于 `raw_output` 模式缺少可定位的 `cases[]` 证据时，必须将对应验收标准判为 `Unverifiable`。\n"
+        "- 输出的 `rationale` 面向业务/产品验收人阅读，请用简洁自然的中文说明核验结论与依据，不要在正文中生硬堆砌 `Verified`、`Failed`、`open`、`Code Review`、`Finding`、`S3-Audit` 等内部英文状态或步骤代号。"
     )
     payload = (
         f"必选 AC：{', '.join(required_acs)}\n"

@@ -275,6 +275,75 @@ export interface FindingsResponse {
   findings: FindingItem[];
 }
 
+export interface ACVerdictItem {
+  ac_id: string;
+  required: boolean;
+  status: "Verified" | "Failed" | "Unverifiable";
+  evidence_case_ids: string[];
+  rationale: string;
+  config_guidance?: string | null;
+}
+
+export interface FixTrailEntry {
+  round: number;
+  commit_sha: string;
+  kind: "fix-squash" | "testgen-squash" | "rework-squash" | "manual-rescue";
+  finding_ids: string[];
+  rereview_passed: boolean | null;
+}
+
+export interface AcceptanceReportData {
+  entry_mode: string;
+  submitted_commit_sha: string;
+  verified_commit_sha: string;
+  fix_trail: FixTrailEntry[];
+  verdicts: ACVerdictItem[];
+  check_scope_line: string;
+  result_line: string;
+  passed: boolean;
+  blocking_reasons: string[];
+  config_guidance?: string | null;
+}
+
+export interface TestCaseEvidenceItem {
+  id: string;
+  name: string;
+  status: "passed" | "failed" | "skipped" | "error";
+  duration_ms: number;
+  file?: string | null;
+  assertion_summary: string;
+}
+
+export interface TestReportSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  pass_rate: number;
+  coverage_summary?: string | null;
+}
+
+export interface TestReportData {
+  verified_commit_sha: string;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  parse_mode: string;
+  summary: TestReportSummary;
+  cases: TestCaseEvidenceItem[];
+  redacted_excerpt: string;
+  e2e_status: "Passed" | "Failed" | "NotApplicable";
+  e2e_summary: string;
+}
+
+export interface RunVerificationResponse {
+  run_id: string;
+  acceptance: AcceptanceReportData | null;
+  test_report: TestReportData | null;
+  findings: FindingsResponse | null;
+  rules: Record<string, unknown> | null;
+}
+
 export interface SSEEvent {
   seq: number;
   ts: string;
@@ -470,6 +539,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ waiver_reason }),
     }),
+  getVerification: (runId: string, signal?: AbortSignal) =>
+    apiFetch<RunVerificationResponse>(`/api/runs/${encodeURIComponent(runId)}/verification`, { signal }),
   subscribeEvents: (
     runId: string,
     afterSeq: number,

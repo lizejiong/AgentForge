@@ -1,26 +1,21 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   requirementsApi,
-  type Acceptance,
   type DeliveryPlan,
   type IntegrationPreset,
-  type IntegrationProgress,
   type RepositoryProgress,
   type RequirementEntryMode,
   type RequirementLifecycleStatus,
   type RequirementStatus,
 } from "../api/requirements";
 import { CopyChip } from "../components/CopyChip";
-import { Drawer } from "../components/Drawer";
 import {
   IconActivity,
-  IconCheckCircle,
   IconGitBranch,
   IconPanelRight,
-  IconRefresh,
 } from "../components/Icons";
+import { AcceptanceStageView } from "../requirements/AcceptanceStageView";
 import { PlanSpecSection } from "../requirements/PlanSpecSection";
-import { RequirementReviewPanel, getRequirementReviewAvailability } from "../review/RequirementReviewPanel";
 import { useRequirementEvents } from "../requirements/useRequirementEvents";
 import {
   describeEvent,
@@ -44,13 +39,6 @@ const requirementBadge: Record<RequirementLifecycleStatus, { label: string; tone
   integration: { label: "待联调", tone: "warning" },
   retest: { label: "待复验", tone: "warning" },
   accepted: { label: "已验收", tone: "good" },
-};
-
-const checkMeta: Record<IntegrationProgress["status"], { label: string; tone: Tone }> = {
-  pending: { label: "待联调", tone: "warning" },
-  stale: { label: "待复验", tone: "warning" },
-  passed: { label: "已通过", tone: "good" },
-  failed: { label: "失败", tone: "danger" },
 };
 
 function waitingUpstreams(
@@ -115,221 +103,6 @@ function pickInitialRepo(repositories: RepositoryProgress[]): string | null {
   return priority?.repo_id ?? null;
 }
 
-function IntegrationCard({
-  ac,
-  check,
-  id,
-  onUpdate,
-}: {
-  ac: Acceptance;
-  check: IntegrationProgress;
-  id: string;
-  onUpdate: (snapshot: RequirementStatus) => void;
-}) {
-  const [evidenceOpen, setEvidenceOpen] = useState(false);
-  const [observed, setObserved] = useState<Record<string, string>>({});
-  const [result, setResult] = useState("");
-  const [detail, setDetail] = useState("");
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-  const ready = Object.keys(check.expected_versions).length === ac.repo_ids.length;
-  const meta = checkMeta[check.status];
-
-  async function execute(action: () => Promise<RequirementStatus>): Promise<boolean> {
-    setPending(true);
-    setError("");
-    try {
-      onUpdate(await action());
-      return true;
-    } catch (cause) {
-      setError((cause as Error).message);
-      return false;
-    } finally {
-      setPending(false);
-    }
-  }
-
-  const fillExpectedVersions = () => {
-    setObserved({ ...check.expected_versions });
-  };
-
-  const openEvidenceDrawer = () => {
-    setError("");
-    setObserved((prev) =>
-      Object.keys(prev).length > 0 ? prev : { ...check.expected_versions },
-    );
-    setEvidenceOpen(true);
-  };
-
-  return (
-    <article className="req-check form-stack">
-      <div className="req-row-head">
-        <div className="inline-actions">
-          <h3>
-            {ac.id} · {ac.description}
-          </h3>
-          <span className="badge">{ac.required ? "必选" : "可选"}</span>
-        </div>
-        <span className={`badge ${meta.tone}`}>
-          <span className="badge-dot" aria-hidden="true" />
-          {meta.label}
-        </span>
-      </div>
-
-      <dl className="req-versions">
-        {ac.repo_ids.map((repo) => {
-          const sha = check.expected_versions[repo];
-          return (
-            <div key={repo}>
-              <dt>{repo}</dt>
-              <dd>
-                {sha ? (
-                  <CopyChip text={sha} display={sha.slice(0, 12)} label={`复制 ${repo} 受验提交 ${sha}`} />
-                ) : (
-                  <span className="muted">等待仓内验收</span>
-                )}
-              </dd>
-            </div>
-          );
-        })}
-      </dl>
-
-      {ready && (
-        <div className="inline-actions">
-          {ac.command && (
-            <button
-              type="button"
-              className="primary compact"
-              disabled={pending}
-              onClick={() => void execute(() => requirementsApi.test(id, ac.id))}
-            >
-              {pending ? "正在执行联调…" : "运行联调命令"}
-            </button>
-          )}
-          <button type="button" className="secondary compact" onClick={openEvidenceDrawer}>
-            录入外部联调证据
-          </button>
-        </div>
-      )}
-
-      {ac.command && (
-        <div className="integration-cmd-box">
-          <span className="field-hint">已批准的联调命令</span>
-          <pre className="req-source mono">{ac.command}</pre>
-        </div>
-      )}
-
-      {check.evidence && (
-        <details className="req-details" open={check.status === "failed"}>
-          <summary>
-            最近一次联调证据 · {check.evidence.origin === "automatic" ? "自动化执行" : "外部环境录入"} ·{" "}
-            {formatDateTime(check.evidence.recorded_at)}
-            {check.status === "stale" && "（提交组合已变更，需复验）"}
-          </summary>
-          <pre className="req-source">{check.evidence.details}</pre>
-          <dl className="req-versions">
-            {Object.entries(check.evidence.versions).map(([repo, sha]) => (
-              <div key={repo}>
-                <dt>{repo}</dt>
-                <dd>
-                  <CopyChip text={sha} display={sha.slice(0, 12)} />
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </details>
-      )}
-
-      {error && !evidenceOpen && (
-        <p className="notice danger" role="alert">
-          {error}
-        </p>
-      )}
-
-      <Drawer
-        open={evidenceOpen}
-        size="md"
-        title={`录入外部联调证据 · ${ac.id}`}
-        subtitle={ac.description}
-        footer={
-          <>
-            <button type="button" className="secondary compact" onClick={fillExpectedVersions}>
-              填入当前受验提交
-            </button>
-            <div className="inline-actions">
-              <button type="button" className="secondary" onClick={() => setEvidenceOpen(false)}>
-                取消
-              </button>
-              <button type="submit" form={`evidence-form-${ac.id}`} className="primary" disabled={pending}>
-                {pending ? "正在保存…" : "保存联调证据"}
-              </button>
-            </div>
-          </>
-        }
-        onClose={() => setEvidenceOpen(false)}
-      >
-        {error && (
-          <p className="notice danger" role="alert">
-            {error}
-          </p>
-        )}
-        <form
-          id={`evidence-form-${ac.id}`}
-          className="form-stack"
-          onSubmit={async (event: FormEvent) => {
-            event.preventDefault();
-            const versions = Object.fromEntries(
-              ac.repo_ids.map((repo) => [repo, (observed[repo] ?? "").trim()]),
-            );
-            const ok = await execute(() =>
-              requirementsApi.evidence(id, {
-                ac_id: ac.id,
-                versions,
-                passed: result === "pass",
-                details: detail,
-              }),
-            );
-            if (ok) {
-              setEvidenceOpen(false);
-            }
-          }}
-        >
-          <p className="field-hint">请确认外部联调环境实际运行的各仓库提交 SHA，与当前受验提交一致才能生效。</p>
-          {ac.repo_ids.map((repo) => (
-            <label key={repo} className="field-label">
-              <span>{repo} 的实际运行提交</span>
-              <input
-                required
-                className="mono"
-                value={observed[repo] ?? ""}
-                onChange={(event) => setObserved({ ...observed, [repo]: event.target.value })}
-              />
-            </label>
-          ))}
-          <label className="field-label">
-            <span>实测结果</span>
-            <select required value={result} onChange={(event) => setResult(event.target.value)}>
-              <option value="">选择实测结果</option>
-              <option value="pass">通过</option>
-              <option value="fail">失败</option>
-            </select>
-          </label>
-          <label className="field-label">
-            <span>测试记录或证据链接</span>
-            <textarea
-              required
-              rows={5}
-              value={detail}
-              onChange={(event) => setDetail(event.target.value)}
-              placeholder="填写实测步骤、接口返回摘要、日志或测试环境截图链接…"
-            />
-          </label>
-        </form>
-      </Drawer>
-    </article>
-  );
-}
-
 export function RequirementWorkspace({
   id,
   openRequirement,
@@ -343,7 +116,7 @@ export function RequirementWorkspace({
   const [dirty, setDirty] = useState(false);
   const [selectedStage, setSelectedStage] = useState<Stage | null>(null);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
-  const [railOpen, setRailOpen] = useState(true);
+  const [railPref, setRailPref] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
 
@@ -485,6 +258,17 @@ export function RequirementWorkspace({
   const plan = approved ? requirement.plan : draftPlan ?? requirement.plan;
   const currentStage = defaultStageFor(snapshot);
   const stage = selectedStage ?? currentStage;
+  const railOpen =
+    railPref ??
+    !(
+      stage === "stage3" &&
+      (snapshot.status === "accepted" ||
+        snapshot.status === "integration" ||
+        snapshot.status === "retest")
+    );
+  const acDescriptions = Object.fromEntries(
+    (plan?.acceptance ?? []).map((ac) => [ac.id, ac.description]),
+  );
   const writableRepos = repositories.filter((r) => r.status !== "reference");
   const hasPendingRepos = writableRepos.some((repo) => repo.status === "pending" || repo.status === "INIT");
   const multiRepo = repositories.length > 1;
@@ -638,7 +422,7 @@ export function RequirementWorkspace({
     );
   };
 
-  const renderSelectedRepoBody = (targetStage: "stage2" | "stage3") => {
+  const renderSelectedRepoBody = (targetStage: "stage2" | "stage3", initialArtifact?: string) => {
     if (!approved || !plan) {
       return (
         <section className="panel">
@@ -757,6 +541,8 @@ export function RequirementWorkspace({
         stage={targetStage}
         railOpen={railOpen}
         repoLabel={selectedRepo.repo_id}
+        acDescriptions={acDescriptions}
+        initialArtifact={initialArtifact}
         onSelectStage={(next) => setSelectedStage(next)}
         onActionDone={() => void refresh()}
       />
@@ -842,7 +628,7 @@ export function RequirementWorkspace({
                 type="button"
                 className="secondary desktop-rail-toggle"
                 aria-pressed={railOpen}
-                onClick={() => setRailOpen((open) => !open)}
+                onClick={() => setRailPref(!railOpen)}
               >
                 <IconPanelRight size={15} />
                 <span>{railOpen ? "收起动态" : "展开动态"}</span>
@@ -851,23 +637,6 @@ export function RequirementWorkspace({
           </div>
         </div>
 
-        {approved && getRequirementReviewAvailability(snapshot).canStart && (
-          <div className="notice info review-banner" role="status">
-            <span>所有仓库运行已停止，可以对本次需求发起复盘评测。</span>
-            <button
-              type="button"
-              className="secondary compact"
-              onClick={() => {
-                setSelectedStage("stage3");
-                window.setTimeout(() => {
-                  document.getElementById("requirement-review")?.scrollIntoView({ behavior: "smooth" });
-                }, 60);
-              }}
-            >
-              评测本次需求
-            </button>
-          </div>
-        )}
         <div className="run-telemetry">
           <div className="telemetry-items">
             <span className="telemetry-item">
@@ -1103,67 +872,21 @@ export function RequirementWorkspace({
       )}
 
       {stage === "stage3" && (
-        <>
-          {approved && plan && integration.length > 0 && (
-            <section className="panel integration-panel form-stack" aria-label="跨仓联调验收">
-              <div className="section-heading">
-                <div className="inline-actions">
-                  <h2>跨仓联调与提交组合验收</h2>
-                  <span
-                    className={`badge ${
-                      snapshot.status === "accepted"
-                        ? "good"
-                        : integration.some((c) => c.status === "failed")
-                          ? "danger"
-                          : "warning"
-                    }`}
-                  >
-                    {snapshot.status === "accepted" ? (
-                      <IconCheckCircle size={13} />
-                    ) : (
-                      <span className="badge-dot" aria-hidden="true" />
-                    )}
-                    <span>
-                      {passedIntegration}/{requiredIntegration.length} 必选通过
-                    </span>
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="ghost compact"
-                  onClick={() => void refresh()}
-                  title="刷新验收状态"
-                >
-                  <IconRefresh size={13} />
-                  <span>刷新</span>
-                </button>
-              </div>
-              {integration.map((check) => {
-                const ac = plan.acceptance.find((item) => item.id === check.ac_id);
-                if (!ac) return null;
-                return (
-                  <IntegrationCard
-                    key={check.ac_id}
-                    id={id}
-                    check={check}
-                    ac={ac}
-                    onUpdate={(next) => setSnapshot(next)}
-                  />
-                );
-              })}
-            </section>
-          )}
-          {approved && (
-            <div id="requirement-review">
-              <RequirementReviewPanel
-                snapshot={snapshot}
-                onSelectRepo={(repoId) => setSelectedRepoId(repoId)}
-              />
-            </div>
-          )}
-          {approved && renderRepoSwitcher()}
-          {renderSelectedRepoBody("stage3")}
-        </>
+        approved ? (
+          <AcceptanceStageView
+            snapshot={snapshot}
+            plan={plan}
+            onUpdateSnapshot={(next) => setSnapshot(next)}
+            onRefresh={() => void refresh()}
+            onSelectRepo={(repoId) => setSelectedRepoId(repoId)}
+            renderRepoSwitcher={renderRepoSwitcher}
+            renderSelectedRepoBody={(initialArtifact) =>
+              renderSelectedRepoBody("stage3", initialArtifact)
+            }
+          />
+        ) : (
+          renderSelectedRepoBody("stage3")
+        )
       )}
     </div>
   );

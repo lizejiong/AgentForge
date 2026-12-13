@@ -176,11 +176,25 @@ def _normalize_new_findings(findings: list[FindingItem]) -> list[FindingItem]:
 
 def _format_compact_findings_for_audit(findings_art: FindingsArtifact) -> str:
     if not findings_art.findings:
-        return f"summary: {findings_art.summary or '无发现问题'}\nfindings: []"
-    lines = [f"summary: {findings_art.summary}", "findings:"]
+        return f"summary: {findings_art.summary or '无发现问题'}\nblocking_findings: []\nminor_advisories: []"
+    blocking_lines: list[str] = []
+    minor_lines: list[str] = []
     for f in findings_art.findings:
-        waiver = f" | waiver: {f.waiver_reason}" if f.waiver_reason else ""
-        lines.append(f"- {f.id} [{f.severity}] status={f.status} file={f.file}: {f.title}{waiver}")
+        waiver = f" | 已豁免: {f.waiver_reason}" if f.waiver_reason else ""
+        entry = f"- {f.id} [{f.severity}] status={f.status} file={f.file}: {f.title}{waiver}"
+        if f.severity == "Minor":
+            minor_lines.append(entry)
+        else:
+            blocking_lines.append(entry)
+    lines = [f"summary: {findings_art.summary}"]
+    if blocking_lines:
+        lines.append("blocking_findings:")
+        lines.extend(blocking_lines)
+    else:
+        lines.append("blocking_findings: []（无阻断级未关闭问题）")
+    if minor_lines:
+        lines.append("minor_advisories（以下为非阻断优化建议，不构成必选验收标准失败依据）:")
+        lines.extend(minor_lines)
     return "\n".join(lines)
 
 
@@ -805,7 +819,7 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
     open_blocking = _blocking_open_findings(findings_art.findings)
     if open_blocking:
         blocking_reasons.append(
-            f"存在未关闭的必修 Finding: {', '.join(f'{f.id}({f.severity})' for f in open_blocking)}"
+            f"存在未解决的阻断审查问题：{', '.join(f'{f.id}({f.severity})' for f in open_blocking)}"
         )
 
     verdicts: list[ACVerdict] = []
@@ -832,9 +846,9 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
                     unverifiable_req_acs.append(ac_id)
     else:
         if test_report.exit_code != 0:
-            blocking_reasons.append(f"自动化测试未通过（exit_code={test_report.exit_code}）")
+            blocking_reasons.append(f"自动化测试未通过（退出码 {test_report.exit_code}）")
         if test_report.e2e_status == "Failed":
-            blocking_reasons.append("E2E 测试失败")
+            blocking_reasons.append("端到端测试未通过")
 
         if rules.entry_mode != "verify":
             audit_adapter, resolved_role = ctx.resolve_role("auditor")

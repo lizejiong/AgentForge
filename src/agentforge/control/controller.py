@@ -709,6 +709,10 @@ class WorkflowController:
         extra: dict[str, Any] = {}
         if kind == "approve_plan":
             extra["plan_approved"] = True
+        elif kind == "confirm_diff_gate":
+            extra["approved_diff_gate_head"] = (
+                run.pause_context.get("head_sha") or run.paused_head_sha or ""
+            )
         elif kind == "approve_final":
             extra["final_approved"] = True
             if run.pause_context.get("approved_report_sha"):
@@ -742,10 +746,19 @@ class WorkflowController:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
-        if run.status != "PAUSED_HITL":
-            return ControlResult(ok=False, run_id=run_id, status=run.status, message="Run is not in PAUSED_HITL state.")
 
-        kind = run.pause_context.get("kind", "")
+        is_stage3_escalated = (
+            run.status == "ESCALATED" and run.current_stage == "stage3"
+        )
+        if run.status != "PAUSED_HITL" and not is_stage3_escalated:
+            return ControlResult(
+                ok=False,
+                run_id=run_id,
+                status=run.status,
+                message="Run is not in PAUSED_HITL or Stage 3 ESCALATED state.",
+            )
+
+        kind = "approve_final" if is_stage3_escalated else run.pause_context.get("kind", "")
         if kind == "approve_final" and run.entry_mode == "verify":
             return ControlResult(
                 ok=False,
@@ -753,11 +766,29 @@ class WorkflowController:
                 status=run.status,
                 message="独立验收模式不包含实现阶段，无法打回修改。",
             )
-        if kind not in ("approve_plan", "approve_final"):
+        if kind not in ("approve_plan", "approve_final", "confirm_diff_gate"):
             return ControlResult(ok=False, run_id=run_id, status=run.status, message=f"Cannot reject gate '{kind}'.")
 
         saved_images = self._save_feedback_images(run, images)
         enriched = feedback.strip()
+        if is_stage3_escalated:
+            blocking = run.pause_context.get("blocking_reasons")
+            audit_msg = str(run.pause_context.get("message") or "").strip()
+            reason_lines: list[str] = []
+            if isinstance(blocking, list) and blocking:
+                reason_lines = [f"- {item}" for item in blocking if str(item).strip()]
+            elif audit_msg:
+                reason_lines = [f"- {audit_msg}"]
+            base_block = (
+                "Stage 3 验收未通过，请针对以下阻断/未通过项进行增量修复并补齐对应测试：\n"
+                + "\n".join(reason_lines)
+                if reason_lines
+                else "Stage 3 验收未通过，请排查并修复未通过项后重新验收。"
+            )
+            if enriched:
+                enriched = f"{base_block}\n\n人工补充意见：\n{enriched}"
+            else:
+                enriched = base_block
         if saved_images:
             img_block = "本轮审批新增参考截图（请直接查看图片按图调整）：\n" + "\n".join(
                 f"- {p}" for p in saved_images
@@ -767,6 +798,15 @@ class WorkflowController:
         extra: dict[str, Any] = {}
         if kind == "approve_plan":
             extra["plan_reject_feedback"] = enriched or "Please revise the Task DAG plan."
+        elif kind == "confirm_diff_gate":
+            gate_errs = run.pause_context.get("diff_gate_errors") or []
+            err_block = "\n".join(f"- {e}" for e in gate_errs) if isinstance(gate_errs, list) else ""
+            base = (
+                f"人工拒绝放行测试防退化告警，请恢复被删除的原有测试并修正以下问题：\n{err_block}"
+                if err_block
+                else "人工拒绝放行测试防退化告警，请恢复原有测试并修正问题。"
+            )
+            extra["diff_gate_reject_feedback"] = f"{base}\n\n人工补充意见：\n{enriched}" if enriched else base
         elif kind == "approve_final":
             extra["final_reject_feedback"] = enriched or "请根据人工审批意见补充修改并重新验收。"
 

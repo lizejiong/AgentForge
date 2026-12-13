@@ -250,6 +250,42 @@ def build_api_router(
         except FileNotFoundError:
             return {"summary": "", "findings": []}
 
+    @router.get("/runs/{run_id}/verification")
+    def get_verification(run_id: str):
+        import yaml
+
+        from agentforge.contracts.verify import (
+            AcceptanceReportArtifact,
+            FindingsArtifact,
+            TestReportArtifact,
+            VerificationRulesArtifact,
+        )
+
+        try:
+            ctrl = _controller_for_run(run_id)
+            # Ensure run exists
+            ctrl.get_status(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        def _load_yaml(rel_path: str, model_cls):
+            try:
+                art = ctrl.get_artifact(run_id, rel_path)
+                raw = yaml.safe_load(art.content)
+                if not raw:
+                    return None
+                return model_cls.model_validate(raw).model_dump(mode="json")
+            except (FileNotFoundError, ValueError):
+                return None
+
+        return {
+            "run_id": run_id,
+            "acceptance": _load_yaml("verify/acceptance-report.yaml", AcceptanceReportArtifact),
+            "test_report": _load_yaml("verify/test-report.yaml", TestReportArtifact),
+            "findings": _load_yaml("verify/findings.yaml", FindingsArtifact),
+            "rules": _load_yaml("verify/verification-rules.yaml", VerificationRulesArtifact),
+        }
+
     @router.post("/runs/{run_id}/findings/{fnd_id}/waive")
     def waive_finding(run_id: str, fnd_id: str, body: WaiveFindingRequest):
         try:

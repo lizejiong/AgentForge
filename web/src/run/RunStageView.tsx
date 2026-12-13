@@ -17,7 +17,7 @@ import {
   IconShield,
 } from "../components/Icons";
 import { ArtifactDocument } from "./ArtifactDocument";
-import { GatePanel } from "./GatePanel";
+import { GatePanel, Stage3EscalatedPanel } from "./GatePanel";
 import {
   artifactForEvent,
   ArtifactItem,
@@ -40,6 +40,7 @@ import { InvocationsView, StageStepsView, TaskWavesView } from "./RunDetails";
 import { RunCoverageCard } from "../review/RunCoverageCard";
 import { RunReviewPanel } from "./RunReviewPanel";
 import { RunDiff, RunFindings } from "./RunReview";
+import { RunAcceptanceView, RunTestReportView } from "./RunVerificationViews";
 import { useRunMonitor } from "./useRunMonitor";
 
 type RunMonitor = ReturnType<typeof useRunMonitor>;
@@ -49,6 +50,8 @@ type WorkspaceTab = "artifacts" | "steps" | "waves" | "invocations";
 function ArtifactIcon({ item }: { item: ArtifactItem }) {
   if (item.kind === "diff") return <IconGitDiff size={13} />;
   if (item.kind === "findings") return <IconShield size={13} />;
+  if (item.kind === "acceptance") return <IconCheckCircle size={13} />;
+  if (item.kind === "tests") return <IconListChecks size={13} />;
   if (item.technical) return <IconCode size={13} />;
   return <IconFileText size={13} />;
 }
@@ -62,6 +65,7 @@ export interface RunStageBodyProps {
   onActionDone?: () => void;
   embedded?: boolean;
   repoLabel?: string;
+  acDescriptions?: Record<string, string>;
   externalArtifact?: string;
   externalEvent?: SSEEvent;
   onClearExternalEvent?: () => void;
@@ -76,12 +80,14 @@ export function RunStageBody({
   onActionDone,
   embedded = false,
   repoLabel,
+  acDescriptions,
   externalArtifact,
   externalEvent,
   onClearExternalEvent,
 }: RunStageBodyProps) {
   const { run } = monitor;
   const [selectedArtifact, setSelectedArtifact] = useState<string | undefined>(externalArtifact);
+  const [focusDiffFile, setFocusDiffFile] = useState<string | undefined>(undefined);
   const [selectedEvent, setSelectedEvent] = useState<SSEEvent | undefined>(externalEvent);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("artifacts");
   const [showTech, setShowTech] = useState(false);
@@ -150,6 +156,11 @@ export function RunStageBody({
   const currentActivity = latestEvent ? describeEvent(latestEvent, tasks) : null;
   const eventInfo = selectedEvent ? describeEvent(selectedEvent, tasks) : null;
   const canResume = (run.status === "ESCALATED" || run.status === "FAILED") && !run.lock.locked;
+  const canSendBackStage3 =
+    run.status === "ESCALATED" &&
+    run.current_stage === "stage3" &&
+    run.entry_mode !== "verify" &&
+    !run.lock.locked;
   const canReverify =
     run.status === "COMPLETED" &&
     run.report_valid === false &&
@@ -281,10 +292,20 @@ export function RunStageBody({
                 <span>重新验收本仓</span>
               </button>
             )}
-            {canResume && (
+            {canSendBackStage3 && (
               <button
                 type="button"
                 className="primary compact"
+                disabled={busy}
+                onClick={() => runAction(() => api.reject(runId, ""))}
+              >
+                一键打回修复
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className={canSendBackStage3 ? "secondary compact" : "primary compact"}
                 disabled={busy}
                 onClick={() => runAction(() => api.resume(runId))}
               >
@@ -305,7 +326,7 @@ export function RunStageBody({
         </div>
       )}
 
-      {["COMPLETED", "FAILED", "CANCELED", "ESCALATED"].includes(run.status) && (
+      {!embedded && ["COMPLETED", "FAILED", "CANCELED", "ESCALATED"].includes(run.status) && (
         run.requirement_id ? (
           <RunCoverageCard key={runId} runId={runId} requirementId={run.requirement_id} />
         ) : (
@@ -313,7 +334,7 @@ export function RunStageBody({
         )
       )}
 
-      {pauseMessage && (
+      {pauseMessage && !canSendBackStage3 && (
         <p className="notice warning" role="status">
           {pauseMessage}
         </p>
@@ -350,6 +371,13 @@ export function RunStageBody({
               key={run.current_cycle + ":" + run.current_step + ":" + run.updated_at}
               run={run}
               hasUnsavedDraft={visibleDraftPaths.some((path) => drafts[path] !== undefined)}
+              onRefresh={refreshAll}
+            />
+          )}
+          {canSendBackStage3 && stage === "stage3" && (
+            <Stage3EscalatedPanel
+              key={run.current_cycle + ":" + run.current_step + ":" + run.updated_at}
+              run={run}
               onRefresh={refreshAll}
             />
           )}
@@ -403,7 +431,7 @@ export function RunStageBody({
                     onClick={() => setActiveTab("invocations")}
                   >
                     <IconCpu size={14} />
-                    <span>Agent 调用</span>
+                    <span>AI 执行记录</span>
                     <span className="tab-count">{run.cost.invocation_count}</span>
                   </button>
                 )}
@@ -485,7 +513,7 @@ export function RunStageBody({
 
                       {technical.length > 0 && techExpanded && (
                         <div className="tech-strip" role="group" aria-label="原始产物列表">
-                          <span className="tech-strip-label">源码/数据</span>
+                          <span className="tech-strip-label">技术产物</span>
                           {technical.map((item) => (
                             <button
                               type="button"
@@ -548,9 +576,30 @@ export function RunStageBody({
                       onSaved={(value) => afterSave(selected.id, value)}
                     />
                   )}
-                  {selected?.kind === "diff" && <RunDiff runId={runId} revision={revision} />}
+                  {selected?.kind === "acceptance" && (
+                    <RunAcceptanceView
+                      runId={runId}
+                      revision={revision}
+                      acDescriptions={acDescriptions}
+                      onJumpToTests={() => setSelectedArtifact("$tests")}
+                    />
+                  )}
+                  {selected?.kind === "tests" && (
+                    <RunTestReportView runId={runId} revision={revision} />
+                  )}
+                  {selected?.kind === "diff" && (
+                    <RunDiff runId={runId} revision={revision} focusFile={focusDiffFile} />
+                  )}
                   {selected?.kind === "findings" && (
-                    <RunFindings run={run} revision={revision} onRefresh={refreshAll} />
+                    <RunFindings
+                      run={run}
+                      revision={revision}
+                      onRefresh={refreshAll}
+                      onOpenFile={(file) => {
+                        setFocusDiffFile(file);
+                        setSelectedArtifact("$diff");
+                      }}
+                    />
                   )}
                 </>
               )}
@@ -584,6 +633,8 @@ export function EmbeddedRunStageView({
   stage,
   railOpen,
   repoLabel,
+  acDescriptions,
+  initialArtifact,
   onSelectStage,
   onActionDone,
   onRunSnapshot,
@@ -592,6 +643,8 @@ export function EmbeddedRunStageView({
   stage: Stage;
   railOpen: boolean;
   repoLabel?: string;
+  acDescriptions?: Record<string, string>;
+  initialArtifact?: string;
   onSelectStage?: (stage: Stage) => void;
   onActionDone?: () => void;
   onRunSnapshot?: (run: RunSnapshot) => void;
@@ -609,6 +662,8 @@ export function EmbeddedRunStageView({
       railOpen={railOpen}
       embedded
       repoLabel={repoLabel}
+      acDescriptions={acDescriptions}
+      externalArtifact={initialArtifact}
       onSelectStage={onSelectStage}
       onActionDone={onActionDone}
     />

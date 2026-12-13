@@ -1,14 +1,48 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, DiffSnapshot, FindingsResponse, RunSnapshot } from "../api/client";
 import { CopyChip } from "../components/CopyChip";
 
-function DiffViewer({ diffText, wrapLines }: { diffText: string; wrapLines: boolean }) {
-  if (!diffText) return <p className="empty-state">没有符合当前范围的变更。</p>;
+interface DiffFileSection {
+  path: string;
+  additions: number;
+  deletions: number;
+  lines: string[];
+}
+
+function parseUnifiedDiff(diffText: string): DiffFileSection[] {
+  if (!diffText.trim()) return [];
+  const rawLines = diffText.split("\n");
+  const sections: DiffFileSection[] = [];
+  let current: DiffFileSection | null = null;
+
+  for (const line of rawLines) {
+    if (line.startsWith("diff --git ")) {
+      if (current) sections.push(current);
+      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      const path = match ? match[2] : line.slice("diff --git ".length).trim();
+      current = { path, additions: 0, deletions: 0, lines: [line] };
+      continue;
+    }
+    if (!current) {
+      current = { path: "changes", additions: 0, deletions: 0, lines: [] };
+    }
+    current.lines.push(line);
+    if (line.startsWith("+") && !line.startsWith("+++ ")) {
+      current.additions += 1;
+    } else if (line.startsWith("-") && !line.startsWith("--- ")) {
+      current.deletions += 1;
+    }
+  }
+  if (current) sections.push(current);
+  return sections;
+}
+
+function DiffLines({ lines, wrapLines }: { lines: string[]; wrapLines: boolean }) {
   return (
-    <div className={`diff-view ${wrapLines ? "wrapped" : ""}`.trim()} aria-label="代码差异" tabIndex={0}>
-      {diffText.split("\n").map((line, index) => {
+    <div className={`diff-view ${wrapLines ? "wrapped" : ""}`.trim()} tabIndex={0}>
+      {lines.map((line, index) => {
         let tone = "";
-        if (/^(diff --git |\+\+\+ |--- )/.test(line)) tone = "diff-file";
+        if (/^(diff --git |\+\+\+ |--- |index )/.test(line)) tone = "diff-file";
         else if (line.startsWith("@@")) tone = "diff-hunk";
         else if (line.startsWith("+")) tone = "diff-add";
         else if (line.startsWith("-")) tone = "diff-del";
@@ -22,11 +56,28 @@ function DiffViewer({ diffText, wrapLines }: { diffText: string; wrapLines: bool
   );
 }
 
-export function RunDiff({ runId, revision }: { runId: string; revision: string }) {
+export function RunDiff({
+  runId,
+  revision,
+  focusFile,
+}: {
+  runId: string;
+  revision: string;
+  focusFile?: string;
+}) {
   const [includeArtifacts, setIncludeArtifacts] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
   const [diff, setDiff] = useState<DiffSnapshot | null>(null);
   const [error, setError] = useState("");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [activeFile, setActiveFile] = useState<string | null>(focusFile ?? null);
+
+  useEffect(() => {
+    if (focusFile) {
+      setActiveFile(focusFile);
+      setCollapsed((prev) => ({ ...prev, [focusFile]: false }));
+    }
+  }, [focusFile]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -43,14 +94,56 @@ export function RunDiff({ runId, revision }: { runId: string; revision: string }
     return () => abort.abort();
   }, [runId, revision, includeArtifacts]);
 
+  const sections = useMemo(() => parseUnifiedDiff(diff?.unified_diff ?? ""), [diff?.unified_diff]);
+  const totalStats = useMemo(
+    () =>
+      sections.reduce(
+        (acc, s) => ({ add: acc.add + s.additions, del: acc.del + s.deletions }),
+        { add: 0, del: 0 },
+      ),
+    [sections],
+  );
+  const allCollapsed = sections.length > 0 && sections.every((s) => collapsed[s.path]);
+
+  useEffect(() => {
+    if (!focusFile || !sections.length) return;
+    const match =
+      sections.find((s) => s.path === focusFile) ??
+      sections.find((s) => s.path.endsWith(focusFile) || focusFile.endsWith(s.path));
+    if (!match) return;
+    setCollapsed((prev) => ({ ...prev, [match.path]: false }));
+    setActiveFile(match.path);
+    window.setTimeout(() => {
+      document
+        .getElementById(`diff-file-${encodeURIComponent(match.path)}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+  }, [focusFile, sections]);
+
+  const toggleAll = () => {
+    const next = !allCollapsed;
+    setCollapsed(Object.fromEntries(sections.map((s) => [s.path, next])));
+  };
+
   return (
     <section className="artifact-preview" aria-label="代码差异">
       <div className="artifact-doc-header">
         <div className="artifact-doc-title">
           <h3>代码差异</h3>
           {diff && <span className="badge">{diff.changed_files.length} 个变更文件</span>}
+          {sections.length > 0 && (
+            <span className="diff-stat-summary mono">
+              <span className="diff-stat-add">+{totalStats.add}</span>
+              <span className="diff-stat-del">-{totalStats.del}</span>
+            </span>
+          )}
         </div>
         <div className="inline-actions">
+          {sections.length > 1 && (
+            <button type="button" className="secondary compact" onClick={toggleAll}>
+              {allCollapsed ? "全部展开" : "全部折叠"}
+            </button>
+          )}
           <button
             type="button"
             className="secondary compact"
@@ -88,16 +181,66 @@ export function RunDiff({ runId, revision }: { runId: string; revision: string }
               <CopyChip text={diff.head_sha} display={diff.head_sha.slice(0, 8)} />
             </div>
           </div>
-          {!!diff.changed_files.length && (
-            <div className="file-chips" aria-label="变更文件">
-              {diff.changed_files.map((file) => (
-                <span key={file} className="file-chip">
-                  {file}
-                </span>
-              ))}
-            </div>
+          {sections.length > 0 ? (
+            <>
+              <div className="file-chips" aria-label="变更文件导航">
+                {sections.map((section) => (
+                  <button
+                    key={section.path}
+                    type="button"
+                    className={`file-chip diff-file-nav-btn ${activeFile === section.path ? "active" : ""}`}
+                    onClick={() => {
+                      setActiveFile(section.path);
+                      setCollapsed((prev) => ({ ...prev, [section.path]: false }));
+                      document
+                        .getElementById(`diff-file-${encodeURIComponent(section.path)}`)
+                        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    }}
+                  >
+                    <span>{section.path}</span>
+                    <span className="diff-stat-add">+{section.additions}</span>
+                    <span className="diff-stat-del">-{section.deletions}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="diff-file-list">
+                {sections.map((section) => {
+                  const isCollapsed = Boolean(collapsed[section.path]);
+                  return (
+                    <div
+                      key={section.path}
+                      id={`diff-file-${encodeURIComponent(section.path)}`}
+                      className={`diff-file-card ${activeFile === section.path ? "focused" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="diff-file-header"
+                        aria-expanded={!isCollapsed}
+                        onClick={() =>
+                          setCollapsed((prev) => ({
+                            ...prev,
+                            [section.path]: !isCollapsed,
+                          }))
+                        }
+                      >
+                        <span className="diff-file-path mono">
+                          <span className="diff-caret">{isCollapsed ? "▸" : "▾"}</span>
+                          {section.path}
+                        </span>
+                        <span className="diff-stat-summary mono">
+                          <span className="diff-stat-add">+{section.additions}</span>
+                          <span className="diff-stat-del">-{section.deletions}</span>
+                        </span>
+                      </button>
+                      {!isCollapsed && <DiffLines lines={section.lines} wrapLines={wrapLines} />}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <p className="empty-state">没有符合当前范围的变更。</p>
           )}
-          <DiffViewer diffText={diff.unified_diff} wrapLines={wrapLines} />
         </>
       )}
     </section>
@@ -114,11 +257,22 @@ function severityTone(sev: "Blocker" | "Critical" | "Major" | "Minor", status: s
   return "neutral";
 }
 
-export function RunFindings({ run, revision, onRefresh }: { run: RunSnapshot; revision: string; onRefresh: () => void }) {
+export function RunFindings({
+  run,
+  revision,
+  onRefresh,
+  onOpenFile,
+}: {
+  run: RunSnapshot;
+  revision: string;
+  onRefresh: () => void;
+  onOpenFile?: (file: string) => void;
+}) {
   const [data, setData] = useState<FindingsResponse | null>(null);
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [sending, setSending] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
+  const [filter, setFilter] = useState<"all" | "open" | "closed">("all");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
 
@@ -157,6 +311,12 @@ export function RunFindings({ run, revision, onRefresh }: { run: RunSnapshot; re
   };
 
   const openCount = data?.findings.filter((f) => f.status === "open").length ?? 0;
+  const closedCount = (data?.findings.length ?? 0) - openCount;
+  const visibleFindings = (data?.findings ?? []).filter((f) => {
+    if (filter === "open") return f.status === "open";
+    if (filter === "closed") return f.status !== "open";
+    return true;
+  });
 
   return (
     <section className="artifact-preview" aria-label="审查问题">
@@ -170,7 +330,26 @@ export function RunFindings({ run, revision, onRefresh }: { run: RunSnapshot; re
               全部已收敛
             </span>
           )}
+          {data && openCount > 0 && (
+            <span className="badge danger">
+              <span className="badge-dot" aria-hidden="true" />
+              {openCount} 项未关闭
+            </span>
+          )}
         </div>
+        {data && data.findings.length > 0 && (
+          <div className="segmented" role="group" aria-label="按状态筛选审查问题">
+            <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
+              全部 ({data.findings.length})
+            </button>
+            <button type="button" aria-pressed={filter === "open"} onClick={() => setFilter("open")}>
+              未关闭 ({openCount})
+            </button>
+            <button type="button" aria-pressed={filter === "closed"} onClick={() => setFilter("closed")}>
+              已收敛 ({closedCount})
+            </button>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -191,9 +370,9 @@ export function RunFindings({ run, revision, onRefresh }: { run: RunSnapshot; re
       )}
       {data?.findings.length === 0 && <p className="empty-state">当前没有审查问题。</p>}
 
-      {!!data?.findings.length && (
+      {!!visibleFindings.length && (
         <div className="finding-list">
-          {data.findings.map((finding) => {
+          {visibleFindings.map((finding) => {
             const loc = `${finding.file}${finding.line ? ":" + finding.line : ""}`;
             const tone = severityTone(finding.severity, finding.status);
             return (
@@ -208,6 +387,15 @@ export function RunFindings({ run, revision, onRefresh }: { run: RunSnapshot; re
                 <div className="inline-actions" style={{ gap: 6 }}>
                   <code className="file-chip">{finding.id}</code>
                   <CopyChip text={loc} />
+                  {onOpenFile && finding.file && (
+                    <button
+                      type="button"
+                      className="ghost compact"
+                      onClick={() => onOpenFile(finding.file)}
+                    >
+                      查看代码差异
+                    </button>
+                  )}
                   {finding.fixed_in_commit && (
                     <CopyChip
                       text={finding.fixed_in_commit}

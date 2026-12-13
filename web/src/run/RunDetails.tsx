@@ -49,8 +49,7 @@ export function StageStepsView({ run, stage, tasks }: { run: RunSnapshot; stage:
               return (
                 <tr key={step.cycle + ":" + step.step_key}>
                   <td>
-                    <strong>{stepName(step.step_key, tasks)}</strong>
-                    <small className="block muted mono">{step.step_key}</small>
+                    <strong title={step.step_key}>{stepName(step.step_key, tasks)}</strong>
                   </td>
                   <td>
                     <span className={`badge ${state.tone}`}>
@@ -160,7 +159,7 @@ export function InvocationsView({ run, tasks }: { run: RunSnapshot; tasks: TaskD
         </div>
         {totalTokens > 0 && (
           <div className="metric-card">
-            <span>Token 用量</span>
+            <span>模型用量</span>
             <strong>
               {formatTokens(run.cost.total_input_tokens)} / {formatTokens(run.cost.total_output_tokens)}
             </strong>

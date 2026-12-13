@@ -185,6 +185,13 @@ export interface RepositoryProgress {
   detail: string;
 }
 
+export interface EvidenceAttachment {
+  attachment_id: string;
+  name: string;
+  media_type: string;
+  sha256: string;
+}
+
 export interface IntegrationEvidence {
   ac_id: string;
   versions: Record<string, string>;
@@ -196,7 +203,82 @@ export interface IntegrationProgress {
   ac_id: string;
   status: "pending" | "stale" | "passed" | "failed";
   expected_versions: Record<string, string>;
-  evidence: (IntegrationEvidence & { origin: "automatic" | "external"; recorded_at: string }) | null;
+  evidence: (IntegrationEvidence & {
+    origin: "automatic" | "external";
+    recorded_at: string;
+    attachments?: EvidenceAttachment[];
+  }) | null;
+}
+
+export interface RepoAcceptanceOverview {
+  repo_id: string;
+  role: "write" | "reference";
+  scope: string;
+  run_id: string | null;
+  status: string;
+  branch: string | null;
+  base_ref: string | null;
+  base_commit_sha: string | null;
+  submitted_commit_sha: string | null;
+  verified_commit_sha: string | null;
+  report_valid: boolean | null;
+  report_validity_detail: string | null;
+  pause_kind: string | null;
+  changed_files_count: number;
+  acceptance_passed: boolean | null;
+  result_line: string;
+  check_scope_line: string;
+  blocking_reasons: string[];
+  verdicts: {
+    ac_id: string;
+    required: boolean;
+    status: "Verified" | "Failed" | "Unverifiable";
+    evidence_case_ids: string[];
+    rationale: string;
+    config_guidance?: string | null;
+  }[];
+  fix_trail_count: number;
+  test_summary: {
+    total: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    pass_rate: number;
+    duration_ms: number;
+    exit_code: number;
+    parse_mode: string;
+    e2e_status: string;
+  } | null;
+  findings_summary: {
+    total: number;
+    open: number;
+    fixed: number;
+    verified: number;
+    waived: number;
+    blocking_open: number;
+  } | null;
+}
+
+export interface RequirementAcceptanceOverview {
+  requirement_id: string;
+  status: RequirementLifecycleStatus;
+  summary: {
+    repo_total: number;
+    repo_verified: number;
+    repo_ac_total: number;
+    repo_ac_verified: number;
+    repo_ac_failed: number;
+    integration_required_total: number;
+    integration_required_passed: number;
+    integration_failed: number;
+    test_total: number;
+    test_passed: number;
+    test_failed: number;
+    findings_total: number;
+    findings_open: number;
+    findings_blocking_open: number;
+  };
+  repositories: RepoAcceptanceOverview[];
 }
 
 export interface RequirementStatus {
@@ -231,6 +313,10 @@ export const requirementsApi = {
   status: (id: string, signal?: AbortSignal) => apiFetch<RequirementStatus>(urlFor(id), { signal }),
   sourceRawUrl: (id: string, sourceId: string) =>
     urlFor(id, `/sources/${encodeURIComponent(sourceId)}/raw`),
+  evidenceAttachmentRawUrl: (id: string, attachmentId: string) =>
+    urlFor(id, `/evidence-attachments/${encodeURIComponent(attachmentId)}/raw`),
+  acceptanceOverview: (id: string, signal?: AbortSignal) =>
+    apiFetch<RequirementAcceptanceOverview>(urlFor(id, "/acceptance-overview"), { signal }),
   create: (spec: RequirementRequest, files: File[]) => {
     const body = new FormData();
     body.set("spec", JSON.stringify(spec));
@@ -254,7 +340,15 @@ export const requirementsApi = {
   approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
   dispatch: (id: string) => post(id, "/run"),
   revise: (id: string) => post(id, "/revise"),
-  evidence: (id: string, evidence: IntegrationEvidence) => post(id, "/evidence", evidence),
+  evidence: (id: string, evidence: IntegrationEvidence, images?: File[]) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      body.set("payload", JSON.stringify(evidence));
+      images.forEach((img) => body.append("images", img));
+      return apiFetch<RequirementStatus>(urlFor(id, "/evidence"), { method: "POST", body });
+    }
+    return post(id, "/evidence", evidence);
+  },
   test: (id: string, acId: string) => post(id, `/checks/${encodeURIComponent(acId)}`),
   reverifyRepo: (id: string, repoId: string) => post(id, `/repos/${encodeURIComponent(repoId)}/reverify`),
   subscribeEvents: (

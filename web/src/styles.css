@@ -3747,3 +3747,629 @@ tbody tr:hover td {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ============================================================================
+   Stage 3 Acceptance & Verification Redesign
+   ============================================================================ */
+
+.acc-summary-panel {
+  display: grid;
+  gap: 14px;
+  padding-bottom: 0;
+  border-top: 3px solid var(--border);
+}
+
+.acc-summary-panel.tone-good {
+  border-top-color: var(--good);
+}
+
+.acc-summary-panel.tone-warning {
+  border-top-color: var(--warning);
+}
+
+.acc-summary-panel.tone-danger {
+  border-top-color: var(--danger);
+}
+
+.acc-summary-panel.tone-active {
+  border-top-color: var(--accent);
+}
+
+.acc-summary-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.acc-summary-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.acc-summary-headline h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.acc-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.acc-kpi-tile {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.acc-kpi-tile > span {
+  font-size: 12px;
+}
+
+.acc-kpi-tile > strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.acc-kpi-tile > small {
+  font-size: 11.5px;
+}
+
+.acc-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 -20px;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-subtle);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.acc-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.acc-group-title {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.ac-item-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.ac-item-card.tone-good {
+  border-left-color: var(--good);
+}
+
+.ac-item-card.tone-warning {
+  border-left-color: var(--warning);
+}
+
+.ac-item-card.tone-danger {
+  border-left-color: var(--danger);
+}
+
+.ac-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ac-item-title-block {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.ac-item-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.ac-compact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ac-version-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ac-item-body {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.ac-repo-verdicts {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.ac-repo-verdict-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+/* Structured Acceptance & Test Views */
+
+.acc-verdict-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.acc-verdict-banner.good {
+  border-color: rgba(22, 163, 74, 0.35);
+}
+
+.acc-verdict-banner.danger {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.acc-verdict-main {
+  display: grid;
+  gap: 3px;
+}
+
+.acc-commit-trail {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.acc-verdict-list {
+  display: grid;
+  gap: 10px;
+}
+
+.acc-verdict-card {
+  display: grid;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.acc-verdict-card.tone-good {
+  border-left-color: var(--good);
+}
+
+.acc-verdict-card.tone-danger {
+  border-left-color: var(--danger);
+}
+
+.acc-verdict-card.tone-warning {
+  border-left-color: var(--warning);
+}
+
+.acc-verdict-desc {
+  font-size: 13.5px;
+  font-weight: 560;
+}
+
+.acc-verdict-rationale {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.acc-evidence-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.acc-case-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.acc-case-chip.active,
+.acc-case-chip:hover {
+  border-color: var(--accent);
+}
+
+.acc-case-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.acc-case-dot.good {
+  background: var(--good);
+}
+
+.acc-case-dot.danger {
+  background: var(--danger);
+}
+
+.acc-case-dot.warning {
+  background: var(--warning);
+}
+
+.acc-case-detail {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.fix-trail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.fix-trail-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.fix-trail-round {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.fix-trail-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Interactive Test Report */
+
+.test-summary-card {
+  display: grid;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.test-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: 8px;
+}
+
+.test-kpi {
+  display: grid;
+  gap: 2px;
+}
+
+.test-kpi > span {
+  font-size: 11.5px;
+}
+
+.test-kpi > strong {
+  font-size: 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.test-kpi.good > strong {
+  color: var(--good);
+}
+
+.test-kpi.danger > strong {
+  color: var(--danger);
+}
+
+.test-kpi.warning > strong {
+  color: var(--warning);
+}
+
+.test-progress-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.test-progress-pass {
+  background: var(--good);
+}
+
+.test-progress-fail {
+  background: var(--danger);
+}
+
+.test-progress-skip {
+  background: var(--warning);
+}
+
+.test-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.test-search-input {
+  flex: 1 1 220px;
+  max-width: 300px;
+  min-height: 32px;
+  font-size: 12.5px;
+}
+
+.test-case-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.test-case-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.test-case-table th,
+.test-case-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.test-case-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.test-case-name {
+  display: grid;
+  gap: 2px;
+}
+
+/* Enhanced Per-File Diff Viewer */
+
+.diff-stat-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-stat-add {
+  color: var(--good);
+}
+
+.diff-stat-del {
+  color: var(--danger);
+}
+
+.diff-file-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.diff-file-nav-btn.active,
+.diff-file-nav-btn:hover {
+  border-color: var(--accent);
+}
+
+.diff-file-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.diff-file-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.diff-file-card.focused {
+  border-color: var(--accent);
+}
+
+.diff-file-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diff-file-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  word-break: break-all;
+}
+
+.diff-caret {
+  color: var(--muted);
+  width: 12px;
+}
+
+.diff-file-card .diff-view {
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+}
+
+/* Delivery & Merge Tab */
+
+.delivery-repo-list {
+  display: grid;
+  gap: 12px;
+}
+
+.delivery-repo-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.delivery-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 16px;
+}
+
+.delivery-meta-grid > div {
+  display: grid;
+  gap: 4px;
+}
+
+.delivery-cmds {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.delivery-cmd-row {
+  display: grid;
+  gap: 4px;
+}
+
+/* Unified Per-Repo Acceptance & Delivery Cards */
+
+.repo-acc-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.repo-acc-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.repo-acc-card.tone-good {
+  border-left-color: var(--good);
+}
+
+.repo-acc-card.tone-warning {
+  border-left-color: var(--warning);
+}
+
+.repo-acc-card.tone-danger {
+  border-left-color: var(--danger);
+}
+
+.repo-acc-card.tone-active {
+  border-left-color: var(--accent);
+}
+
+.repo-acc-verdict-list {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.repo-acc-verdict-item {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import shutil
 import subprocess
@@ -258,36 +259,166 @@ def parse_unified_diff_by_file(diff_text: str) -> dict[str, tuple[list[str], lis
     return result
 
 
+_ASSERTION_LINE_RE = re.compile(
+    r"\b(?:expect|assert|assertEqual|assertTrue|assertFalse|assertRaises|t\.Error|t\.Fatal|require\.|assert\.)\b"
+)
+
+
+def _parse_unified_diff_hunks(diff_text: str) -> dict[str, list[tuple[list[str], list[str]]]]:
+    """Parse unified diff into {file_path: [(added_lines, removed_lines), ...]} per hunk."""
+    result: dict[str, list[tuple[list[str], list[str]]]] = {}
+    current_file: str | None = None
+    current_hunk: tuple[list[str], list[str]] | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                current_file = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+                result.setdefault(current_file, [])
+                current_hunk = None
+        elif line.startswith("+++ "):
+            p = line[4:].strip()
+            if p != "/dev/null":
+                current_file = p[2:] if p.startswith("b/") else p
+                result.setdefault(current_file, [])
+        elif line.startswith("@@ ") and current_file is not None:
+            current_hunk = ([], [])
+            result[current_file].append(current_hunk)
+        elif current_file is not None and current_hunk is not None:
+            if line.startswith("+") and not line.startswith("+++"):
+                current_hunk[0].append(line[1:])
+            elif line.startswith("-") and not line.startswith("---"):
+                current_hunk[1].append(line[1:])
+    return result
+
+
 def run_test_regression_guard(
     diff_text: str,
     test_file_patterns: list[str],
 ) -> GateResult:
     """Scan ONLY changed files matching test_file_patterns for added skip/only/xfail markers
     or deleted test functions without same-name replacement (TD §7.1).
+
+    High-confidence test renames (same-hunk replacement or similarity >= 0.65) are downgraded
+    to warnings ONLY when all anti-cheat guardrails hold:
+      1. No skip/only/xfail markers were added in the file;
+      2. Total test count in the file did not decrease (added >= removed);
+      3. Assertions in the file were not net-reduced.
     """
     by_file = parse_unified_diff_by_file(diff_text)
+    hunks_by_file = _parse_unified_diff_hunks(diff_text)
     errors: list[str] = []
+    warnings: list[str] = []
+    renamed_tests: list[dict[str, str]] = []
 
     for fpath, (added, removed) in by_file.items():
         if not matches_patterns(fpath, test_file_patterns):
             continue
 
-        # 1. Detect newly added skip/only/xfail directives
+        # 1. Detect newly added skip/only/xfail directives (always hard error)
+        file_skip_errors: list[str] = []
         for line in added:
             for label, pat in _SKIP_ONLY_PATTERNS:
                 if pat.search(line):
-                    errors.append(
-                        f"Test regression ({label}) in '{fpath}': added '{line.strip()}'"
+                    file_skip_errors.append(
+                        f"测试防退化拦截：文件「{fpath}」新增了跳过/仅跑标记（{label}）：{line.strip()}"
                     )
+        errors.extend(file_skip_errors)
 
-        # 2. Detect removed test function declarations without same-name replacement
+        # 2. Detect removed test declarations vs added declarations
         removed_funcs = {name for line in removed if (name := _extract_test_func_name(line))}
         added_funcs = {name for line in added if (name := _extract_test_func_name(line))}
-        deleted_funcs = sorted(removed_funcs - added_funcs)
-        for fn in deleted_funcs:
-            errors.append(f"Test regression (deleted_test) in '{fpath}': test '{fn}' was removed")
+        deleted_only = sorted(removed_funcs - added_funcs)
+        added_only = sorted(added_funcs - removed_funcs)
+        if not deleted_only:
+            continue
 
-    return GateResult(passed=len(errors) == 0, gate_name="test_regression_guard", errors=errors)
+        # Anti-cheat guardrails for rename downgrade
+        removed_asserts = sum(1 for line in removed if _ASSERTION_LINE_RE.search(line))
+        added_asserts = sum(1 for line in added if _ASSERTION_LINE_RE.search(line))
+        guardrails_ok = (
+            len(file_skip_errors) == 0
+            and len(added_funcs) >= len(removed_funcs)
+            and added_asserts >= removed_asserts
+        )
+
+        matched_deleted: set[str] = set()
+        matched_added: set[str] = set()
+
+        if guardrails_ok and added_only:
+            # Signal 1: Same-hunk in-place rename (strongest signal)
+            for h_added, h_removed in hunks_by_file.get(fpath, []):
+                h_del = [
+                    name
+                    for line in h_removed
+                    if (name := _extract_test_func_name(line))
+                    and name in deleted_only
+                    and name not in matched_deleted
+                ]
+                h_add = [
+                    name
+                    for line in h_added
+                    if (name := _extract_test_func_name(line))
+                    and name in added_only
+                    and name not in matched_added
+                ]
+                h_rem_asserts = sum(1 for line in h_removed if _ASSERTION_LINE_RE.search(line))
+                h_add_asserts = sum(1 for line in h_added if _ASSERTION_LINE_RE.search(line))
+                if h_del and h_add and h_add_asserts >= h_rem_asserts:
+                    # Pair best matches within this hunk
+                    for old_fn in h_del:
+                        best_new: str | None = None
+                        best_score = 0.0
+                        for new_fn in h_add:
+                            if new_fn in matched_added:
+                                continue
+                            score = difflib.SequenceMatcher(None, old_fn.lower(), new_fn.lower()).ratio()
+                            if score > best_score:
+                                best_score = score
+                                best_new = new_fn
+                        # In same hunk, accept >= 0.45 similarity (or exact 1-to-1 in-place header edit)
+                        if best_new is not None and (best_score >= 0.45 or (len(h_del) == 1 and len(h_add) == 1)):
+                            matched_deleted.add(old_fn)
+                            matched_added.add(best_new)
+                            renamed_tests.append({"file": fpath, "from": old_fn, "to": best_new})
+                            warnings.append(
+                                f"检测到测试改名（文件「{fpath}」）：「{old_fn}」→「{best_new}」"
+                            )
+
+            # Signal 2: Cross-hunk name similarity (greedy 1-to-1, threshold >= 0.65)
+            rem_del = [fn for fn in deleted_only if fn not in matched_deleted]
+            rem_add = [fn for fn in added_only if fn not in matched_added]
+            candidates: list[tuple[float, str, str]] = []
+            for old_fn in rem_del:
+                for new_fn in rem_add:
+                    score = difflib.SequenceMatcher(None, old_fn.lower(), new_fn.lower()).ratio()
+                    if score >= 0.65:
+                        candidates.append((score, old_fn, new_fn))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, old_fn, new_fn in candidates:
+                if old_fn in matched_deleted or new_fn in matched_added:
+                    continue
+                matched_deleted.add(old_fn)
+                matched_added.add(new_fn)
+                renamed_tests.append({"file": fpath, "from": old_fn, "to": new_fn})
+                warnings.append(
+                    f"检测到测试改名（文件「{fpath}」）：「{old_fn}」→「{new_fn}」"
+                )
+
+        # Remaining unmatched deleted tests remain hard errors
+        for fn in deleted_only:
+            if fn not in matched_deleted:
+                errors.append(
+                    f"测试防退化拦截：文件「{fpath}」中原有用例「{fn}」被删除（未找到同名或高相似度替代用例）"
+                )
+
+    return GateResult(
+        passed=len(errors) == 0,
+        gate_name="test_regression_guard",
+        errors=errors,
+        warnings=warnings,
+        details={"renamed_tests": renamed_tests} if renamed_tests else {},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -526,7 +657,11 @@ def enforce_evidence_sufficiency(
 
         enforced.append(verdict)
         if is_req and verdict.status != "Verified":
-            blocking.append(f"必选验收标准 {ac_id} 状态为 {verdict.status}: {verdict.rationale}")
+            status_cn = {
+                "Failed": "未通过",
+                "Unverifiable": "缺少可核验证据",
+            }.get(verdict.status, verdict.status)
+            blocking.append(f"必选验收项 {ac_id} {status_cn}：{verdict.rationale}")
 
     return enforced, blocking, (guidance_text if needs_guidance else None)
 

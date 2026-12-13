@@ -138,6 +138,13 @@ class DeliveryPlan(BaseModel):
     clarifications: list[Clarification] = Field(default_factory=list)
 
 
+class EvidenceAttachment(BaseModel):
+    attachment_id: str
+    name: str
+    media_type: str = "image/png"
+    sha256: str
+
+
 class IntegrationEvidence(BaseModel):
     ac_id: AcceptanceID
     versions: dict[Identifier, str]
@@ -148,6 +155,7 @@ class IntegrationEvidence(BaseModel):
 class EvidenceRecord(IntegrationEvidence):
     origin: Literal["automatic", "external"]
     recorded_at: str
+    attachments: list[EvidenceAttachment] = Field(default_factory=list)
 
 
 class RequirementRecord(RequirementRequest):

@@ -92,6 +92,26 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
         with _errors():
             return controller.status(requirement_id)
 
+    @router.get("/requirements/{requirement_id}/acceptance-overview")
+    def acceptance_overview(requirement_id: str):
+        with _errors():
+            return controller.acceptance_overview(requirement_id)
+
+    @router.get("/requirements/{requirement_id}/evidence-attachments/{attachment_id}/raw")
+    def evidence_attachment_raw(requirement_id: str, attachment_id: str):
+        with _errors():
+            data, media_type, _ = controller.get_evidence_attachment_raw(
+                requirement_id, attachment_id
+            )
+            return Response(
+                content=data,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
     @router.get("/requirements/{requirement_id}/sources/{source_id}/raw")
     def source_raw(requirement_id: str, source_id: str):
         with _errors():
@@ -190,9 +210,32 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
             return controller.status(requirement_id)
 
     @router.post("/requirements/{requirement_id}/evidence")
-    def evidence(requirement_id: str, body: IntegrationEvidence):
+    async def evidence(requirement_id: str, request: Request):
         with _errors():
-            return controller.record_evidence(requirement_id, body)
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    raw_payload = str(form.get("payload") or "").strip()
+                    if not raw_payload:
+                        raise ValueError("Missing evidence payload.")
+                    body = IntegrationEvidence.model_validate_json(raw_payload)
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append(
+                                    (
+                                        getattr(item, "filename", None) or "evidence.png",
+                                        await item.read(),
+                                    )
+                                )
+                finally:
+                    await form.close()
+            else:
+                raw_body = await request.body()
+                body = IntegrationEvidence.model_validate_json(raw_body)
+            return controller.record_evidence(requirement_id, body, images=images)
 
     @router.post("/requirements/{requirement_id}/checks/{ac_id}")
     async def test(requirement_id: str, ac_id: str):

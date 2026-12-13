@@ -922,23 +922,60 @@ async def _run_basic_and_diff_gates(ctx: StageContext, dag: TaskDAGArtifact, spe
         secrets = run_diff_secret_scan(diff_u0)
         regression = run_test_regression_guard(diff_u0, ctx.config.project.test_file_patterns)
 
-        diff_errors = scope_protected.errors + scope_spec.errors + spec_tamper_errors + secrets.errors + regression.errors
+        diff_gate_reject = ctx.extra_state.pop("diff_gate_reject_feedback", "")
+        if diff_gate_reject:
+            await _run_rework_round(ctx, round_idx + 1, diff_gate_reject, spec_summary)
+            continue
+
+        current_head = ctx.git.get_head_sha(ctx.integration_dir)
+        approved_diff_head = ctx.extra_state.get("approved_diff_gate_head")
+        regression_errors = (
+            []
+            if (approved_diff_head and approved_diff_head == current_head)
+            else list(regression.errors)
+        )
+        if regression.warnings:
+            ctx.event_log.append(
+                "step.updated",
+                step_key="S2-DiffGate",
+                payload={
+                    "stage": "stage2",
+                    "status": "RUNNING",
+                    "message": "；".join(regression.warnings),
+                },
+            )
+
+        diff_errors = scope_protected.errors + scope_spec.errors + spec_tamper_errors + secrets.errors + regression_errors
         if diff_errors:
             err_text = "\n".join(diff_errors)
             ctx.upsert_step("S2-DiffGate", "stage2", status="FAILED")
-            # Test regression requires human confirmation if detected
-            if regression.errors and ctx.run.hitl_mode == "standard":
+            _, tripped = ctx.record_step_error("S2-DiffGate", "stage2", err_text, category="diff_gate")
+            if tripped or round_idx >= max_rework:
+                only_regression = bool(regression_errors) and not (
+                    scope_protected.errors or scope_spec.errors or spec_tamper_errors or secrets.errors
+                )
+                if only_regression and ctx.run.hitl_mode == "standard":
+                    ctx.pause_hitl(
+                        "S2-DiffGate",
+                        kind="confirm_diff_gate",
+                        message=(
+                            "检测到测试防退化告警（自动修复未能消除），请人工确认是否为合理调整：\n"
+                            f"{err_text[:800]}"
+                        ),
+                        extra={
+                            "diff_gate_errors": regression_errors,
+                            "head_sha": current_head,
+                        },
+                    )
                 ctx.escalate(
                     "S2-DiffGate",
                     "ESCALATED_CHECK_FAILED",
-                    f"Diff Gate test regression requires human confirmation:\n{err_text[:800]}",
+                    f"改动范围与安全检查未通过：\n{err_text[:800]}",
                 )
-            _, tripped = ctx.record_step_error("S2-DiffGate", "stage2", err_text, category="diff_gate")
-            if tripped or round_idx >= max_rework:
-                ctx.escalate("S2-DiffGate", "ESCALATED_CHECK_FAILED", f"Diff Gate failed:\n{err_text[:800]}")
             await _run_rework_round(ctx, round_idx + 1, err_text, spec_summary)
             continue
 
+        ctx.extra_state.pop("approved_diff_gate_head", None)
         ctx.upsert_step("S2-DiffGate", "stage2", status="COMPLETED")
         return
 

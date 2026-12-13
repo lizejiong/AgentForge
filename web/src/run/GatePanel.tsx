@@ -16,8 +16,10 @@ interface Props {
 export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
   const kind = String(run.pause_context.kind ?? "");
   const clarifying = kind === "clarify";
+  const confirmingDiffGate = kind === "confirm_diff_gate";
   const canReject =
     kind === "approve_plan" ||
+    confirmingDiffGate ||
     (kind === "approve_final" && run.entry_mode !== "verify");
   const [questions, setQuestions] = useState<ClarificationQuestion[] | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -105,11 +107,17 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
       <div className="gate-header">
         <div className="gate-title">
           <IconAlert size={18} />
-          <h2 id="gate-heading">{clarifying ? "需要需求澄清" : "等待人工审批"}</h2>
+          <h2 id="gate-heading">
+            {clarifying
+              ? "需要需求澄清"
+              : confirmingDiffGate
+                ? "检测到测试防退化告警 · 需要人工确认"
+                : "等待人工审批"}
+          </h2>
         </div>
         <span className="badge warning">
           <span className="badge-dot" aria-hidden="true" />
-          HITL 门禁
+          人工确认
         </span>
       </div>
 
@@ -185,7 +193,9 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
                 <span>
                   {kind === "approve_final"
                     ? "打回修改意见（若不通过，填写修改说明或直接 Ctrl+V 贴图后将增量回退至实现阶段）"
-                    : "修订意见（打回时填写，支持直接 Ctrl+V 粘贴截图）"}
+                    : confirmingDiffGate
+                      ? "补充修复意见（可选，打回后 AI 将自动恢复原有测试并修正告警）"
+                      : "修订意见（打回时填写，支持直接 Ctrl+V 粘贴截图）"}
                 </span>
                 <input
                   value={feedback}
@@ -213,21 +223,166 @@ export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
               disabled={sending || hasUnsavedDraft}
               onClick={() => action(() => api.approve(run.run_id))}
             >
-              {sending ? "正在提交…" : "批准并继续"}
+              {sending
+                ? "正在提交…"
+                : confirmingDiffGate
+                  ? "确认合理，放行并继续"
+                  : "批准并继续"}
             </button>
             {canReject && (
               <button
                 type="button"
                 className="secondary"
-                disabled={sending || (!feedback.trim() && feedbackImages.length === 0)}
+                disabled={
+                  sending ||
+                  (!confirmingDiffGate && !feedback.trim() && feedbackImages.length === 0)
+                }
                 onClick={() => action(() => api.reject(run.run_id, feedback, feedbackImages))}
               >
-                {kind === "approve_final" ? "打回补充修改" : "打回修订"}
+                {kind === "approve_final"
+                  ? "打回补充修改"
+                  : confirmingDiffGate
+                    ? "打回 AI 恢复测试"
+                    : "打回修订"}
               </button>
             )}
           </div>
         </div>
       )}
+    </section>
+  );
+}
+
+export function Stage3EscalatedPanel({
+  run,
+  onRefresh,
+}: {
+  run: RunSnapshot;
+  onRefresh: () => void;
+}) {
+  const [feedback, setFeedback] = useState("");
+  const [feedbackImages, setFeedbackImages] = useState<File[]>([]);
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  const pasteSeqRef = useRef(1);
+
+  const blockingReasons = Array.isArray(run.pause_context.blocking_reasons)
+    ? run.pause_context.blocking_reasons.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  const summaryMessage =
+    typeof run.pause_context.message === "string" ? run.pause_context.message : "";
+
+  const handlePaste = (event: ClipboardEvent) => {
+    if (sending) return;
+    const pasted = extractPastedImages(event, () => pasteSeqRef.current++, "修复说明截图");
+    if (pasted.length > 0) {
+      setFeedbackImages((prev) => appendUniqueFiles(prev, pasted));
+    }
+  };
+
+  const sendBack = async () => {
+    if (sending) return;
+    setSending(true);
+    setError("");
+    try {
+      await api.reject(run.run_id, feedback, feedbackImages);
+      setFeedback("");
+      setFeedbackImages([]);
+      onRefresh();
+    } catch (cause) {
+      setError((cause as Error).message);
+      setSending(false);
+    }
+  };
+
+  return (
+    <section
+      className="panel gate-panel"
+      id="run-stage3-escalated"
+      aria-labelledby="stage3-escalated-heading"
+      onPaste={handlePaste}
+    >
+      <div className="gate-header">
+        <div className="gate-title">
+          <IconAlert size={18} />
+          <h2 id="stage3-escalated-heading">验收未通过 · 可一键打回实现阶段修复</h2>
+        </div>
+        <span className="badge danger">
+          <span className="badge-dot" aria-hidden="true" />
+          待处理
+        </span>
+      </div>
+
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
+
+      {blockingReasons.length > 0 ? (
+        <div className="notice danger form-stack" role="status" style={{ margin: 0 }}>
+          <strong>本轮未通过项（打回时将自动带入修复指令）：</strong>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {blockingReasons.map((reason, idx) => (
+              <li key={idx}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        summaryMessage && (
+          <p className="notice warning" role="status" style={{ margin: 0 }}>
+            {summaryMessage}
+          </p>
+        )
+      )}
+
+      <div className="form-stack">
+        <label className="field-label">
+          <span>补充修复意见（可选，支持直接 Ctrl+V 粘贴截图；不填也会自动带上上述未通过原因）</span>
+          <input
+            value={feedback}
+            onChange={(event) => setFeedback(event.target.value)}
+            placeholder="例如：顺便检查边界条件或按截图调整展示…"
+          />
+        </label>
+        <ImageAttachmentBar
+          images={feedbackImages}
+          disabled={sending}
+          label="附带参考截图"
+          onAdd={(incoming) => setFeedbackImages((prev) => appendUniqueFiles(prev, incoming))}
+          onRemove={(idx) => setFeedbackImages((prev) => prev.filter((_, i) => i !== idx))}
+        />
+        <div className="inline-actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={sending}
+            onClick={() => void sendBack()}
+          >
+            {sending ? "正在打回修复…" : "带未通过原因打回实现修复"}
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={sending}
+            onClick={async () => {
+              setSending(true);
+              setError("");
+              try {
+                await api.resume(run.run_id);
+                onRefresh();
+              } catch (cause) {
+                setError((cause as Error).message);
+                setSending(false);
+              }
+            }}
+          >
+            仅重试当前步骤（已手工改代码时用）
+          </button>
+        </div>
+      </div>
     </section>
   );
 }
