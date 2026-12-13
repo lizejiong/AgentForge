@@ -154,6 +154,17 @@ export interface DeliveryPlan {
   clarifications: Clarification[];
 }
 
+export interface RepositoryDelivery {
+  mode: "merge" | "squash" | "pr";
+  target_branch: string;
+  source_branch: string;
+  commit_sha: string;
+  pr_url: string;
+  pr_number: number | null;
+  draft: boolean;
+  delivered_at: string;
+}
+
 export interface RequirementRecord {
   requirement_id: string;
   title: string;
@@ -171,6 +182,7 @@ export interface RequirementRecord {
   td_markdown?: string;
   previous_requirement_id: string | null;
   run_ids: Record<string, string>;
+  deliveries?: Record<string, RepositoryDelivery>;
   dispatch_error: string | null;
 }
 
@@ -258,6 +270,7 @@ export interface RepoAcceptanceOverview {
     waived: number;
     blocking_open: number;
   } | null;
+  delivery?: RepositoryDelivery | null;
 }
 
 export interface RequirementAcceptanceOverview {
@@ -366,6 +379,16 @@ export const requirementsApi = {
   },
   test: (id: string, acId: string) => post(id, `/checks/${encodeURIComponent(acId)}`),
   reverifyRepo: (id: string, repoId: string) => post(id, `/repos/${encodeURIComponent(repoId)}/reverify`),
+  mergeRepo: (id: string, repoId: string, strategy: "merge" | "squash" = "merge", targetBranch?: string) =>
+    post(id, `/repos/${encodeURIComponent(repoId)}/merge`, {
+      strategy,
+      ...(targetBranch ? { target_branch: targetBranch } : {}),
+    }),
+  createRepoPr: (
+    id: string,
+    repoId: string,
+    options?: { title?: string; base_branch?: string; draft?: boolean },
+  ) => post(id, `/repos/${encodeURIComponent(repoId)}/pr`, options ?? {}),
   subscribeEvents: (
     id: string,
     afterSeq: number,

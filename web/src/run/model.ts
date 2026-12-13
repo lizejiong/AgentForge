@@ -264,6 +264,7 @@ export function describeEvent(event: SSEEvent, tasks: TaskDAGItem[] = []): { tit
     case "requirement.td_failed": return { title: "技术设计生成失败", tone: "danger" };
     case "requirement.plan_approved": return { title: "已批准交付计划", tone: "good" };
     case "requirement.repo_dispatched": return { title: (step || "派发仓库运行"), tone: "active" };
+    case "requirement.repo_delivered": return { title: String(event.payload.message ?? "已完成仓库交付"), tone: "good" };
     case "requirement.integration_checked":
       return {
         title: event.payload.passed === false ? "跨仓联调失败" : "跨仓联调通过",

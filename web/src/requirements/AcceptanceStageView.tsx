@@ -402,6 +402,335 @@ function CompactIntegrationCard({
   );
 }
 
+function CommandCopyBox({ label, command }: { label: string; command: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+  return (
+    <div className="delivery-cmd-row">
+      <span className="field-hint">{label}</span>
+      <div className="delivery-cmd-box">
+        <pre className="delivery-cmd-code mono">{command}</pre>
+        <button type="button" className="secondary compact" onClick={() => void copy()}>
+          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RepoDeliveryCard({
+  requirementId,
+  requirementTitle,
+  repo,
+  localAcs,
+  onOpenDetail,
+  onDelivered,
+}: {
+  requirementId: string;
+  requirementTitle: string;
+  repo: RepoAcceptanceOverview;
+  localAcs: Acceptance[];
+  onOpenDetail: (repoId: string, artifact?: string) => void;
+  onDelivered: (next: RequirementStatus) => void;
+}) {
+  const [strategy, setStrategy] = useState<"merge" | "squash">("merge");
+  const [busy, setBusy] = useState<"" | "merge" | "pr">("");
+  const [error, setError] = useState("");
+
+  const isDone = repo.status === "COMPLETED" && repo.report_valid !== false;
+  const isAttention = ["PAUSED_HITL", "ESCALATED", "FAILED", "STALE", "UNAVAILABLE"].includes(
+    repo.status,
+  );
+  const stateTone: Tone = isDone
+    ? "good"
+    : repo.status === "FAILED" || repo.status === "ESCALATED" || repo.status === "UNAVAILABLE"
+      ? "danger"
+      : repo.status === "PAUSED_HITL" || repo.status === "STALE"
+        ? "warning"
+        : "active";
+  const stateLabel = isDone
+    ? "已验收可交付"
+    : repo.status === "PAUSED_HITL"
+      ? "等待人工审批"
+      : statusInfo(repo.status).label;
+  const baseRef = repo.base_ref && repo.base_ref !== "HEAD" ? repo.base_ref : "main";
+  const branch = repo.branch || "";
+  const delivery = repo.delivery ?? null;
+  const mergeCmd = branch
+    ? strategy === "squash"
+      ? `git checkout ${baseRef} && git merge --squash ${branch} && git commit -m "feat(${repo.repo_id}): ${requirementTitle.replace(/"/g, '\\"')}"`
+      : `git checkout ${baseRef} && git merge --no-ff ${branch}`
+    : "";
+  const prCmd = branch
+    ? `git push -u origin ${branch} && gh pr create --base ${baseRef} --head ${branch} --title "${requirementTitle.replace(/"/g, '\\"')}"`
+    : "";
+
+  const handleMerge = async () => {
+    setBusy("merge");
+    setError("");
+    try {
+      const next = await requirementsApi.mergeRepo(requirementId, repo.repo_id, strategy, baseRef);
+      onDelivered(next);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleCreatePr = async () => {
+    setBusy("pr");
+    setError("");
+    try {
+      const next = await requirementsApi.createRepoPr(requirementId, repo.repo_id, {
+        title: requirementTitle,
+        base_branch: baseRef,
+      });
+      onDelivered(next);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <article className={`repo-acc-card tone-${stateTone} form-stack`}>
+      <div className="req-row-head">
+        <div className="inline-actions" style={{ gap: 8 }}>
+          <IconGitBranch size={15} />
+          <strong>{repo.repo_id}</strong>
+          <span className={`badge ${stateTone}`}>
+            <span className="badge-dot" aria-hidden="true" />
+            {stateLabel}
+          </span>
+          {delivery && (
+            delivery.mode === "pr" && delivery.pr_url ? (
+              <a
+                href={delivery.pr_url}
+                target="_blank"
+                rel="noreferrer"
+                className="badge good"
+                style={{ textDecoration: "none" }}
+              >
+                <IconCheckCircle size={12} />
+                <span>PR #{delivery.pr_number ?? "已创建"}</span>
+              </a>
+            ) : (
+              <span className="badge good">
+                <IconCheckCircle size={12} />
+                <span>已合入 {delivery.target_branch}</span>
+              </span>
+            )
+          )}
+          {repo.changed_files_count > 0 && (
+            <span className="badge">{repo.changed_files_count} 个变更文件</span>
+          )}
+          {repo.test_summary && repo.test_summary.total > 0 && (
+            <span className={`badge ${repo.test_summary.failed > 0 ? "danger" : "good"}`}>
+              测试 {repo.test_summary.passed}/{repo.test_summary.total}
+            </span>
+          )}
+          {repo.findings_summary && (
+            <button
+              type="button"
+              className={`badge ${repo.findings_summary.blocking_open > 0 ? "danger" : "good"}`}
+              style={{ cursor: "pointer", border: "none" }}
+              onClick={() => onOpenDetail(repo.repo_id, "$findings")}
+              title="点击查看代码审查详情"
+            >
+              CR {repo.findings_summary.open === 0 ? "0 阻断" : `${repo.findings_summary.open} 项未关闭`}
+            </button>
+          )}
+        </div>
+        <div className="inline-actions" style={{ gap: 6 }}>
+          {isAttention ? (
+            <button
+              type="button"
+              className="primary compact"
+              onClick={() => onOpenDetail(repo.repo_id, "$acceptance")}
+            >
+              {repo.status === "PAUSED_HITL" ? "前往审批" : "前往处理"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="secondary compact"
+              onClick={() => onOpenDetail(repo.repo_id, "$diff")}
+            >
+              查看代码变更
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost compact"
+            onClick={() => onOpenDetail(repo.repo_id, "$tests")}
+          >
+            查看测试
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Repo Acceptance Items */}
+      {localAcs.length > 0 && (
+        <div className="repo-acc-verdict-list">
+          {localAcs.map((ac) => {
+            const v = repo.verdicts.find((item) => item.ac_id === ac.id);
+            const st = v ? v.status : "Pending";
+            const vMeta = verdictMeta[st];
+            const evidenceCases = v?.evidence_case_ids ?? [];
+            return (
+              <div key={ac.id} className="repo-acc-verdict-item">
+                <div className="ac-verdict-head">
+                  <div className="inline-actions" style={{ gap: 6 }}>
+                    <code className="file-chip">{ac.id}</code>
+                    <span className="badge">{ac.required ? "必选" : "可选"}</span>
+                  </div>
+                  <span className={`badge ${vMeta.tone}`}>
+                    <span className="badge-dot" aria-hidden="true" />
+                    {vMeta.label}
+                  </span>
+                </div>
+                <p style={{ margin: "6px 0 0", fontSize: 13.5, fontWeight: 520, lineHeight: 1.5 }}>
+                  {ac.description}
+                </p>
+                {v?.rationale && (
+                  <p className="muted" style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.5 }}>
+                    {v.rationale}
+                  </p>
+                )}
+                {evidenceCases.length > 0 && (
+                  <div className="ac-evidence-chips">
+                    {evidenceCases.map((caseId) => (
+                      <button
+                        key={caseId}
+                        type="button"
+                        className="ac-evidence-chip mono"
+                        onClick={() => onOpenDetail(repo.repo_id, "$tests")}
+                        title="点击查看对应测试证据"
+                      >
+                        <IconCheck size={11} />
+                        <span>{caseId}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Delivery Action Bar & Left-Aligned Manual Commands */}
+      {branch && (
+        <div className="form-stack" style={{ gap: 8 }}>
+          {delivery && (
+            <div className="delivery-status-banner">
+              <div className="inline-actions" style={{ gap: 8 }}>
+                <IconCheckCircle size={15} />
+                {delivery.mode === "pr" ? (
+                  <span>
+                    已创建 PR {delivery.pr_number ? `#${delivery.pr_number}` : ""}（目标分支{" "}
+                    <code className="mono">{delivery.target_branch}</code>）
+                  </span>
+                ) : (
+                  <span>
+                    已通过 <strong>{delivery.mode === "squash" ? "Squash" : "Merge"}</strong> 合入{" "}
+                    <code className="mono">{delivery.target_branch}</code>
+                    {delivery.commit_sha ? ` (${delivery.commit_sha.slice(0, 8)})` : ""}
+                  </span>
+                )}
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {formatDateTime(delivery.delivered_at)}
+                </span>
+              </div>
+              {delivery.pr_url && (
+                <a
+                  href={delivery.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary compact"
+                  style={{ textDecoration: "none" }}
+                >
+                  打开 PR ↗
+                </a>
+              )}
+            </div>
+          )}
+
+          {isDone && (
+            <div className="delivery-action-bar">
+              <div className="inline-actions" style={{ gap: 8 }}>
+                <span className="muted" style={{ fontSize: 12.5 }}>
+                  交付分支
+                </span>
+                <CopyChip
+                  text={branch}
+                  display={repo.verified_commit_sha ? `${branch} (${repo.verified_commit_sha.slice(0, 8)})` : branch}
+                  label={`复制交付分支名 ${branch}`}
+                />
+              </div>
+              <div className="inline-actions" style={{ gap: 6 }}>
+                <select
+                  className="delivery-strategy-select"
+                  aria-label="合入方式"
+                  value={strategy}
+                  disabled={Boolean(busy)}
+                  onChange={(e) => setStrategy(e.target.value as "merge" | "squash")}
+                >
+                  <option value="merge">Merge 合入</option>
+                  <option value="squash">Squash 合入</option>
+                </select>
+                <button
+                  type="button"
+                  className="primary compact"
+                  disabled={Boolean(busy)}
+                  onClick={() => void handleMerge()}
+                >
+                  {busy === "merge" ? "合入中…" : `一键合入 ${baseRef}`}
+                </button>
+                <button
+                  type="button"
+                  className="secondary compact"
+                  disabled={Boolean(busy)}
+                  onClick={() => void handleCreatePr()}
+                >
+                  {busy === "pr" ? "创建 PR 中…" : "一键创建 PR"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <p className="notice danger" role="alert" style={{ margin: 0 }}>
+              {error}
+            </p>
+          )}
+
+          <details className="req-details">
+            <summary>
+              手动合入与 PR 命令 · <code className="mono">{branch}</code>
+            </summary>
+            <div className="delivery-cmds">
+              <CommandCopyBox label="本地合入命令" command={mergeCmd} />
+              <CommandCopyBox label="推送并创建 PR 命令" command={prCmd} />
+            </div>
+          </details>
+        </div>
+      )}
+    </article>
+  );
+}
+
 export function AcceptanceStageView({
   snapshot,
   plan,
@@ -493,6 +822,7 @@ export function AcceptanceStageView({
         fix_trail_count: 0,
         test_summary: null,
         findings_summary: null,
+        delivery: snapshot.requirement.deliveries?.[r.repo_id] ?? null,
       }));
   }, [overview, snapshot, plan]);
 
@@ -717,131 +1047,25 @@ export function AcceptanceStageView({
 
             <div className="repo-acc-grid">
               {writableOverviewRepos.map((repo) => {
-                const isDone = repo.status === "COMPLETED" && repo.report_valid !== false;
-                const isAttention = ["PAUSED_HITL", "ESCALATED", "FAILED", "STALE", "UNAVAILABLE"].includes(
-                  repo.status,
-                );
-                const stateTone: Tone = isDone
-                  ? "good"
-                  : repo.status === "FAILED" || repo.status === "ESCALATED" || repo.status === "UNAVAILABLE"
-                    ? "danger"
-                    : repo.status === "PAUSED_HITL" || repo.status === "STALE"
-                      ? "warning"
-                      : "active";
-                const stateLabel = isDone
-                  ? "已验收可交付"
-                  : repo.status === "PAUSED_HITL"
-                    ? "等待人工审批"
-                    : statusInfo(repo.status).label;
                 const localAcs = (plan?.acceptance ?? []).filter(
                   (ac) => ac.scope === "repository" && ac.repo_ids.includes(repo.repo_id),
                 );
-                const baseRef = repo.base_ref || "main";
-                const branch = repo.branch || "";
-                const mergeCmd = branch
-                  ? `git checkout ${baseRef} && git merge --no-ff ${branch}`
-                  : "";
-                const prCmd = branch
-                  ? `gh pr create --base ${baseRef} --head ${branch} --title "${snapshot.requirement.title.replace(/"/g, '\\"')}"`
-                  : "";
-
                 return (
-                  <article key={repo.repo_id} className={`repo-acc-card tone-${stateTone} form-stack`}>
-                    <div className="req-row-head">
-                      <div className="inline-actions" style={{ gap: 8 }}>
-                        <IconGitBranch size={15} />
-                        <strong>{repo.repo_id}</strong>
-                        <span className={`badge ${stateTone}`}>
-                          <span className="badge-dot" aria-hidden="true" />
-                          {stateLabel}
-                        </span>
-                        {repo.changed_files_count > 0 && (
-                          <span className="badge">{repo.changed_files_count} 个变更文件</span>
-                        )}
-                        {repo.test_summary && repo.test_summary.total > 0 && (
-                          <span className={`badge ${repo.test_summary.failed > 0 ? "danger" : "good"}`}>
-                            测试 {repo.test_summary.passed}/{repo.test_summary.total}
-                          </span>
-                        )}
-                      </div>
-                      <div className="inline-actions" style={{ gap: 6 }}>
-                        {isAttention ? (
-                          <button
-                            type="button"
-                            className="primary compact"
-                            onClick={() => openRepoDetail(repo.repo_id, "$acceptance")}
-                          >
-                            {repo.status === "PAUSED_HITL" ? "前往审批" : "前往处理"}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="secondary compact"
-                            onClick={() => openRepoDetail(repo.repo_id, "$diff")}
-                          >
-                            查看代码变更
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="ghost compact"
-                          onClick={() => openRepoDetail(repo.repo_id, "$tests")}
-                        >
-                          查看测试
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Inline Repo Acceptance Items (zero duplication with a separate checklist) */}
-                    {localAcs.length > 0 && (
-                      <div className="repo-acc-verdict-list">
-                        {localAcs.map((ac) => {
-                          const v = repo.verdicts.find((item) => item.ac_id === ac.id);
-                          const st = v ? v.status : "Pending";
-                          const vMeta = verdictMeta[st];
-                          return (
-                            <div key={ac.id} className="repo-acc-verdict-item">
-                              <div className="req-row-head">
-                                <div className="inline-actions" style={{ gap: 6 }}>
-                                  <code className="file-chip">{ac.id}</code>
-                                  <span style={{ fontSize: 13.5, fontWeight: 520 }}>{ac.description}</span>
-                                </div>
-                                <span className={`badge ${vMeta.tone}`}>
-                                  <span className="badge-dot" aria-hidden="true" />
-                                  {vMeta.label}
-                                </span>
-                              </div>
-                              {v?.rationale && (
-                                <p className="muted" style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.5 }}>
-                                  {v.rationale}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Collapsible Delivery Branch & Merge Commands */}
-                    {branch && (
-                      <details className="req-details" open={isDone && snapshot.status === "accepted"}>
-                        <summary>
-                          交付分支与合入命令 · <code className="mono">{branch}</code>
-                          {repo.verified_commit_sha && ` (${repo.verified_commit_sha.slice(0, 8)})`}
-                        </summary>
-                        <div className="delivery-cmds" style={{ marginTop: 8 }}>
-                          <div className="delivery-cmd-row">
-                            <span className="field-hint">本地合入命令</span>
-                            <CopyChip text={mergeCmd} display={mergeCmd} />
-                          </div>
-                          <div className="delivery-cmd-row">
-                            <span className="field-hint">创建 PR 命令</span>
-                            <CopyChip text={prCmd} display={prCmd} />
-                          </div>
-                        </div>
-                      </details>
-                    )}
-                  </article>
+                  <RepoDeliveryCard
+                    key={repo.repo_id}
+                    requirementId={id}
+                    requirementTitle={snapshot.requirement.title}
+                    repo={{
+                      ...repo,
+                      delivery: repo.delivery ?? snapshot.requirement.deliveries?.[repo.repo_id] ?? null,
+                    }}
+                    localAcs={localAcs}
+                    onOpenDetail={openRepoDetail}
+                    onDelivered={(next) => {
+                      onUpdateSnapshot(next);
+                      void loadOverview();
+                    }}
+                  />
                 );
               })}
             </div>

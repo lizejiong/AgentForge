@@ -683,4 +683,14 @@ async def test_single_repo_requirement_skips_impact_normalizes_integration_and_u
         assert delivered["status"] == "accepted", delivered
         assert delivered["integration"] == []
 
+        # One-click local squash merge into base branch records delivery state
+        merged = await api.post(
+            f"/api/requirements/{req_id}/repos/orders/merge",
+            json={"strategy": "squash"},
+        )
+        assert merged.status_code == 200, merged.text
+        delivery_rec = merged.json()["requirement"]["deliveries"]["orders"]
+        assert delivery_rec["mode"] == "squash" and delivery_rec["commit_sha"]
+        assert "def cancel_order" in (orders / "src/orders.py").read_text(encoding="utf-8")
+
 

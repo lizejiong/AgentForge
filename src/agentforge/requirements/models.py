@@ -158,6 +158,17 @@ class EvidenceRecord(IntegrationEvidence):
     attachments: list[EvidenceAttachment] = Field(default_factory=list)
 
 
+class RepositoryDelivery(BaseModel):
+    mode: Literal["merge", "squash", "pr"]
+    target_branch: str
+    source_branch: str
+    commit_sha: str = ""
+    pr_url: str = ""
+    pr_number: int | None = None
+    draft: bool = False
+    delivered_at: str
+
+
 class RequirementRecord(RequirementRequest):
     requirement_id: str
     created_at: str
@@ -170,6 +181,7 @@ class RequirementRecord(RequirementRequest):
     approved_at: str | None = None
     run_ids: dict[str, str] = Field(default_factory=dict)
     evidence: dict[str, EvidenceRecord] = Field(default_factory=dict)
+    deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
     dispatch_error: str | None = None
 
 

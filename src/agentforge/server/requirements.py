@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -26,6 +26,17 @@ class AnalyzeRequest(BaseModel):
 
 class SaveTdRequest(BaseModel):
     td_markdown: str = ""
+
+
+class MergeRepoRequest(BaseModel):
+    strategy: Literal["merge", "squash"] = "merge"
+    target_branch: str | None = None
+
+
+class CreateRepoPrRequest(BaseModel):
+    title: str | None = None
+    base_branch: str | None = None
+    draft: bool = False
 
 
 @contextmanager
@@ -280,5 +291,28 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
     async def reverify_repo(requirement_id: str, repo_id: str, sync: bool = False):
         with _errors():
             return await controller.reverify_repository(requirement_id, repo_id, background=not sync)
+
+    @router.post("/requirements/{requirement_id}/repos/{repo_id}/merge")
+    def merge_repo(requirement_id: str, repo_id: str, body: MergeRepoRequest | None = None):
+        with _errors():
+            req_body = body or MergeRepoRequest()
+            return controller.merge_repository(
+                requirement_id,
+                repo_id,
+                strategy=req_body.strategy,
+                target_branch=req_body.target_branch,
+            )
+
+    @router.post("/requirements/{requirement_id}/repos/{repo_id}/pr")
+    def create_repo_pr(requirement_id: str, repo_id: str, body: CreateRepoPrRequest | None = None):
+        with _errors():
+            req_body = body or CreateRepoPrRequest()
+            return controller.create_repository_pr(
+                requirement_id,
+                repo_id,
+                title=req_body.title,
+                base_branch=req_body.base_branch,
+                draft=req_body.draft,
+            )
 
     return router
