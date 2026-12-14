@@ -61,4 +61,4 @@ class RequirementController(
         return worker is not None and not worker.done()
 
     def _event_log(self, requirement_id: str) -> EventLog:
-        return EventLog(self.event_log_path(requirement_id))
+        return EventLog(self.event_log_path(requirement_id), run_id=requirement_id)
