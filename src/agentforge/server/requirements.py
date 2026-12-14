@@ -39,6 +39,21 @@ class CreateRepoPrRequest(BaseModel):
     draft: bool = False
 
 
+class ApproveIntegrationRequest(BaseModel):
+    note: str = ""
+
+
+class IntegrationFeedbackRequest(BaseModel):
+    description: str
+    logs: str = ""
+
+
+class DispatchIntegrationFixRequest(BaseModel):
+    repo_ids: list[str] | None = None
+    custom_instructions: dict[str, str] | None = None
+    sync: bool = False
+
+
 @contextmanager
 def _errors() -> Iterator[None]:
     try:
@@ -286,6 +301,68 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
     async def test(requirement_id: str, ac_id: str):
         with _errors():
             return await controller.test_integration(requirement_id, ac_id)
+
+    @router.post("/requirements/{requirement_id}/integration/approve")
+    def approve_integration(
+        requirement_id: str, body: ApproveIntegrationRequest | None = None
+    ):
+        with _errors():
+            return controller.approve_integration(
+                requirement_id, note=(body.note if body else "")
+            )
+
+    @router.post("/requirements/{requirement_id}/integration/feedback")
+    async def integration_feedback(requirement_id: str, request: Request):
+        with _errors():
+            description = ""
+            logs = ""
+            images: list[tuple[str, bytes]] = []
+            content_type = request.headers.get("content-type", "").lower()
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                try:
+                    description = str(form.get("description") or "")
+                    logs = str(form.get("logs") or "")
+                    for key in ("images", "files"):
+                        for item in form.getlist(key):
+                            if hasattr(item, "read"):
+                                images.append(
+                                    (
+                                        getattr(item, "filename", None) or "integration.png",
+                                        await item.read(),
+                                    )
+                                )
+                finally:
+                    await form.close()
+            else:
+                raw_body = await request.body()
+                parsed = IntegrationFeedbackRequest.model_validate_json(raw_body)
+                description = parsed.description
+                logs = parsed.logs
+            return await controller.submit_integration_feedback(
+                requirement_id, description=description, logs=logs, images=images
+            )
+
+    @router.post("/requirements/{requirement_id}/integration/feedback/{feedback_id}/fix")
+    async def dispatch_integration_fix(
+        requirement_id: str,
+        feedback_id: str,
+        body: DispatchIntegrationFixRequest | None = None,
+    ):
+        with _errors():
+            req_body = body or DispatchIntegrationFixRequest()
+            return await controller.dispatch_integration_fix(
+                requirement_id,
+                feedback_id,
+                repo_ids=req_body.repo_ids,
+                custom_instructions=req_body.custom_instructions,
+                sync=req_body.sync,
+            )
+
+    @router.post("/requirements/{requirement_id}/integration/feedback/{feedback_id}/dismiss")
+    def dismiss_integration_feedback(requirement_id: str, feedback_id: str):
+        with _errors():
+            return controller.dismiss_integration_feedback(requirement_id, feedback_id)
 
     @router.post("/requirements/{requirement_id}/repos/{repo_id}/reverify")
     async def reverify_repo(requirement_id: str, repo_id: str, sync: bool = False):

@@ -5,7 +5,6 @@ import {
   type BusinessProject,
   type CandidateRequest,
   type CandidateRole,
-  type IntegrationPreset,
   type RepoCommandReadiness,
   type Repository,
   type RequirementEntryMode,
@@ -97,7 +96,6 @@ function emptyProject(): BusinessProject {
     project_id: "",
     name: "",
     repositories: [{ repo_id: "", path: "", base_ref: "HEAD", description: "" }],
-    integration_presets: [],
   };
 }
 
@@ -132,10 +130,6 @@ function ProjectManager({
       draft: {
         ...project,
         repositories: project.repositories.map((r) => ({ ...r })),
-        integration_presets: (project.integration_presets ?? []).map((p) => ({
-          ...p,
-          repo_ids: [...p.repo_ids],
-        })),
       },
     });
   };
@@ -151,37 +145,6 @@ function ProjectManager({
         i === index ? { ...repo, [field]: value } : repo,
       ),
     }));
-  };
-
-  const updatePreset = (index: number, patch: Partial<IntegrationPreset>) => {
-    patchDraft((project) => ({
-      ...project,
-      integration_presets: (project.integration_presets ?? []).map((preset, i) =>
-        i === index ? { ...preset, ...patch } : preset,
-      ),
-    }));
-  };
-
-  const addPreset = () => {
-    patchDraft((project) => {
-      const current = project.integration_presets ?? [];
-      const taken = new Set(current.map((p) => p.id));
-      let n = current.length + 1;
-      while (taken.has(`e2e-${n}`)) n += 1;
-      return {
-        ...project,
-        integration_presets: [
-          ...current,
-          {
-            id: `e2e-${n}`,
-            name: "",
-            command: "",
-            repo_ids: project.repositories.map((r) => r.repo_id).filter(Boolean),
-            description: "",
-          },
-        ],
-      };
-    });
   };
 
   async function submit(event: FormEvent) {
@@ -252,18 +215,13 @@ function ProjectManager({
           {projects.length === 0 ? (
             <p className="empty-state">暂无已登记的项目。点击右上角「导入当前工作区」或「新建项目」开始配置。</p>
           ) : (
-            projects.map((project) => {
-              const presets = project.integration_presets ?? [];
-              return (
+            projects.map((project) => (
                 <article key={project.project_id} className="project-card">
                   <div className="project-card-head">
                     <div className="inline-actions">
                       <strong>{project.name}</strong>
                       <code className="muted">{project.project_id}</code>
                       <span className="badge active">{project.repositories.length} 个仓库</span>
-                      {presets.length > 0 && (
-                        <span className="badge">{presets.length} 个联调预设</span>
-                      )}
                     </div>
                     <div className="inline-actions">
                       <button
@@ -320,20 +278,8 @@ function ProjectManager({
                       );
                     })}
                   </div>
-
-                  {presets.length > 0 && (
-                    <div className="project-presets-bar">
-                      <span className="muted">联调预设：</span>
-                      {presets.map((preset) => (
-                        <span key={preset.id} className="spec-ref-tag" title={preset.command}>
-                          {preset.name}
-                        </span>
-                      ))}
-                    </div>
-                  )}
                 </article>
-              );
-            })
+            ))
           )}
         </div>
       </Drawer>
@@ -474,69 +420,6 @@ function ProjectManager({
           ))}
         </div>
 
-        <div className="section-heading">
-          <h3>跨仓联调命令预设（{(draft.integration_presets ?? []).length}）</h3>
-          <button type="button" className="secondary compact" onClick={addPreset}>
-            <IconPlus size={13} />
-            <span>添加联调预设</span>
-          </button>
-        </div>
-
-        {(draft.integration_presets ?? []).length > 0 && (
-          <div className="spec-rows">
-            {(draft.integration_presets ?? []).map((preset, index) => (
-              <div className="spec-edit-card" key={index}>
-                <div className="spec-card-head">
-                  <strong>联调预设 #{index + 1}</strong>
-                  <button
-                    type="button"
-                    className="danger-btn compact"
-                    onClick={() =>
-                      patchDraft((p) => ({
-                        ...p,
-                        integration_presets: (p.integration_presets ?? []).filter((_, i) => i !== index),
-                      }))
-                    }
-                  >
-                    移除
-                  </button>
-                </div>
-                <div className="req-input-grid">
-                  <label className="field-label">
-                    <span>预设标识</span>
-                    <input
-                      required
-                      pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}"
-                      className="mono"
-                      value={preset.id}
-                      onChange={(event) => updatePreset(index, { id: event.target.value })}
-                    />
-                  </label>
-                  <label className="field-label">
-                    <span>预设名称</span>
-                    <input
-                      required
-                      placeholder="例如 订单+客服退款联调"
-                      value={preset.name}
-                      onChange={(event) => updatePreset(index, { name: event.target.value })}
-                    />
-                  </label>
-                </div>
-                <label className="field-label">
-                  <span>联调执行命令</span>
-                  <input
-                    required
-                    className="mono"
-                    placeholder="例如 python -m pytest tests/e2e_refund.py"
-                    value={preset.command}
-                    onChange={(event) => updatePreset(index, { command: event.target.value })}
-                  />
-                </label>
-              </div>
-            ))}
-          </div>
-        )}
-
         {error && (
           <p className="notice danger" role="alert">
             {error}
@@ -576,7 +459,6 @@ function NewRequirementDrawer({
   const [roles, setRoles] = useState<Record<string, CandidateRole | "excluded">>({});
   const [refs, setRefs] = useState<Record<string, string>>({});
   const [targetRefs, setTargetRefs] = useState<Record<string, string>>({});
-  const [selectedPresetIds, setSelectedPresetIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
@@ -635,7 +517,6 @@ function NewRequirementDrawer({
 
   const project = projects.find((item) => item.project_id === projectId) ?? projects[0];
   const currentModeMeta = REQUIREMENT_MODES.find((m) => m.value === entryMode) ?? REQUIREMENT_MODES[0];
-  const projectPresets = project?.integration_presets ?? [];
 
   const defaultRoleForRepo = (): CandidateRole => {
     if (entryMode !== "standard") return "write";
@@ -646,12 +527,6 @@ function NewRequirementDrawer({
     const raw = roles[repoId] ?? defaultRoleForRepo();
     if (entryMode !== "standard" && raw === "suggest") return "write";
     return raw;
-  };
-
-  const togglePreset = (presetId: string) => {
-    setSelectedPresetIds((prev) =>
-      prev.includes(presetId) ? prev.filter((id) => id !== presetId) : [...prev, presetId],
-    );
   };
 
   async function importCurrentWorkspace() {
@@ -727,7 +602,6 @@ function NewRequirementDrawer({
           entry_mode: entryMode,
           candidates,
           hitl_mode: hitl,
-          integration_preset_ids: entryMode !== "standard" ? selectedPresetIds : [],
         },
         files,
       );
@@ -836,7 +710,6 @@ function NewRequirementDrawer({
                   setRoles({});
                   setRefs({});
                   setTargetRefs({});
-                  setSelectedPresetIds([]);
                 }}
               >
                 {projects.map((item) => (
@@ -945,24 +818,6 @@ function NewRequirementDrawer({
               })}
             </div>
           </div>
-
-          {entryMode !== "standard" && projectPresets.length > 0 && (
-            <div className="field-label">
-              <span>跨仓联调预设（可选，仓内验收全部通过后执行）</span>
-              <div className="preset-check-list">
-                {projectPresets.map((preset) => (
-                  <label key={preset.id} className="preset-check-pill" title={preset.command}>
-                    <input
-                      type="checkbox"
-                      checked={selectedPresetIds.includes(preset.id)}
-                      onChange={() => togglePreset(preset.id)}
-                    />
-                    <span>{preset.name}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
 
           <label className="field-label">
             <span>

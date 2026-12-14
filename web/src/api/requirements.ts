@@ -223,6 +223,59 @@ export interface IntegrationProgress {
   }) | null;
 }
 
+export interface IntegrationRepoFixPlan {
+  repo_id: string;
+  action: "fix" | "no_change";
+  summary: string;
+  instructions: string;
+}
+
+export interface IntegrationTriagePayload {
+  root_cause_summary: string;
+  classification: "single_repo" | "multi_repo" | "contract_or_spec" | "environment";
+  affected_repos: string[];
+  fix_plans: IntegrationRepoFixPlan[];
+  recommended_next_step: string;
+}
+
+export interface IntegrationFeedbackRecord {
+  feedback_id: string;
+  versions: Record<string, string>;
+  description: string;
+  logs: string;
+  attachments: EvidenceAttachment[];
+  created_at: string;
+  triage: IntegrationTriagePayload | null;
+  triaged_at: string | null;
+  triage_error: string | null;
+  status: "triaged" | "dispatched" | "resolved" | "dismissed";
+  dispatched_repos: string[];
+  dispatched_at: string | null;
+}
+
+export interface IntegrationApprovalRecord {
+  versions: Record<string, string>;
+  note: string;
+  approved_at: string;
+}
+
+export interface CrossRepoIntegrationSummary {
+  required: boolean;
+  ready: boolean;
+  status:
+    | "not_applicable"
+    | "waiting_repos"
+    | "pending"
+    | "stale"
+    | "passed"
+    | "issue_open"
+    | "fixing";
+  expected_versions: Record<string, string>;
+  repo_branches: Record<string, string>;
+  approval: IntegrationApprovalRecord | null;
+  feedbacks: IntegrationFeedbackRecord[];
+}
+
 export interface RepoAcceptanceOverview {
   repo_id: string;
   role: "write" | "reference";
@@ -301,6 +354,7 @@ export interface RequirementStatus {
   prd_markdown: string;
   repositories: RepositoryProgress[];
   integration: IntegrationProgress[];
+  cross_repo_integration?: CrossRepoIntegrationSummary;
 }
 
 const urlFor = (id: string, path = "") => `/api/requirements/${encodeURIComponent(id)}${path}`;
@@ -378,6 +432,33 @@ export const requirementsApi = {
     return post(id, "/evidence", evidence);
   },
   test: (id: string, acId: string) => post(id, `/checks/${encodeURIComponent(acId)}`),
+  approveIntegration: (id: string, note = "") =>
+    post(id, "/integration/approve", note.trim() ? { note: note.trim() } : {}),
+  submitIntegrationFeedback: (id: string, description: string, logs = "", images?: File[]) => {
+    if (images && images.length > 0) {
+      const body = new FormData();
+      body.set("description", description);
+      if (logs.trim()) body.set("logs", logs.trim());
+      images.forEach((img) => body.append("images", img));
+      return apiFetch<RequirementStatus>(urlFor(id, "/integration/feedback"), {
+        method: "POST",
+        body,
+      });
+    }
+    return post(id, "/integration/feedback", { description, logs });
+  },
+  dispatchIntegrationFix: (
+    id: string,
+    feedbackId: string,
+    payload?: { repo_ids?: string[]; custom_instructions?: Record<string, string> },
+  ) =>
+    post(
+      id,
+      `/integration/feedback/${encodeURIComponent(feedbackId)}/fix`,
+      payload ?? {},
+    ),
+  dismissIntegrationFeedback: (id: string, feedbackId: string) =>
+    post(id, `/integration/feedback/${encodeURIComponent(feedbackId)}/dismiss`),
   reverifyRepo: (id: string, repoId: string) => post(id, `/repos/${encodeURIComponent(repoId)}/reverify`),
   mergeRepo: (id: string, repoId: string, strategy: "merge" | "squash" = "merge", targetBranch?: string) =>
     post(id, `/repos/${encodeURIComponent(repoId)}/merge`, {

@@ -260,11 +260,15 @@ class RequirementAcceptanceMixin:
             repo_rows.append(row)
 
         writable = [r for r in snapshot.repositories if r.status != "reference"]
-        required_int = [
-            c
-            for c in snapshot.integration
-            if any(ac.id == c.ac_id and ac.required for ac in plan.acceptance)
-        ]
+        cross = snapshot.cross_repo_integration
+        if cross.required:
+            int_req_total = 1
+            int_req_passed = 1 if cross.status == "passed" else 0
+            int_failed = 1 if cross.status == "issue_open" else 0
+        else:
+            int_req_total = 0
+            int_req_passed = 0
+            int_failed = 0
 
         return {
             "requirement_id": requirement_id,
@@ -275,13 +279,9 @@ class RequirementAcceptanceMixin:
                 "repo_ac_total": repo_ac_total,
                 "repo_ac_verified": repo_ac_verified,
                 "repo_ac_failed": repo_ac_failed,
-                "integration_required_total": len(required_int),
-                "integration_required_passed": sum(
-                    1 for c in required_int if c.status == "passed"
-                ),
-                "integration_failed": sum(
-                    1 for c in snapshot.integration if c.status == "failed"
-                ),
+                "integration_required_total": int_req_total,
+                "integration_required_passed": int_req_passed,
+                "integration_failed": int_failed,
                 "test_total": test_total,
                 "test_passed": test_passed,
                 "test_failed": test_failed,

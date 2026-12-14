@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   requirementsApi,
   type DeliveryPlan,
-  type IntegrationPreset,
   type RepositoryProgress,
   type RequirementEntryMode,
   type RequirementLifecycleStatus,
@@ -111,7 +110,6 @@ export function RequirementWorkspace({
   openRequirement: (id: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<RequirementStatus | null>(null);
-  const [integrationPresets, setIntegrationPresets] = useState<IntegrationPreset[]>([]);
   const [draftPlan, setDraftPlan] = useState<DeliveryPlan | null>(null);
   const [dirty, setDirty] = useState(false);
   const [draftTd, setDraftTd] = useState("");
@@ -152,23 +150,6 @@ export function RequirementWorkspace({
     void refresh(abort.signal);
     return () => abort.abort();
   }, [id, refresh]);
-
-  const projectId = snapshot?.requirement.project_id;
-  useEffect(() => {
-    if (!projectId) return;
-    const abort = new AbortController();
-    requirementsApi
-      .projects(abort.signal)
-      .then((res) => {
-        if (abort.signal.aborted) return;
-        const proj = res.projects.find((p) => p.project_id === projectId);
-        setIntegrationPresets(proj?.integration_presets ?? []);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setIntegrationPresets([]);
-      });
-    return () => abort.abort();
-  }, [projectId]);
 
   const reqEvents = useRequirementEvents(id, () => {
     void refresh();
@@ -288,10 +269,7 @@ export function RequirementWorkspace({
       (ac) => ac.scope === "repository" && ac.repo_ids.includes(effectiveRepoId ?? ""),
     ) ?? [];
 
-  const requiredIntegration = integration.filter((check) =>
-    plan?.acceptance.some((ac) => ac.id === check.ac_id && ac.required),
-  );
-  const passedIntegration = requiredIntegration.filter((c) => c.status === "passed").length;
+  const cross = snapshot.cross_repo_integration;
   const verifiedRepos = writableRepos.filter((r) => r.status === "COMPLETED").length;
   const badge =
     snapshot.status === "draft" && plan
@@ -323,10 +301,11 @@ export function RequirementWorkspace({
     if (!approved) return { tone: "neutral", label: "未开始" };
     if (snapshot.status === "accepted") return { tone: "good", label: "已验收" };
     if (
+      cross?.status === "issue_open" ||
       integration.some((c) => c.status === "failed") ||
       writableRepos.some((r) => r.current_stage === "stage3" && ["ESCALATED", "FAILED"].includes(r.status))
     ) {
-      return { tone: "danger", label: "验收受阻" };
+      return { tone: "danger", label: cross?.status === "issue_open" ? "待确认修复" : "验收受阻" };
     }
     if (writableRepos.some((r) => r.status === "STALE")) {
       return { tone: "warning", label: "仓内待复验" };
@@ -382,8 +361,8 @@ export function RequirementWorkspace({
       tone: s3.tone,
       statusLabel: s3.label,
       meta:
-        requiredIntegration.length > 0
-          ? `${verifiedRepos}/${writableRepos.length} 仓 · ${passedIntegration}/${requiredIntegration.length} 联调`
+        cross?.required
+          ? `${verifiedRepos}/${writableRepos.length} 仓 · ${cross.status === "passed" ? "联调通过" : cross.status === "issue_open" ? "待修复" : "待联调"}`
           : approved
             ? `${verifiedRepos}/${writableRepos.length} 仓通过`
             : "—",
@@ -659,11 +638,19 @@ export function RequirementWorkspace({
                 </strong>
               </span>
             )}
-            {requiredIntegration.length > 0 && (
+            {cross?.required && (
               <span className="telemetry-item">
                 <span>跨仓联调</span>
                 <strong>
-                  {passedIntegration}/{requiredIntegration.length} 通过
+                  {cross.status === "passed"
+                    ? "已通过"
+                    : cross.status === "issue_open"
+                      ? "待确认修复"
+                      : cross.status === "fixing"
+                        ? "修复中"
+                        : cross.status === "stale"
+                          ? "待复测"
+                          : "待联调"}
                 </strong>
               </span>
             )}
@@ -713,7 +700,6 @@ export function RequirementWorkspace({
                 prdMarkdown={snapshot.prd_markdown}
                 tdMarkdown={tdDirty ? draftTd : (requirement.td_markdown ?? "")}
                 tdDirty={tdDirty}
-                integrationPresets={integrationPresets}
                 dirty={dirty}
                 pending={pending}
                 onChangePlan={(next) => {

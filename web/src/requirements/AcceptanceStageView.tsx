@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   requirementsApi,
   type Acceptance,
   type DeliveryPlan,
-  type IntegrationProgress,
   type RepoAcceptanceOverview,
   type RequirementAcceptanceOverview,
   type RequirementStatus,
@@ -20,22 +19,11 @@ import {
   IconListChecks,
   IconRefresh,
 } from "../components/Icons";
-import {
-  ImageAttachmentBar,
-  appendUniqueFiles,
-  extractPastedImages,
-} from "../components/ImageAttachmentBar";
 import { RequirementReviewPanel, getRequirementReviewAvailability } from "../review/RequirementReviewPanel";
 import { formatDateTime, statusInfo, Tone } from "../run/model";
+import { CrossRepoIntegrationPanel } from "./CrossRepoIntegrationPanel";
 
 type AcceptanceSubTab = "overview" | "details";
-
-const checkMeta: Record<IntegrationProgress["status"], { label: string; tone: Tone }> = {
-  pending: { label: "待联调", tone: "warning" },
-  stale: { label: "待复验", tone: "warning" },
-  passed: { label: "已通过", tone: "good" },
-  failed: { label: "失败", tone: "danger" },
-};
 
 const verdictMeta: Record<
   "Verified" | "Failed" | "Unverifiable" | "Pending",
@@ -51,7 +39,8 @@ function buildDeliveryReportMarkdown(
   snapshot: RequirementStatus,
   overview: RequirementAcceptanceOverview | null,
 ): string {
-  const { requirement, integration } = snapshot;
+  const { requirement } = snapshot;
+  const cross = snapshot.cross_repo_integration;
   const plan = requirement.plan;
   const lines: string[] = [
     `# 需求验收交付报告：${requirement.title}`,
@@ -84,322 +73,34 @@ function buildDeliveryReportMarkdown(
     }
     lines.push("");
   }
+  if (cross?.required) {
+    lines.push(
+      "## 跨仓联调验收",
+      "",
+      `- **状态**：${cross.status === "passed" ? "已通过" : cross.status}`,
+      ...(cross.approval ? [`- **确认时间**：${cross.approval.approved_at}`] : []),
+      "",
+    );
+  }
   if (plan?.acceptance.length) {
-    lines.push("## 验收标准核验清单", "");
+    lines.push("## 仓内验收标准核验清单", "");
     for (const ac of plan.acceptance) {
-      if (ac.scope === "integration") {
-        const chk = integration.find((c) => c.ac_id === ac.id);
-        const st = chk ? checkMeta[chk.status].label : "待联调";
-        lines.push(`- **${ac.id}** [跨仓联调 · ${ac.required ? "必选" : "可选"}] (${st})：${ac.description}`);
-        if (chk?.evidence?.details) {
-          lines.push(`  - 证据摘要：${chk.evidence.details.split("\n")[0].slice(0, 180)}`);
-        }
-      } else {
-        const repoVerdicts = (overview?.repositories ?? []).flatMap((r) =>
-          r.verdicts
-            .filter((v) => v.ac_id === ac.id)
-            .map((v) => `${r.repo_id}: ${verdictMeta[v.status].label}${v.rationale ? `（${v.rationale}）` : ""}`),
-        );
-        lines.push(
-          `- **${ac.id}** [仓内验收 · ${ac.repo_ids.join(", ")}]：${ac.description}`,
-        );
-        if (repoVerdicts.length) {
-          lines.push(`  - 核验结果：${repoVerdicts.join("；")}`);
-        }
+      if (ac.scope === "integration") continue;
+      const repoVerdicts = (overview?.repositories ?? []).flatMap((r) =>
+        r.verdicts
+          .filter((v) => v.ac_id === ac.id)
+          .map((v) => `${r.repo_id}: ${verdictMeta[v.status].label}${v.rationale ? `（${v.rationale}）` : ""}`),
+      );
+      lines.push(
+        `- **${ac.id}** [仓内验收 · ${ac.repo_ids.join(", ")}]：${ac.description}`,
+      );
+      if (repoVerdicts.length) {
+        lines.push(`  - 核验结果：${repoVerdicts.join("；")}`);
       }
     }
     lines.push("");
   }
   return lines.join("\n");
-}
-
-function CompactIntegrationCard({
-  ac,
-  check,
-  id,
-  onUpdate,
-}: {
-  ac: Acceptance;
-  check: IntegrationProgress;
-  id: string;
-  onUpdate: (snapshot: RequirementStatus) => void;
-}) {
-  const [expanded, setExpanded] = useState(check.status !== "passed");
-  const [evidenceOpen, setEvidenceOpen] = useState(false);
-  const [observed, setObserved] = useState<Record<string, string>>({});
-  const [result, setResult] = useState("pass");
-  const [detail, setDetail] = useState("");
-  const [images, setImages] = useState<File[]>([]);
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-  const pasteSeqRef = useRef(1);
-
-  const ready = Object.keys(check.expected_versions).length === ac.repo_ids.length;
-  const meta = checkMeta[check.status];
-
-  useEffect(() => {
-    if (check.status === "failed" || check.status === "stale") {
-      setExpanded(true);
-    }
-  }, [check.status]);
-
-  async function execute(action: () => Promise<RequirementStatus>): Promise<boolean> {
-    setPending(true);
-    setError("");
-    try {
-      onUpdate(await action());
-      return true;
-    } catch (cause) {
-      setError((cause as Error).message);
-      return false;
-    } finally {
-      setPending(false);
-    }
-  }
-
-  const openEvidenceDrawer = () => {
-    setError("");
-    setObserved((prev) =>
-      Object.keys(prev).length > 0 ? prev : { ...check.expected_versions },
-    );
-    setResult(check.evidence ? (check.evidence.passed ? "pass" : "fail") : "pass");
-    setImages([]);
-    setEvidenceOpen(true);
-  };
-
-  const handlePaste = (event: ClipboardEvent) => {
-    if (pending) return;
-    const pasted = extractPastedImages(event, () => pasteSeqRef.current++, "联调截图");
-    if (pasted.length > 0) {
-      setImages((prev) => appendUniqueFiles(prev, pasted));
-    }
-  };
-
-  const attachments = check.evidence?.attachments ?? [];
-
-  return (
-    <article className={`ac-item-card tone-${meta.tone}`}>
-      <div className="ac-item-head">
-        <div className="ac-item-title-block">
-          <div className="inline-actions" style={{ gap: 6 }}>
-            <code className="file-chip">{ac.id}</code>
-            <span className="badge active">跨仓联调</span>
-            <span className="badge">{ac.required ? "必选" : "可选"}</span>
-            {check.evidence && (
-              <span className="muted" style={{ fontSize: 12 }}>
-                {check.evidence.origin === "automatic" ? "自动执行" : "外部录入"} ·{" "}
-                {formatDateTime(check.evidence.recorded_at)}
-                {attachments.length > 0 ? ` · ${attachments.length} 张截图` : ""}
-              </span>
-            )}
-          </div>
-          <p className="ac-item-desc">{ac.description}</p>
-        </div>
-        <div className="inline-actions" style={{ flexShrink: 0 }}>
-          <span className={`badge ${meta.tone}`}>
-            <span className="badge-dot" aria-hidden="true" />
-            {meta.label}
-          </span>
-          <button
-            type="button"
-            className="ghost compact"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? "收起" : "详情"}
-          </button>
-        </div>
-      </div>
-
-      <div className="ac-compact-meta">
-        <div className="ac-version-strip">
-          {ac.repo_ids.map((repo) => {
-            const sha = check.expected_versions[repo];
-            return sha ? (
-              <CopyChip
-                key={repo}
-                text={sha}
-                display={`${repo}@${sha.slice(0, 8)}`}
-                label={`复制 ${repo} 受验提交 ${sha}`}
-              />
-            ) : (
-              <span key={repo} className="meta-tag muted">
-                {repo} · 等待仓内验收
-              </span>
-            );
-          })}
-        </div>
-        {ready && (
-          <div className="inline-actions" style={{ gap: 6 }}>
-            {ac.command && (
-              <button
-                type="button"
-                className="primary compact"
-                disabled={pending}
-                onClick={() => void execute(() => requirementsApi.test(id, ac.id))}
-              >
-                {pending ? "执行中…" : check.evidence ? "重跑联调" : "运行联调命令"}
-              </button>
-            )}
-            <button type="button" className="secondary compact" onClick={openEvidenceDrawer}>
-              {check.evidence ? "更新联调证据" : "录入外部联调证据"}
-            </button>
-          </div>
-        )}
-      </div>
-
-      {expanded && (
-        <div className="ac-item-body form-stack">
-          {ac.command && (
-            <div className="integration-cmd-box">
-              <span className="field-hint">已批准的联调命令</span>
-              <pre className="req-source mono">{ac.command}</pre>
-            </div>
-          )}
-
-          {check.evidence ? (
-            <div className="form-stack">
-              {check.status === "stale" && (
-                <p className="notice warning" style={{ margin: 0 }}>
-                  受验提交组合已变更，当前证据已过期，请重新联调或录入新证据。
-                </p>
-              )}
-              <pre className="req-source">{check.evidence.details}</pre>
-              {attachments.length > 0 && (
-                <div className="image-thumb-grid">
-                  {attachments.map((att) => {
-                    const srcUrl = requirementsApi.evidenceAttachmentRawUrl(id, att.attachment_id);
-                    return (
-                      <a
-                        key={att.attachment_id}
-                        href={srcUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="image-thumb-card"
-                      >
-                        <img src={srcUrl} alt={att.name} loading="lazy" />
-                        <span className="image-thumb-caption">{att.name}</span>
-                      </a>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ) : (
-            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-              暂无联调证据。{ready ? "可运行联调命令或录入外部实测证据与截图。" : "请等待相关仓库完成仓内验收。"}
-            </p>
-          )}
-        </div>
-      )}
-
-      {error && !evidenceOpen && (
-        <p className="notice danger" role="alert">
-          {error}
-        </p>
-      )}
-
-      <Drawer
-        open={evidenceOpen}
-        size="md"
-        title={`录入外部联调证据 · ${ac.id}`}
-        subtitle={ac.description}
-        footer={
-          <>
-            <button
-              type="button"
-              className="secondary compact"
-              onClick={() => setObserved({ ...check.expected_versions })}
-            >
-              填入当前受验提交
-            </button>
-            <div className="inline-actions">
-              <button type="button" className="secondary" onClick={() => setEvidenceOpen(false)}>
-                取消
-              </button>
-              <button type="submit" form={`evidence-form-${ac.id}`} className="primary" disabled={pending}>
-                {pending ? "正在保存…" : "保存联调证据"}
-              </button>
-            </div>
-          </>
-        }
-        onClose={() => setEvidenceOpen(false)}
-      >
-        {error && (
-          <p className="notice danger" role="alert">
-            {error}
-          </p>
-        )}
-        <form
-          id={`evidence-form-${ac.id}`}
-          className="form-stack"
-          onPaste={handlePaste}
-          onSubmit={async (event: FormEvent) => {
-            event.preventDefault();
-            const versions = Object.fromEntries(
-              ac.repo_ids.map((repo) => [repo, (observed[repo] ?? "").trim()]),
-            );
-            const ok = await execute(() =>
-              requirementsApi.evidence(
-                id,
-                {
-                  ac_id: ac.id,
-                  versions,
-                  passed: result === "pass",
-                  details: detail,
-                },
-                images,
-              ),
-            );
-            if (ok) {
-              setEvidenceOpen(false);
-              setDetail("");
-              setImages([]);
-            }
-          }}
-        >
-          <p className="field-hint">
-            请确认外部联调环境实际运行的各仓库提交版本，与当前受验提交一致才能生效。支持直接 Ctrl+V 粘贴验收截图。
-          </p>
-          {ac.repo_ids.map((repo) => (
-            <label key={repo} className="field-label">
-              <span>{repo} 的实际运行提交</span>
-              <input
-                required
-                className="mono"
-                value={observed[repo] ?? ""}
-                onChange={(event) => setObserved({ ...observed, [repo]: event.target.value })}
-              />
-            </label>
-          ))}
-          <label className="field-label">
-            <span>实测结果</span>
-            <select required value={result} onChange={(event) => setResult(event.target.value)}>
-              <option value="pass">通过</option>
-              <option value="fail">失败</option>
-            </select>
-          </label>
-          <label className="field-label">
-            <span>测试记录或证据摘要</span>
-            <textarea
-              required
-              rows={5}
-              value={detail}
-              onChange={(event) => setDetail(event.target.value)}
-              placeholder="填写实测步骤、页面状态、接口返回摘要或日志…"
-            />
-          </label>
-          <ImageAttachmentBar
-            images={images}
-            disabled={pending}
-            label="附带实测截图（支持 Ctrl+V 粘贴）"
-            onAdd={(incoming) => setImages((prev) => appendUniqueFiles(prev, incoming))}
-            onRemove={(idx) => setImages((prev) => prev.filter((_, i) => i !== idx))}
-          />
-        </form>
-      </Drawer>
-    </article>
-  );
 }
 
 function CommandCopyBox({ label, command }: { label: string; command: string }) {
@@ -771,26 +472,11 @@ export function AcceptanceStageView({
     const abort = new AbortController();
     void loadOverview(abort.signal);
     return () => abort.abort();
-  }, [loadOverview, snapshot.status, snapshot.repositories, snapshot.integration]);
+  }, [loadOverview, snapshot.status, snapshot.repositories, snapshot.cross_repo_integration]);
 
   const summary = overview?.summary;
   const reviewAvail = getRequirementReviewAvailability(snapshot);
-
-  const acById = useMemo(
-    () => new Map((plan?.acceptance ?? []).map((ac) => [ac.id, ac])),
-    [plan?.acceptance],
-  );
-
-  const integrationAcs = useMemo(
-    () =>
-      snapshot.integration
-        .map((check) => {
-          const ac = acById.get(check.ac_id);
-          return ac ? { ac, check } : null;
-        })
-        .filter((x): x is { ac: Acceptance; check: IntegrationProgress } => Boolean(x)),
-    [snapshot.integration, acById],
-  );
+  const cross = snapshot.cross_repo_integration;
 
   const writableOverviewRepos: RepoAcceptanceOverview[] = useMemo(() => {
     if (overview?.repositories.length) {
@@ -836,7 +522,10 @@ export function AcceptanceStageView({
     if (snapshot.status === "blocked") {
       return {
         tone: "danger" as Tone,
-        title: "存在验收未通过或阻断项，请优先处理下方标红仓库",
+        title:
+          cross?.status === "issue_open"
+            ? "跨仓联调已生成根因诊断，请确认修复方案并派发，或忽略后直接通过"
+            : "存在验收未通过或阻断项，请优先处理下方标红仓库",
       };
     }
     if (snapshot.status === "waiting") {
@@ -848,7 +537,10 @@ export function AcceptanceStageView({
     if (snapshot.status === "integration" || snapshot.status === "retest") {
       return {
         tone: "warning" as Tone,
-        title: "仓内验收已全部通过，请完成下方跨仓联调验证或录入实测截图",
+        title:
+          snapshot.status === "retest"
+            ? "相关仓库已产出新版本，请复测跨仓联调后点击「联调通过」或继续反馈问题"
+            : "仓内验收已全部通过，请在本地或 E2E 环境联调后点击「联调通过」或「反馈联调问题」",
       };
     }
     return {
@@ -951,12 +643,26 @@ export function AcceptanceStageView({
           <div className="acc-kpi-tile">
             <span className="muted">跨仓联调</span>
             <strong>
-              {integrationAcs.length > 0
-                ? `${summary?.integration_required_passed ?? integrationAcs.filter((x) => x.ac.required && x.check.status === "passed").length}/${summary?.integration_required_total ?? integrationAcs.filter((x) => x.ac.required).length} 必选`
+              {cross?.required
+                ? cross.status === "passed"
+                  ? "已通过"
+                  : cross.status === "issue_open"
+                    ? "待确认修复"
+                    : cross.status === "fixing"
+                      ? "修复中"
+                      : cross.status === "stale"
+                        ? "待复测"
+                        : cross.ready
+                          ? "待联调"
+                          : "等待各仓"
                 : "无需跨仓联调"}
             </strong>
             <small className="muted">
-              {integrationAcs.length > 0 ? `共 ${integrationAcs.length} 项联调标准` : "单仓交付"}
+              {cross?.required
+                ? cross.feedbacks.length > 0
+                  ? `累计 ${cross.feedbacks.length} 条联调反馈`
+                  : `${Object.keys(cross.expected_versions).length}/${plan?.repositories.length ?? 0} 仓就绪`
+                : "单仓交付"}
             </small>
           </div>
           <div className="acc-kpi-tile">
@@ -1015,30 +721,10 @@ export function AcceptanceStageView({
         </div>
       </section>
 
-      {/* Tab 1: Unified Acceptance & Delivery (Integration ACs + Per-Repo Acceptance & Merge Cards) */}
+      {/* Tab 1: Unified Acceptance & Delivery (Cross-Repo Integration + Per-Repo Acceptance & Merge Cards) */}
       {subTab === "overview" && (
         <div className="form-stack">
-          {integrationAcs.length > 0 && (
-            <section className="panel form-stack" aria-label="跨仓联调验收">
-              <div className="section-heading">
-                <div className="inline-actions">
-                  <h3>跨仓联调验收</h3>
-                  <span className="badge">
-                    {integrationAcs.filter((x) => x.check.status === "passed").length}/{integrationAcs.length} 通过
-                  </span>
-                </div>
-              </div>
-              {integrationAcs.map(({ ac, check }) => (
-                <CompactIntegrationCard
-                  key={check.ac_id}
-                  id={id}
-                  ac={ac}
-                  check={check}
-                  onUpdate={onUpdateSnapshot}
-                />
-              ))}
-            </section>
-          )}
+          <CrossRepoIntegrationPanel snapshot={snapshot} onUpdate={onUpdateSnapshot} />
 
           <section className="panel form-stack" aria-label="各仓库验收与交付">
             <div className="section-heading">

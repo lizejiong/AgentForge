@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agentforge.control.resolver import make_project_id
 from agentforge.requirements.models import (
+    CrossRepoIntegrationSummary,
     DeliveryPlan,
     IntegrationProgress,
     Repository,
@@ -140,6 +141,53 @@ class RequirementStatusMixin:
         required = {ac.id for ac in record.plan.acceptance if ac.required}
         repo_states = {repo.status for repo in repos if repo.status != "reference"}
         check_states = {check.status for check in integration if check.ac_id in required}
+        multi_repo = len(record.plan.repositories) > 1
+        all_repo_ids = [r.repo_id for r in record.plan.repositories]
+        expected_versions = {rid: versions[rid] for rid in all_repo_ids if rid in versions}
+        repo_branches = {
+            r.repo_id: r.branch for r in repos if r.branch
+        }
+        review_state = record.integration_review
+        all_repos_verified = multi_repo and len(expected_versions) == len(all_repo_ids) and repo_states == {"COMPLETED"}
+        legacy_all_passed = bool(check_states) and check_states == {"passed"}
+        open_feedback = next(
+            (fb for fb in review_state.feedbacks if fb.status == "triaged"),
+            None,
+        )
+        dispatched_feedback = next(
+            (fb for fb in review_state.feedbacks if fb.status == "dispatched"),
+            None,
+        )
+        if not multi_repo:
+            cross_status = "not_applicable"
+        elif not all_repos_verified:
+            cross_status = "fixing" if dispatched_feedback is not None else "waiting_repos"
+        elif review_state.approval is not None:
+            if review_state.approval.versions == expected_versions:
+                cross_status = "passed"
+            else:
+                cross_status = "stale"
+        elif open_feedback is not None and open_feedback.versions == expected_versions:
+            cross_status = "issue_open"
+        elif legacy_all_passed and not review_state.feedbacks:
+            cross_status = "passed"
+        elif dispatched_feedback is not None:
+            cross_status = "stale"
+        elif "stale" in check_states:
+            cross_status = "stale"
+        else:
+            cross_status = "pending"
+
+        cross_repo_integration = CrossRepoIntegrationSummary(
+            required=multi_repo,
+            ready=all_repos_verified,
+            status=cross_status,
+            expected_versions=expected_versions,
+            repo_branches=repo_branches,
+            approval=review_state.approval,
+            feedbacks=list(review_state.feedbacks),
+        )
+
         if (
             record.dispatch_error
             or repo_states
@@ -152,6 +200,7 @@ class RequirementStatusMixin:
                 "UNAVAILABLE",
             }
             or "failed" in check_states
+            or cross_status == "issue_open"
         ):
             state = "blocked"
         elif "PAUSED_HITL" in repo_states:
@@ -160,9 +209,9 @@ class RequirementStatusMixin:
             state = "ready"
         elif repo_states != {"COMPLETED"}:
             state = "running"
-        elif "stale" in check_states:
+        elif cross_status == "stale" or "stale" in check_states:
             state = "retest"
-        elif check_states - {"passed"}:
+        elif cross_status == "pending" or (check_states - {"passed"}):
             state = "integration"
         else:
             state = "accepted"
@@ -172,6 +221,7 @@ class RequirementStatusMixin:
             prd_markdown=prd_markdown,
             repositories=repos,
             integration=integration,
+            cross_repo_integration=cross_repo_integration,
         )
 
     def list_summaries(self) -> list[RequirementSummary]:
@@ -236,7 +286,10 @@ class RequirementStatusMixin:
                 s3_state = "COMPLETED"
             elif snap.status in ("integration", "retest"):
                 s3_state = "PAUSED_HITL"
-            elif any(c.status == "failed" for c in snap.integration):
+            elif (
+                any(c.status == "failed" for c in snap.integration)
+                or snap.cross_repo_integration.status == "issue_open"
+            ):
                 s3_state = "FAILED"
             s1_state = "COMPLETED" if record.entry_mode == "standard" else "SKIPPED"
             stage_states = {"stage1": s1_state, "stage2": s2_state, "stage3": s3_state}
@@ -253,8 +306,6 @@ class RequirementStatusMixin:
                 None,
             )
             failed_checks = [c for c in snap.integration if c.status == "failed"]
-            stale_checks = [c for c in snap.integration if c.status == "stale"]
-            pending_checks = [c for c in snap.integration if c.status == "pending"]
 
             if record.dispatch_error:
                 next_action = "调度出错待处理"
@@ -262,8 +313,12 @@ class RequirementStatusMixin:
                 next_action = f"{blocked_repo.repo_id} 需要处理"
             elif stale_repo:
                 next_action = f"{stale_repo.repo_id} 报告过期待复验"
-            elif failed_checks:
-                next_action = f"{len(failed_checks)} 项跨仓联调失败"
+            elif failed_checks or snap.cross_repo_integration.status == "issue_open":
+                next_action = (
+                    "跨仓联调待确认修复"
+                    if snap.cross_repo_integration.status == "issue_open"
+                    else f"{len(failed_checks)} 项跨仓联调失败"
+                )
             elif paused_repo:
                 next_action = f"{paused_repo.repo_id} 待人工审批"
             elif snap.status == "ready":
@@ -272,9 +327,9 @@ class RequirementStatusMixin:
                 running_repos = [r.repo_id for r in writable if r.status in ("RUNNING", "MERGING", "INIT")]
                 next_action = f"{', '.join(running_repos[:2])} 执行中" if running_repos else "各仓执行中"
             elif snap.status == "retest":
-                next_action = f"{len(stale_checks)} 项跨仓联调待复验"
+                next_action = "跨仓联调待复验"
             elif snap.status == "integration":
-                next_action = f"{len(pending_checks)} 项跨仓联调待验证"
+                next_action = "待跨仓联调验收"
             else:
                 next_action = "已完成验收"
 

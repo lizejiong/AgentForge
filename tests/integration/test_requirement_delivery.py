@@ -694,3 +694,171 @@ async def test_single_repo_requirement_skips_impact_normalizes_integration_and_u
         assert "def cancel_order" in (orders / "src/orders.py").read_text(encoding="utf-8")
 
 
+async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: Path) -> None:
+    """Multi-repo requirements use unified cross-repo integration signoff + AI triage -> targeted fix -> approve."""
+    web_repo = init_sample_git_repo(tmp_path / "web")
+    api_repo = init_sample_git_repo(tmp_path / "api")
+
+    plan_calls = 0
+
+    def reply(d) -> MockResponse:
+        nonlocal plan_calls
+        if d.step_key.startswith("R-IntegrationTriage:"):
+            assert d.mode == "read_only"
+            assert (d.workspace_path / "repos" / "web" / "src" / "orders.py").is_file()
+            assert (d.workspace_path / "repos" / "api" / "src" / "orders.py").is_file()
+            assert len(d.image_paths) == 1
+            return MockResponse(
+                structured_output={
+                    "root_cause_summary": "api 返回字段名为 totalCount，但 web 仍读取 total，导致联调展示为 0。",
+                    "classification": "single_repo",
+                    "affected_repos": ["web", "api"],
+                    "fix_plans": [
+                        {
+                            "repo_id": "web",
+                            "action": "fix",
+                            "summary": "改用 totalCount 字段并补齐单测",
+                            "instructions": "修改 src/orders.py 读取 totalCount 并更新测试。",
+                        },
+                        {
+                            "repo_id": "api",
+                            "action": "fix",
+                            "summary": "只读参考仓不应被自动派发",
+                            "instructions": "should be sanitized to no_change",
+                        },
+                    ],
+                    "recommended_next_step": "仅修复 web 仓库的字段映射并重测。",
+                }
+            )
+        if d.step_key == "S2-Plan":
+            plan_calls += 1
+            task_id = f"TASK-00{plan_calls}"
+            return plan_response(
+                planned_task(task_id, "src/orders.py", ac_refs=("AC-1",)),
+                ac_ids=("AC-1",),
+            )
+        if d.step_key == "S2-Task:TASK-001":
+            original = (d.workspace_path / "src/orders.py").read_text(encoding="utf-8")
+            return MockResponse(
+                files_to_write={
+                    "src/orders.py": original + "\ndef render_count(payload):\n    return payload.get('total', 0)\n"
+                }
+            )
+        if d.step_key == "S2-Task:TASK-002":
+            original = (d.workspace_path / "src/orders.py").read_text(encoding="utf-8")
+            return MockResponse(
+                files_to_write={
+                    "src/orders.py": original.replace(
+                        "return payload.get('total', 0)",
+                        "return payload.get('totalCount', payload.get('total', 0))",
+                    )
+                }
+            )
+        if d.step_key == "S3-CR":
+            return clean_review()
+        if d.step_key.startswith("S3-TestGen"):
+            return MockResponse(
+                files_to_write={
+                    "tests/test_view.py": (
+                        "from src.orders import render_count\n\n"
+                        "def test_total_count():\n    assert render_count({'totalCount': 2}) == 2 or render_count({'total': 2}) == 2\n"
+                    )
+                }
+            )
+        if d.step_key == "S3-Audit":
+            return MockResponse(
+                structured_output={
+                    "summary": "Verified",
+                    "verdicts": [
+                        {"ac_id": "AC-1", "status": "Verified", "evidence_case_ids": ["test_total_count"]},
+                    ],
+                }
+            )
+        raise AssertionError(f"Unexpected step {d.step_key}")
+
+    app = create_app(
+        mock_workflow(web_repo, reply),
+        session_token="int-tok",
+        requirement_store=RequirementStore(tmp_path / "hub"),
+    )
+    async with api_client(app, "int-tok") as api:
+        await _register_project(api, "equip", {"web": web_repo, "api": api_repo})
+        created = await api.post(
+            "/api/requirements?auto_start=false",
+            data={
+                "spec": json.dumps(
+                    {
+                        "project_id": "equip",
+                        "title": "前端展示总数并对接只读后端",
+                        "description": "读取接口总数展示",
+                        "entry_mode": "lite",
+                        "hitl_mode": "auto",
+                        "candidates": [
+                            {"repo_id": "web", "role": "write"},
+                            {"repo_id": "api", "role": "reference"},
+                        ],
+                    }
+                )
+            },
+        )
+        assert created.status_code == 200, created.text
+        req_id = created.json()["requirement"]["requirement_id"]
+
+        # 1. Run child repos -> reaches cross-repo integration pending state (no preset/AC needed!)
+        ran = (await api.post(f"/api/requirements/{req_id}/run?sync=true")).json()
+        assert ran["status"] == "integration", ran
+        cross = ran["cross_repo_integration"]
+        assert cross["required"] is True
+        assert cross["ready"] is True
+        assert cross["status"] == "pending"
+        first_web_sha = cross["expected_versions"]["web"]
+        assert first_web_sha and cross["expected_versions"]["api"]
+
+        # 2. User submits integration feedback with screenshot -> AI cross-repo triage runs
+        fb_resp = await api.post(
+            f"/api/requirements/{req_id}/integration/feedback",
+            data={
+                "description": "联调页面显示共 0 台，F12 看到后端返回 totalCount=2",
+                "logs": '{"totalCount": 2, "items": ["A", "B"]}',
+            },
+            files=[("images", ("bug.png", _PNG_1X1, "image/png"))],
+        )
+        assert fb_resp.status_code == 200, fb_resp.text
+        triaged = fb_resp.json()
+        assert triaged["status"] == "blocked", triaged
+        assert triaged["cross_repo_integration"]["status"] == "issue_open"
+        fb = triaged["cross_repo_integration"]["feedbacks"][0]
+        assert fb["triage"]["classification"] == "single_repo"
+        # Reference repo `api` must be sanitized to no_change
+        plan_by_repo = {fp["repo_id"]: fp for fp in fb["triage"]["fix_plans"]}
+        assert plan_by_repo["web"]["action"] == "fix"
+        assert plan_by_repo["api"]["action"] == "no_change"
+        att_id = fb["attachments"][0]["attachment_id"]
+        raw_img = await api.get(f"/api/requirements/{req_id}/evidence-attachments/{att_id}/raw")
+        assert raw_img.status_code == 200 and raw_img.content == _PNG_1X1
+
+        # 3. User confirms & dispatches fix -> web re-runs Stage 2 + Stage 3 -> status becomes retest
+        fixed_resp = await api.post(
+            f"/api/requirements/{req_id}/integration/feedback/{fb['feedback_id']}/fix",
+            json={"sync": True},
+        )
+        assert fixed_resp.status_code == 200, fixed_resp.text
+        fixed = fixed_resp.json()
+        assert fixed["status"] == "retest", fixed
+        assert fixed["cross_repo_integration"]["status"] == "stale"
+        second_web_sha = fixed["cross_repo_integration"]["expected_versions"]["web"]
+        assert second_web_sha and second_web_sha != first_web_sha
+
+        # 4. User re-tests and clicks one-click approve -> accepted!
+        approved_resp = await api.post(
+            f"/api/requirements/{req_id}/integration/approve",
+            json={"note": "本地实测已显示共 2 台器材"},
+        )
+        assert approved_resp.status_code == 200, approved_resp.text
+        final = approved_resp.json()
+        assert final["status"] == "accepted", final
+        assert final["cross_repo_integration"]["status"] == "passed"
+        assert final["cross_repo_integration"]["feedbacks"][0]["status"] == "resolved"
+
+
+

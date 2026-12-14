@@ -158,6 +158,67 @@ class EvidenceRecord(IntegrationEvidence):
     attachments: list[EvidenceAttachment] = Field(default_factory=list)
 
 
+class IntegrationRepoFixPlan(BaseModel):
+    repo_id: Identifier
+    action: Literal["fix", "no_change"] = "fix"
+    summary: Text
+    instructions: str = ""
+
+
+class IntegrationTriagePayload(BaseModel):
+    """Structured cross-repo root-cause diagnosis produced from user integration feedback."""
+
+    root_cause_summary: Text
+    classification: Literal["single_repo", "multi_repo", "contract_or_spec", "environment"]
+    affected_repos: list[Identifier] = Field(default_factory=list)
+    fix_plans: list[IntegrationRepoFixPlan] = Field(default_factory=list)
+    recommended_next_step: Text
+
+
+class IntegrationFeedbackRecord(BaseModel):
+    feedback_id: str
+    versions: dict[str, str] = Field(default_factory=dict)
+    description: Text
+    logs: str = ""
+    attachments: list[EvidenceAttachment] = Field(default_factory=list)
+    created_at: str
+    triage: IntegrationTriagePayload | None = None
+    triaged_at: str | None = None
+    triage_error: str | None = None
+    status: Literal["triaged", "dispatched", "resolved", "dismissed"] = "triaged"
+    dispatched_repos: list[str] = Field(default_factory=list)
+    dispatched_at: str | None = None
+
+
+class IntegrationApprovalRecord(BaseModel):
+    versions: dict[str, str] = Field(default_factory=dict)
+    note: str = ""
+    approved_at: str
+
+
+class IntegrationReviewState(BaseModel):
+    approval: IntegrationApprovalRecord | None = None
+    feedbacks: list[IntegrationFeedbackRecord] = Field(default_factory=list)
+
+
+class CrossRepoIntegrationSummary(BaseModel):
+    required: bool = False
+    ready: bool = False
+    status: Literal[
+        "not_applicable",
+        "waiting_repos",
+        "pending",
+        "stale",
+        "passed",
+        "issue_open",
+        "fixing",
+    ] = "not_applicable"
+    expected_versions: dict[str, str] = Field(default_factory=dict)
+    repo_branches: dict[str, str] = Field(default_factory=dict)
+    approval: IntegrationApprovalRecord | None = None
+    feedbacks: list[IntegrationFeedbackRecord] = Field(default_factory=list)
+
+
 class RepositoryDelivery(BaseModel):
     mode: Literal["merge", "squash", "pr"]
     target_branch: str
@@ -181,6 +242,7 @@ class RequirementRecord(RequirementRequest):
     approved_at: str | None = None
     run_ids: dict[str, str] = Field(default_factory=dict)
     evidence: dict[str, EvidenceRecord] = Field(default_factory=dict)
+    integration_review: IntegrationReviewState = Field(default_factory=IntegrationReviewState)
     deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
     dispatch_error: str | None = None
 
@@ -215,6 +277,9 @@ class RequirementStatus(BaseModel):
     prd_markdown: str = ""
     repositories: list[RepositoryProgress]
     integration: list[IntegrationProgress]
+    cross_repo_integration: CrossRepoIntegrationSummary = Field(
+        default_factory=CrossRepoIntegrationSummary
+    )
 
 
 class RequirementSummary(BaseModel):

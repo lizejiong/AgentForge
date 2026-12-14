@@ -2,7 +2,6 @@ import { useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "
 import {
   requirementsApi,
   type DeliveryPlan,
-  type IntegrationPreset,
   type RequirementRecord,
 } from "../api/requirements";
 import {
@@ -27,7 +26,6 @@ interface Props {
   prdMarkdown: string;
   tdMarkdown: string;
   tdDirty: boolean;
-  integrationPresets?: IntegrationPreset[];
   dirty: boolean;
   pending: string;
   onChangePlan: (next: DeliveryPlan) => void;
@@ -196,7 +194,6 @@ export function PlanSpecSection({
   prdMarkdown,
   tdMarkdown,
   tdDirty,
-  integrationPresets = [],
   dirty,
   pending,
   onChangePlan,
@@ -254,16 +251,6 @@ export function PlanSpecSection({
     [plan],
   );
 
-  const integrationAcs = useMemo(
-    () =>
-      plan
-        ? plan.acceptance
-            .map((ac, idx) => ({ ac, idx }))
-            .filter(({ ac }) => ac.scope === "integration")
-        : [],
-    [plan],
-  );
-
   const writableCount = plan ? plan.repositories.filter((r) => r.role === "write").length : 0;
 
   const updateClarification = (idx: number, decision: string) => {
@@ -281,14 +268,6 @@ export function PlanSpecSection({
       clarifications: plan.clarifications.map((c) =>
         !c.decision.trim() && c.recommended.trim() ? { ...c, decision: c.recommended.trim() } : c,
       ),
-    });
-  };
-
-  const updateIntegrationCommand = (idx: number, command: string) => {
-    if (!plan) return;
-    onChangePlan({
-      ...plan,
-      acceptance: plan.acceptance.map((ac, i) => (i === idx ? { ...ac, command } : ac)),
     });
   };
 
@@ -597,49 +576,7 @@ export function PlanSpecSection({
           </div>
         )}
 
-        {/* 3. Integration command binding (only when editable and integration ACs exist) */}
-        {editable && integrationAcs.length > 0 && (
-          <div className="spec-gate-clarify-list">
-            <div className="section-heading">
-              <h3>跨仓联调命令配置（可选；留空则由外部环境回填实测证据）</h3>
-            </div>
-            {integrationAcs.map(({ ac, idx }) => (
-              <div key={ac.id} className="integration-cmd-box form-stack" style={{ gap: 8 }}>
-                <div className="inline-actions" style={{ gap: 8 }}>
-                  <code className="mono">{ac.id}</code>
-                  <strong>{ac.description}</strong>
-                  <span className="muted" style={{ fontSize: 12 }}>
-                    ({ac.repo_ids.join(" + ")})
-                  </span>
-                </div>
-                {integrationPresets.length > 0 && (
-                  <div className="chip-selector">
-                    {integrationPresets.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        className="mini-chip"
-                        aria-pressed={ac.command === preset.command}
-                        onClick={() => updateIntegrationCommand(idx, preset.command)}
-                        title={preset.command}
-                      >
-                        {preset.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <input
-                  className="mono"
-                  placeholder="例如 pytest tests/e2e_refund.py（留空则支持外部录入证据）"
-                  value={ac.command}
-                  onChange={(event) => updateIntegrationCommand(idx, event.target.value)}
-                />
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* 4. Conversational PRD Revision Bar */}
+        {/* 3. Conversational PRD Revision Bar */}
         {editable && (
           <form
             className="form-stack"

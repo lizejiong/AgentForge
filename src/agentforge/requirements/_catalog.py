@@ -130,7 +130,6 @@ class RequirementCatalogMixin:
             for c in candidates
         ]
         writable = [r.repo_id for r in planned_repos if r.role == "write"]
-        selected_ids = {r.repo_id for r in planned_repos}
         acceptance: list[AcceptanceItem] = [
             AcceptanceItem(
                 id=f"AC-{index}",
@@ -146,27 +145,6 @@ class RequirementCatalogMixin:
             )
             for index, repo_id in enumerate(writable, start=1)
         ]
-        presets_by_id = {p.id: p for p in project.integration_presets}
-        int_index = 1
-        for preset_id in request.integration_preset_ids:
-            preset = presets_by_id.get(preset_id)
-            if preset is None:
-                continue
-            preset_repos = [rid for rid in (preset.repo_ids or writable) if rid in selected_ids]
-            if not preset_repos or not (set(preset_repos) & set(writable)):
-                continue
-            acceptance.append(
-                AcceptanceItem(
-                    id=f"AC-INT-{int_index}",
-                    description=preset.name,
-                    req_ids=["REQ-1"],
-                    repo_ids=preset_repos,
-                    scope="integration",
-                    required=True,
-                    command=preset.command,
-                )
-            )
-            int_index += 1
         return DeliveryPlan(
             goal=request.title,
             repositories=planned_repos,
@@ -318,13 +296,21 @@ class RequirementCatalogMixin:
         self, requirement_id: str, attachment_id: str
     ) -> tuple[bytes, str, str]:
         record = self.store.get(requirement_id)
-        for ev in record.evidence.values():
-            for att in ev.attachments:
-                if att.attachment_id == attachment_id:
-                    raw_path = self.store.root / "sources" / att.sha256
-                    if not raw_path.is_file():
-                        raise KeyError(f"Raw attachment file missing: {attachment_id}")
-                    return raw_path.read_bytes(), att.media_type, att.name
+        all_attachments = [
+            att
+            for ev in record.evidence.values()
+            for att in ev.attachments
+        ] + [
+            att
+            for fb in record.integration_review.feedbacks
+            for att in fb.attachments
+        ]
+        for att in all_attachments:
+            if att.attachment_id == attachment_id:
+                raw_path = self.store.root / "sources" / att.sha256
+                if not raw_path.is_file():
+                    raise KeyError(f"Raw attachment file missing: {attachment_id}")
+                return raw_path.read_bytes(), att.media_type, att.name
         raise KeyError(f"Evidence attachment not found: {attachment_id}")
 
     def _export_requirement_images(self, record: RequirementRecord) -> list[Path]:
