@@ -356,8 +356,10 @@ async def test_requirement_unified_entry_modes_lite_and_verify(tmp_path: Path) -
             req = created.json()["requirement"]
             assert req["approved_at"] is not None
             delivery = (await api.post(f"/api/requirements/{req['requirement_id']}/run?sync=true")).json()
-            assert delivery["status"] == "accepted", delivery
-            return delivery["requirement"]
+            assert delivery["status"] == "integration", delivery
+            approved = (await api.post(f"/api/requirements/{req['requirement_id']}/integration/approve")).json()
+            assert approved["status"] == "accepted", approved
+            return approved["requirement"]
 
         verified = await run_mode(
             "verify",
@@ -730,6 +732,8 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
                     "recommended_next_step": "仅修复 web 仓库的字段映射并重测。",
                 }
             )
+        if d.step_key == "S2-LiteClarify":
+            return MockResponse(text_output="```markdown\n# Context\nSimple repo\n```\n```yaml\nquestions: []\n```")
         if d.step_key == "S2-Plan":
             plan_calls += 1
             task_id = f"TASK-00{plan_calls}"
