@@ -3,64 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-import mimetypes
-import shutil
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from agentforge.e2e.models import (
-    E2eCounts,
-    E2eRunSummary,
-)
+from agentforge.e2e._runner_env import _collect_secret_values
+from agentforge.e2e.config import resolve_e2e_execution_env
+from agentforge.e2e.models import E2eCounts, E2eRunSummary
 from agentforge.e2e.runner import E2eRunConfig, cleanup_e2e_artifacts, redact_secrets
+from agentforge.e2e.snapshot import snapshots_match
 from agentforge.kernel.store import new_id
+from agentforge.requirements._e2e_artifacts import (
+    create_e2e_worktree as _create_e2e_worktree,
+)
+from agentforge.requirements._e2e_artifacts import (
+    list_artifacts_in_dir,
+    resolve_artifact_in_dir,
+)
+from agentforge.requirements._e2e_artifacts import (
+    remove_e2e_worktree as _remove_e2e_worktree,
+)
 from agentforge.requirements.models import RequirementStatus
 from agentforge.requirements.sources import IMAGE_MEDIA_TYPES
-
-_FORBIDDEN_ARTIFACT_NAMES = {"runner.lock", "runner.pid.json"}
-_ARTIFACT_MEDIA_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".webm": "video/webm",
-    ".mp4": "video/mp4",
-    ".html": "text/html; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".log": "text/plain; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-    ".md": "text/markdown; charset=utf-8",
-}
-
-
-def _create_e2e_worktree(repo_path: Path, worktree_path: Path, commit_sha: str) -> None:
-    worktree_path.parent.mkdir(parents=True, exist_ok=True)
-    if worktree_path.exists():
-        subprocess.run(
-            ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(worktree_path)],
-            capture_output=True,
-            check=False,
-        )
-        shutil.rmtree(worktree_path, ignore_errors=True)
-    res = subprocess.run(
-        ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(worktree_path), commit_sha],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"无法为 E2E 运行创建隔离 Git worktree：{res.stderr.strip() or res.stdout.strip()}")
-
-
-def _remove_e2e_worktree(repo_path: Path, worktree_path: Path) -> None:
-    subprocess.run(
-        ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(worktree_path)],
-        capture_output=True,
-        check=False,
-    )
-    shutil.rmtree(worktree_path, ignore_errors=True)
 
 
 class RequirementE2eExecMixin:
@@ -70,26 +34,7 @@ class RequirementE2eExecMixin:
         """Resolve and validate an E2E artifact path inside report_dir (blocks traversal & forbidden files)."""
         self.store.get(requirement_id)
         summary, _ = self.store.get_e2e_run(requirement_id, e2e_run_id)
-        if not summary.report_dir:
-            raise KeyError(f"E2E run {e2e_run_id} has no report directory.")
-        clean_rel = artifact_path.strip().lstrip("/")
-        if not clean_rel or Path(clean_rel).is_absolute():
-            raise ValueError("Invalid artifact path.")
-        report_root = Path(summary.report_dir).resolve()
-        target = (report_root / clean_rel).resolve()
-        if not target.is_relative_to(report_root) or target == report_root:
-            raise ValueError("Artifact path escapes report directory.")
-        if target.name in _FORBIDDEN_ARTIFACT_NAMES:
-            raise ValueError(f"Access to internal runner file {target.name!r} is forbidden.")
-        if not target.is_file():
-            raise KeyError(f"Artifact not found: {clean_rel}")
-        ext = target.suffix.lower()
-        media_type = (
-            _ARTIFACT_MEDIA_TYPES.get(ext)
-            or mimetypes.guess_type(target.name)[0]
-            or "application/octet-stream"
-        )
-        return target, media_type, target.name
+        return resolve_artifact_in_dir(summary.report_dir, e2e_run_id, artifact_path)
 
     def get_e2e_artifact_raw(
         self, requirement_id: str, e2e_run_id: str, artifact_path: str
@@ -100,11 +45,18 @@ class RequirementE2eExecMixin:
         )
         return target.read_bytes(), media_type, filename
 
+    def list_e2e_run_artifacts(self, requirement_id: str, e2e_run_id: str) -> list[dict]:
+        """List actual user-accessible artifacts inside a run's report_dir."""
+        self.store.get(requirement_id)
+        summary, _ = self.store.get_e2e_run(requirement_id, e2e_run_id)
+        return list_artifacts_in_dir(summary.report_dir)
+
     async def run_e2e(
         self,
         requirement_id: str,
         *,
-        base_url: str,
+        base_url: str | None = None,
+        backend_url: str | None = None,
         purpose: Literal["acceptance", "diagnostic"] = "acceptance",
         scope: Literal["req", "p0", "all"] = "req",
         environment_confirmed: bool = False,
@@ -118,6 +70,14 @@ class RequirementE2eExecMixin:
         grep: str = "",
         timeout_sec: float = 600.0,
         env_overrides: dict[str, str] | None = None,
+        auth_mode: Literal["none", "cookie", "password"] | None = None,
+        auth_cookie: str | None = None,
+        login_url: str | None = None,
+        auth_user: str | None = None,
+        auth_pass: str | None = None,
+        openai_api_key: str | None = None,
+        openai_base_url: str | None = None,
+        midscene_model_name: str | None = None,
         nodes_module: str | None = None,
         parent_run_id: str | None = None,
         sync: bool = False,
@@ -158,6 +118,32 @@ class RequirementE2eExecMixin:
         if not commit_sha:
             raise ValueError(f"无法解析目标仓库 {target_repo_id} 的执行版本（commit SHA）。")
 
+        (
+            resolved_base_url,
+            resolved_mode,
+            resolved_cmd,
+            resolved_ready_url,
+            resolved_dev_env,
+            resolved_child_env,
+        ) = resolve_e2e_execution_env(
+            project_config=self._project_e2e_config(record.project_id),
+            base_url=base_url,
+            backend_url=backend_url,
+            frontend_service_mode=frontend_service_mode,
+            dev_server_command=dev_server_command,
+            dev_server_ready_url=dev_server_ready_url,
+            dev_server_env=dev_server_env,
+            env_overrides=env_overrides,
+            auth_mode=auth_mode,
+            auth_cookie=auth_cookie,
+            login_url=login_url,
+            auth_user=auth_user,
+            auth_pass=auth_pass,
+            openai_api_key=openai_api_key,
+            openai_base_url=openai_base_url,
+            midscene_model_name=midscene_model_name,
+        )
+
         e2e_run_id = new_id("e2e")
         worktree_path = self.store.root / "e2e_worktrees" / requirement_id / e2e_run_id
         output_dir = self.store.root / "e2e_runs" / requirement_id / e2e_run_id
@@ -174,7 +160,7 @@ class RequirementE2eExecMixin:
             nodes_module=nodes_module,
             purpose=purpose,
             scope=scope,
-            base_url=base_url.strip(),
+            base_url=resolved_base_url,
             environment_confirmed=environment_confirmed,
             snapshot=snapshot,
             required_case_ids=required_case_ids,
@@ -183,11 +169,11 @@ class RequirementE2eExecMixin:
             tags=list(tags or []),
             grep=grep,
             timeout_sec=timeout_sec,
-            env_overrides=dict(env_overrides or {}),
-            frontend_service_mode=frontend_service_mode,
-            dev_server_command=list(dev_server_command) if dev_server_command else None,
-            dev_server_env=dict(dev_server_env or {}),
-            dev_server_ready_url=dev_server_ready_url,
+            env_overrides=resolved_child_env,
+            frontend_service_mode=resolved_mode,
+            dev_server_command=resolved_cmd,
+            dev_server_env=resolved_dev_env,
+            dev_server_ready_url=resolved_ready_url,
             dev_server_ready_timeout_sec=dev_server_ready_timeout_sec,
         )
 
@@ -249,6 +235,7 @@ class RequirementE2eExecMixin:
                     },
                 )
                 cleanup_e2e_artifacts(self.store, requirement_id)
+                self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
                 return summary
             except asyncio.CancelledError:
                 try:
@@ -267,7 +254,8 @@ class RequirementE2eExecMixin:
                     pass
                 raise
             except Exception as exc:
-                err_msg = redact_secrets(str(exc) or exc.__class__.__name__)
+                extra_secrets = _collect_secret_values({**config.env_overrides, **config.dev_server_env})
+                err_msg = redact_secrets(str(exc) or exc.__class__.__name__, extra_secrets)
                 final_summary: E2eRunSummary | None = None
                 try:
                     cur, _ = self.store.get_e2e_run(requirement_id, e2e_run_id)
@@ -376,14 +364,22 @@ class RequirementE2eExecMixin:
         note: str = "",
     ) -> RequirementStatus:
         """Convert a failed/errored E2E run into unified project-level feedback & triage (works for 1-repo and N-repo)."""
-        self.store.get(requirement_id)
+        status_snap = self.status(requirement_id)
         summary, detail = self.store.get_e2e_run(requirement_id, e2e_run_id)
         if summary.feedback_id:
-            return self.status(requirement_id)
+            return status_snap
         if summary.status in {"queued", "running"}:
             raise ValueError("E2E 运行尚未结束，无法提交失败反馈。")
         if summary.status == "passed":
             raise ValueError("已通过的 E2E 运行无需提交失败反馈。")
+        if summary.purpose == "acceptance":
+            current_snapshot = status_snap.e2e_acceptance.current_snapshot
+            if not status_snap.e2e_acceptance.ready or current_snapshot is None:
+                raise ValueError("当前需求尚未生成有效受验快照，无法提交正式 E2E 失败反馈。")
+            if summary.snapshot is None or not snapshots_match(summary.snapshot, current_snapshot):
+                raise ValueError(
+                    "该正式 E2E 运行对应历史快照版本，与当前受验快照不一致，禁止绑定为当前版本的失败反馈。"
+                )
 
         desc_lines = [
             f"E2E 运行 {summary.e2e_run_id}（#{summary.sequence}，{summary.purpose}）未通过，状态：{summary.status}。",
@@ -421,13 +417,26 @@ class RequirementE2eExecMixin:
                             images.append((f"{case.case_id}{img_file.suffix.lower()}", img_file.read_bytes()))
 
         feedback_id = new_id("ifb")
-        await self.submit_integration_feedback(
-            requirement_id,
-            description="\n".join(desc_lines),
-            logs=redact_secrets("\n".join(log_lines)),
-            images=images,
-            allow_single_repo=True,
-            feedback_id=feedback_id,
+        claimed_summary, claimed = self.store.claim_e2e_run_feedback(
+            requirement_id, e2e_run_id, feedback_id
         )
-        self.store.link_e2e_run_feedback(requirement_id, e2e_run_id, feedback_id)
+        if not claimed:
+            return self.status(requirement_id)
+        try:
+            await self.submit_integration_feedback(
+                requirement_id,
+                description="\n".join(desc_lines),
+                logs=redact_secrets("\n".join(log_lines)),
+                images=images,
+                allow_single_repo=True,
+                feedback_id=feedback_id,
+                source="e2e",
+                e2e_run_id=e2e_run_id,
+                e2e_snapshot=claimed_summary.snapshot,
+            )
+        except BaseException:
+            rec = self.store.get(requirement_id)
+            if not any(fb.feedback_id == feedback_id for fb in rec.integration_review.feedbacks):
+                self.store.release_e2e_run_feedback(requirement_id, e2e_run_id, feedback_id)
+            raise
         return self.status(requirement_id)

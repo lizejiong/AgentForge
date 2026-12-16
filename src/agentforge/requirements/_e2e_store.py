@@ -129,6 +129,72 @@ class RequirementE2eStoreMixin:
             )
         return updated, True
 
+    def claim_e2e_run_feedback(
+        self, requirement_id: str, e2e_run_id: str, feedback_id: str
+    ) -> tuple[E2eRunSummary, bool]:
+        """Atomically claim feedback_id on an E2E run before triage; returns (summary, claimed)."""
+        clean_fb = feedback_id.strip()
+        if not clean_fb:
+            raise ValueError("feedback_id cannot be blank")
+        with self.connect(write=True) as conn:
+            self._load(conn, requirement_id)
+            row = conn.execute(
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (requirement_id, e2e_run_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"E2E run not found: {e2e_run_id}")
+            summary = E2eRunSummary.model_validate_json(row[0])
+            if summary.feedback_id:
+                return summary, False
+            updated = summary.model_copy(update={"feedback_id": clean_fb})
+            new_detail_json = row[1]
+            if new_detail_json is not None:
+                detail = E2eRunDetail.model_validate_json(new_detail_json)
+                new_detail_json = detail.model_copy(
+                    update={"summary": updated}
+                ).model_dump_json()
+            conn.execute(
+                """
+                UPDATE e2e_runs
+                SET summary_json = ?, detail_json = ?
+                WHERE requirement_id = ? AND e2e_run_id = ?
+                """,
+                (updated.model_dump_json(), new_detail_json, requirement_id, e2e_run_id),
+            )
+        return updated, True
+
+    def release_e2e_run_feedback(
+        self, requirement_id: str, e2e_run_id: str, feedback_id: str
+    ) -> None:
+        """Release a previously claimed feedback_id if feedback creation aborted before persisting."""
+        clean_fb = feedback_id.strip()
+        with self.connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (requirement_id, e2e_run_id),
+            ).fetchone()
+            if row is None:
+                return
+            summary = E2eRunSummary.model_validate_json(row[0])
+            if summary.feedback_id != clean_fb:
+                return
+            updated = summary.model_copy(update={"feedback_id": None})
+            new_detail_json = row[1]
+            if new_detail_json is not None:
+                detail = E2eRunDetail.model_validate_json(new_detail_json)
+                new_detail_json = detail.model_copy(
+                    update={"summary": updated}
+                ).model_dump_json()
+            conn.execute(
+                """
+                UPDATE e2e_runs
+                SET summary_json = ?, detail_json = ?
+                WHERE requirement_id = ? AND e2e_run_id = ?
+                """,
+                (updated.model_dump_json(), new_detail_json, requirement_id, e2e_run_id),
+            )
+
     def link_e2e_run_feedback(
         self, requirement_id: str, e2e_run_id: str, feedback_id: str
     ) -> E2eRunSummary:

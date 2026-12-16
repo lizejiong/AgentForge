@@ -383,6 +383,11 @@ class E2eRunner:
                 _remove_pid_file(config.output_dir)
             run_lease.release()
             worktree_lease.release()
+            if run_created:
+                try:
+                    cleanup_e2e_artifacts(self.store, config.requirement_id)
+                except Exception:
+                    pass
 
     async def cancel(self, requirement_id: str, e2e_run_id: str) -> bool:
         """Request cooperative/process-group cancellation for an active run."""

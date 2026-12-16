@@ -151,12 +151,21 @@ class RequirementStatusMixin:
         review_state = record.integration_review
         all_repos_verified = multi_repo and len(expected_versions) == len(all_repo_ids) and repo_states == {"COMPLETED"}
         legacy_all_passed = bool(check_states) and check_states == {"passed"}
+        manual_feedbacks = [fb for fb in review_state.feedbacks if fb.source != "e2e"]
         open_feedback = next(
             (fb for fb in review_state.feedbacks if fb.status == "triaged"),
             None,
         )
         dispatched_feedback = next(
             (fb for fb in review_state.feedbacks if fb.status == "dispatched"),
+            None,
+        )
+        open_manual_feedback = next(
+            (fb for fb in manual_feedbacks if fb.status == "triaged"),
+            None,
+        )
+        dispatched_manual_feedback = next(
+            (fb for fb in manual_feedbacks if fb.status == "dispatched"),
             None,
         )
         if not multi_repo:
@@ -169,17 +178,21 @@ class RequirementStatusMixin:
             else:
                 cross_status = "not_applicable"
         elif not all_repos_verified:
-            cross_status = "fixing" if dispatched_feedback is not None else "waiting_repos"
+            cross_status = (
+                "fixing"
+                if (dispatched_manual_feedback is not None or dispatched_feedback is not None)
+                else "waiting_repos"
+            )
         elif review_state.approval is not None:
             if review_state.approval.versions == expected_versions:
                 cross_status = "passed"
             else:
                 cross_status = "stale"
-        elif open_feedback is not None and open_feedback.versions == expected_versions:
+        elif open_manual_feedback is not None and open_manual_feedback.versions == expected_versions:
             cross_status = "issue_open"
-        elif legacy_all_passed and not review_state.feedbacks:
+        elif legacy_all_passed and not manual_feedbacks:
             cross_status = "passed"
-        elif dispatched_feedback is not None:
+        elif dispatched_manual_feedback is not None:
             cross_status = "stale"
         elif "stale" in check_states:
             cross_status = "stale"

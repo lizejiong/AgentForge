@@ -103,3 +103,38 @@ def read_source(source_id: str, name: str, content: bytes) -> SourceDocument:
         content=text,
         notes=notes,
     )
+
+
+def store_feedback_attachments(
+    root: Path,
+    images: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...],
+) -> list[dict]:
+    """Persist feedback screenshot bytes under root/sources by SHA-256 and return attachment dicts."""
+    from agentforge.kernel.store import new_id
+
+    attachments: list[dict] = []
+    if not images:
+        return attachments
+    raw_dir = root / "sources"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (filename, data) in enumerate(images, start=1):
+        if not data:
+            continue
+        ext = Path(filename or "screenshot.png").suffix.lower()
+        if ext not in IMAGE_MEDIA_TYPES:
+            raise ValueError(
+                f"不支持的截图格式：{ext or filename}（仅支持 PNG/JPG/WebP 截图）"
+            )
+        digest = sha256(data).hexdigest()
+        target = raw_dir / digest
+        if not target.is_file():
+            target.write_bytes(data)
+        attachments.append(
+            {
+                "attachment_id": new_id("att"),
+                "name": filename or f"integration-{idx}{ext}",
+                "media_type": IMAGE_MEDIA_TYPES[ext],
+                "sha256": digest,
+            }
+        )
+    return attachments

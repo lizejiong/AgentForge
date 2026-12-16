@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from agentforge.e2e.acceptance import is_report_execution_complete
+from agentforge.e2e.config import ProjectE2eConfig
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
     E2eReportSummaryV1,
@@ -20,6 +21,7 @@ from agentforge.e2e.snapshot import build_acceptance_snapshot
 from agentforge.kernel.store import new_id
 from agentforge.requirements._e2e_exec import RequirementE2eExecMixin
 from agentforge.requirements.models import (
+    BusinessProject,
     RepositoryProgress,
     RequirementRecord,
     RequirementStatus,
@@ -73,6 +75,43 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         )
         return snapshot, True
 
+    def _project_e2e_config(self, project_id: str) -> ProjectE2eConfig | None:
+        try:
+            return self.store.get_project(project_id).e2e_config
+        except KeyError:
+            return None
+
+    def save_project_e2e_config(
+        self, project_id: str, config: ProjectE2eConfig
+    ) -> BusinessProject:
+        project = self.store.get_project(project_id)
+        updated = project.model_copy(update={"e2e_config": config})
+        return self.store.save_project(updated)
+
+    def _auto_resolve_e2e_feedbacks_if_passed(self, requirement_id: str) -> None:
+        snap = self.status(requirement_id)
+        if not (snap.e2e_acceptance.enabled and snap.e2e_acceptance.status == "passed"):
+            return
+        resolved_ids: list[str] = []
+
+        def _apply(row: RequirementRecord) -> None:
+            for fb in row.integration_review.feedbacks:
+                if fb.source == "e2e" and fb.status in ("triaged", "dispatched"):
+                    fb.status = "resolved"
+                    resolved_ids.append(fb.feedback_id)
+
+        self.store.update(requirement_id, _apply)
+        if resolved_ids:
+            self._event_log(requirement_id).append(
+                "requirement.e2e_feedback_auto_resolved",
+                step_key=f"R-E2EResolve:{resolved_ids[0]}",
+                payload={
+                    "stage": "stage3",
+                    "feedback_ids": resolved_ids,
+                    "message": f"正式 E2E 复验通过，已自动关闭 {len(resolved_ids)} 条 E2E 修复反馈",
+                },
+            )
+
     def e2e_overview(self, requirement_id: str) -> dict:
         status = self.status(requirement_id)
         if not status.e2e_acceptance.enabled:
@@ -81,11 +120,13 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         else:
             runs = self.store.list_e2e_runs(requirement_id)
             waivers = self.store.list_e2e_waivers(requirement_id)
+        proj_cfg = self._project_e2e_config(status.requirement.project_id)
         return {
             "requirement_id": requirement_id,
             "acceptance": status.e2e_acceptance.model_dump(mode="json"),
             "runs": [r.model_dump(mode="json") for r in runs],
             "waivers": [w.model_dump(mode="json") for w in waivers],
+            "project_e2e_config": proj_cfg.model_dump(mode="json") if proj_cfg is not None else None,
         }
 
     def get_e2e_run_detail(self, requirement_id: str, e2e_run_id: str) -> dict:
@@ -94,6 +135,7 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         return {
             "summary": summary.model_dump(mode="json"),
             "detail": detail.model_dump(mode="json") if detail is not None else None,
+            "artifacts": self.list_e2e_run_artifacts(requirement_id, e2e_run_id),
         }
 
 
@@ -196,6 +238,7 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
                     "message": f"已记录 E2E 运行 {saved_summary.e2e_run_id}（#{saved_summary.sequence}，{saved_summary.status}）",
                 },
             )
+        self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
         return self.status(requirement_id)
 
     def confirm_e2e_run_environment(self, requirement_id: str, e2e_run_id: str) -> RequirementStatus:
@@ -211,6 +254,7 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
                     "message": f"已确认 E2E 运行 {updated.e2e_run_id}（#{updated.sequence}）的执行环境",
                 },
             )
+        self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
         return self.status(requirement_id)
 
     def waive_e2e(self, requirement_id: str, reason: str) -> RequirementStatus:

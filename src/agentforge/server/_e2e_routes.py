@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agentforge.e2e.config import ProjectE2eConfig
 from agentforge.e2e.models import E2eReportSummaryV1
 from agentforge.requirements.controller import RequirementController
 
@@ -32,7 +33,8 @@ class RunE2eRequest(BaseModel):
 
     purpose: Literal["acceptance", "diagnostic"] = "acceptance"
     scope: Literal["req", "p0", "all"] = "req"
-    base_url: str = Field(min_length=1)
+    base_url: str | None = None
+    backend_url: str | None = None
     environment_confirmed: bool = False
     frontend_service_mode: Literal["external", "managed"] | None = None
     dev_server_command: list[str] | str | None = None
@@ -44,6 +46,14 @@ class RunE2eRequest(BaseModel):
     grep: str = ""
     timeout_sec: float = Field(default=600.0, gt=0)
     env_overrides: dict[str, str] = Field(default_factory=dict)
+    auth_mode: Literal["none", "cookie", "password"] | None = None
+    auth_cookie: str | None = None
+    login_url: str | None = None
+    auth_user: str | None = None
+    auth_pass: str | None = None
+    openai_api_key: str | None = None
+    openai_base_url: str | None = None
+    midscene_model_name: str | None = None
     nodes_module: str | None = None
     parent_run_id: str | None = None
     sync: bool = False
@@ -65,8 +75,8 @@ class RunE2eRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_managed_mode(self) -> "RunE2eRequest":
-        if self.frontend_service_mode == "managed" and not self.dev_server_command:
-            raise ValueError("frontend_service_mode='managed' requires dev_server_command")
+        if self.base_url is not None and not self.base_url.strip():
+            raise ValueError("base_url cannot be blank")
         return self
 
 
@@ -120,6 +130,7 @@ def register_e2e_routes(
             e2e_run_id, summary, req_status = await controller.run_e2e(
                 requirement_id,
                 base_url=body.base_url,
+                backend_url=body.backend_url,
                 purpose=body.purpose,
                 scope=body.scope,
                 environment_confirmed=body.environment_confirmed,
@@ -133,6 +144,14 @@ def register_e2e_routes(
                 grep=body.grep,
                 timeout_sec=body.timeout_sec,
                 env_overrides=body.env_overrides,
+                auth_mode=body.auth_mode,
+                auth_cookie=body.auth_cookie,
+                login_url=body.login_url,
+                auth_user=body.auth_user,
+                auth_pass=body.auth_pass,
+                openai_api_key=body.openai_api_key,
+                openai_base_url=body.openai_base_url,
+                midscene_model_name=body.midscene_model_name,
                 nodes_module=body.nodes_module,
                 parent_run_id=body.parent_run_id,
                 sync=body.sync,
@@ -189,4 +208,9 @@ def register_e2e_routes(
     def bump_e2e_snapshot(requirement_id: str):
         with errors_ctx():
             return controller.bump_e2e_snapshot_revision(requirement_id)
+
+    @router.put("/business-projects/{project_id}/e2e-config")
+    def save_project_e2e_config(project_id: str, body: ProjectE2eConfig):
+        with errors_ctx():
+            return controller.save_project_e2e_config(project_id, body)
 

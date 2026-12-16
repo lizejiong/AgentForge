@@ -142,6 +142,7 @@ function FeedbackTriageCard({
               <span className="badge-dot" aria-hidden="true" />
               {stMeta.label}
             </span>
+            <span className={`badge ${feedback.source === "e2e" ? "active" : ""}`}>{feedback.source === "e2e" ? "E2E 验收反馈" : "人工联调反馈"}</span>
             {clsMeta && <span className={`badge ${clsMeta.tone}`}>{clsMeta.label}</span>}
             {feedback.dispatched_repos.length > 0 && (
               <span className="meta-tag">已派发：{feedback.dispatched_repos.join(", ")}</span>

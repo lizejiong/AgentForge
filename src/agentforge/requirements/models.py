@@ -6,7 +6,8 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, StringConstraints, field_serializer
 
 from agentforge.config.schema import AgentOverrideConfig
-from agentforge.e2e.models import E2eAcceptanceSummary, E2eTestPlan
+from agentforge.e2e.config import ProjectE2eConfig
+from agentforge.e2e.models import E2eAcceptanceSnapshot, E2eAcceptanceSummary, E2eTestPlan
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
 RequirementID = Annotated[str, StringConstraints(pattern=r"^REQ-[A-Za-z0-9][A-Za-z0-9._-]*$")]
@@ -35,6 +36,7 @@ class BusinessProject(BaseModel):
     repositories: list[Repository] = Field(default_factory=list)
     integration_presets: list[IntegrationPreset] = Field(default_factory=list)
     agent: AgentOverrideConfig | None = None
+    e2e_config: ProjectE2eConfig | None = None
 
     @field_serializer("agent")
     def _serialize_agent(self, value: AgentOverrideConfig | None) -> dict[str, Any] | None:
@@ -179,6 +181,9 @@ class IntegrationTriagePayload(BaseModel):
 
 class IntegrationFeedbackRecord(BaseModel):
     feedback_id: str
+    source: Literal["manual", "integration", "e2e"] = "integration"
+    e2e_run_id: str | None = None
+    e2e_snapshot: E2eAcceptanceSnapshot | None = None
     versions: dict[str, str] = Field(default_factory=dict)
     description: Text
     logs: str = ""
@@ -306,5 +311,4 @@ class RequirementSummary(BaseModel):
     repo_ids: list[str] = Field(default_factory=list)
     writable_count: int = 0
     run_ids: dict[str, str] = Field(default_factory=dict)
-    e2e_status: str = "not_applicable"
     e2e_status: str = "not_applicable"

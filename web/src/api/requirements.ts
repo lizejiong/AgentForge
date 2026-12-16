@@ -34,12 +34,28 @@ export interface RepoCommandReadiness {
   warning: string | null;
 }
 
+export interface ProjectE2eConfig {
+  base_url: string;
+  backend_url: string;
+  frontend_service_mode: "external" | "managed";
+  dev_server_command: string[];
+  dev_server_ready_url: string;
+  dev_server_env: Record<string, string>;
+  auth_mode: "none" | "cookie" | "password";
+  login_url: string;
+  auth_user: string;
+  openai_base_url: string;
+  midscene_model_name: string;
+  e2e_env: Record<string, string>;
+}
+
 export interface BusinessProject {
   project_id: string;
   name: string;
   repositories: Repository[];
   integration_presets?: IntegrationPreset[];
   agent?: AgentOverrideConfig | null;
+  e2e_config?: ProjectE2eConfig | null;
 }
 
 export interface BusinessProjectRolesResponse {
@@ -241,6 +257,9 @@ export interface IntegrationTriagePayload {
 
 export interface IntegrationFeedbackRecord {
   feedback_id: string;
+  source?: "manual" | "integration" | "e2e";
+  e2e_run_id?: string | null;
+  e2e_snapshot?: E2eAcceptanceSnapshot | null;
   versions: Record<string, string>;
   description: string;
   logs: string;
@@ -505,20 +524,30 @@ export interface E2eAcceptanceSummary {
   reasons: string[];
 }
 
+export interface E2eArtifactItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  media_type: string;
+}
+
 export interface E2eOverviewResponse {
   requirement_id: string;
   acceptance: E2eAcceptanceSummary;
   runs: E2eRunSummary[];
   waivers: E2eWaiverRecord[];
+  project_e2e_config?: ProjectE2eConfig | null;
 }
 
 export interface E2eRunDetailResponse {
   summary: E2eRunSummary;
   detail: E2eRunDetail | null;
+  artifacts?: E2eArtifactItem[];
 }
 
 export interface RunE2ePayload {
-  base_url: string;
+  base_url?: string;
+  backend_url?: string;
   purpose?: "acceptance" | "diagnostic";
   scope?: "req" | "p0" | "all";
   environment_confirmed?: boolean;
@@ -531,6 +560,15 @@ export interface RunE2ePayload {
   tags?: string[];
   grep?: string;
   timeout_sec?: number;
+  env_overrides?: Record<string, string>;
+  auth_mode?: "none" | "cookie" | "password";
+  auth_cookie?: string;
+  login_url?: string;
+  auth_user?: string;
+  auth_pass?: string;
+  openai_api_key?: string;
+  openai_base_url?: string;
+  midscene_model_name?: string;
   sync?: boolean;
 }
 
@@ -663,6 +701,14 @@ export const requirementsApi = {
     repoId: string,
     options?: { title?: string; base_branch?: string; draft?: boolean },
   ) => post(id, `/repos/${encodeURIComponent(repoId)}/pr`, options ?? {}),
+  saveProjectE2eConfig: (projectId: string, config: ProjectE2eConfig) =>
+    apiFetch<BusinessProject>(
+      `/api/business-projects/${encodeURIComponent(projectId)}/e2e-config`,
+      {
+        method: "PUT",
+        body: JSON.stringify(config),
+      },
+    ),
   e2eOverview: (id: string, signal?: AbortSignal) =>
     apiFetch<E2eOverviewResponse>(urlFor(id, "/e2e"), { signal }),
   e2eRunDetail: (id: string, e2eRunId: string, signal?: AbortSignal) =>
