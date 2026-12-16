@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import re
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -28,6 +30,7 @@ from agentforge.e2e.models import (
     E2eRunStatus,
     E2eRunSummary,
 )
+from agentforge.e2e.snapshot import snapshots_match
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
@@ -118,9 +121,16 @@ class E2eRunConfig(BaseModel):
     grep: str = ""
     timeout_sec: float = Field(default=600.0, gt=0)
     env_overrides: dict[str, str] = Field(default_factory=dict)
+    frontend_service_mode: Literal["external", "managed"] | None = None
     dev_server_command: list[str] | None = None
+    dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
     dev_server_ready_timeout_sec: float = Field(default=30.0, gt=0)
+
+    def resolved_frontend_service_mode(self) -> Literal["external", "managed"]:
+        if self.frontend_service_mode is not None:
+            return self.frontend_service_mode
+        return "managed" if self.dev_server_command else "external"
 
 
 class E2eRunLease:
@@ -204,6 +214,29 @@ def _build_child_env(config: E2eRunConfig, cache_dir: Path) -> dict[str, str]:
     return env
 
 
+def _build_dev_server_env(config: E2eRunConfig) -> dict[str, str]:
+    """Build isolated environment for managed frontend dev server (never inherits E2E test secrets)."""
+    env: dict[str, str] = {}
+    for key in _SAFE_HOST_ENV_KEYS:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env.update(config.dev_server_env)
+    return env
+
+
+def _is_port_open(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return False
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def _probe_http_ready(url: str) -> bool:
     try:
         req = urllib.request.Request(url, method="GET")
@@ -216,33 +249,69 @@ def _probe_http_ready(url: str) -> bool:
 
 
 class _ManagedDevServer:
-    """Starts and tears down a local frontend dev server (e.g. `yarn dev`) if not already running."""
+    """Starts and tears down an AgentForge-managed local frontend dev server (e.g. `yarn dev`).
 
-    def __init__(self, config: E2eRunConfig) -> None:
+    Explicitly separated from user-provided external services (`frontend_service_mode='external'`).
+    In `managed` mode, refuses to silently reuse an already-occupied port.
+    """
+
+    def __init__(
+        self,
+        config: E2eRunConfig,
+        *,
+        secrets: Sequence[str] = (),
+        on_started: Callable[[int, int], None] | None = None,
+    ) -> None:
         self.config = config
+        self.managed = config.resolved_frontend_service_mode() == "managed"
+        self._secrets = list(secrets)
+        self._on_started = on_started
         self._proc: asyncio.subprocess.Process | None = None
-        self._pgid: int | None = None
-        self._log_handle: Any = None
+        self.pid: int | None = None
+        self.pgid: int | None = None
+        self._log_task: asyncio.Task[None] | None = None
+
+    async def _pump_redacted_log(self, log_path: Path) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        with open(log_path, "w", encoding="utf-8") as handle:
+            while True:
+                raw = await self._proc.stdout.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace")
+                handle.write(redact_secrets(text, self._secrets))
+                handle.flush()
 
     async def ensure_ready(self) -> None:
+        if not self.managed:
+            return
         if not self.config.dev_server_command:
-            return
+            raise ValueError("frontend_service_mode='managed' requires dev_server_command.")
+
         ready_url = self.config.dev_server_ready_url or self.config.base_url
-        # Reuse existing running frontend service when already reachable.
-        if await asyncio.to_thread(_probe_http_ready, ready_url):
-            return
+        # Never silently reuse an already-occupied port in managed mode (could belong to another project).
+        if await asyncio.to_thread(_is_port_open, ready_url) or await asyncio.to_thread(
+            _probe_http_ready, ready_url
+        ):
+            raise RuntimeError(
+                f"Port/URL {ready_url} is already occupied; refusing to silently reuse an unmanaged "
+                "service in managed mode. Use frontend_service_mode='external' for user-provided services."
+            )
 
         log_path = self.config.output_dir / "dev-server.log"
-        self._log_handle = open(log_path, "wb")
         self._proc = await asyncio.create_subprocess_exec(
             *self.config.dev_server_command,
             cwd=str(self.config.worktree_path),
-            env=_build_child_env(self.config, self.config.cache_dir or (self.config.output_dir / "cache")),
-            stdout=self._log_handle,
+            env=_build_dev_server_env(self.config),
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
-        self._pgid = os.getpgid(self._proc.pid)
+        self.pid = self._proc.pid
+        self.pgid = os.getpgid(self._proc.pid)
+        if self._on_started is not None:
+            self._on_started(self.pid, self.pgid)
+        self._log_task = asyncio.create_task(self._pump_redacted_log(log_path))
 
         deadline = asyncio.get_running_loop().time() + self.config.dev_server_ready_timeout_sec
         while asyncio.get_running_loop().time() < deadline:
@@ -257,18 +326,33 @@ class _ManagedDevServer:
             f"Local dev server did not become ready at {ready_url} within {self.config.dev_server_ready_timeout_sec}s"
         )
 
-    async def stop(self) -> None:
+    async def stop(self) -> tuple[bool, TerminationResult | None]:
+        """Stop managed dev server (no-op for external services). Returns `(reaped, term_res)`."""
+        if not self.managed or self._proc is None:
+            return True, None
+        term_res: TerminationResult | None = None
         try:
-            if self._proc is not None and self._proc.returncode is None and self._pgid is not None:
-                await terminate_pgid_and_verify(self._pgid, self.config.worktree_path)
+            if self.pgid is not None and (
+                self._proc.returncode is None or is_pgid_alive(self.pgid)
+            ):
+                term_res = await terminate_pgid_and_verify(self.pgid, self.config.worktree_path)
+            if self._proc.returncode is None:
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=2.0)
                 except (TimeoutError, ProcessLookupError):
                     pass
         finally:
-            if self._log_handle is not None:
-                self._log_handle.close()
-                self._log_handle = None
+            if self._log_task is not None:
+                try:
+                    await asyncio.wait_for(self._log_task, timeout=1.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    self._log_task.cancel()
+                    try:
+                        await self._log_task
+                    except asyncio.CancelledError:
+                        pass
+                self._log_task = None
+        return self._proc.returncode is not None, term_res
 
 
 def _write_pid_file(output_dir: Path, payload: dict[str, Any]) -> Path:
@@ -308,6 +392,14 @@ def _validate_report_identity(
         return (
             f"Report requirement_id mismatch: expected {config.requirement_id!r}, got {report.requirement_id!r}"
         )
+    if config.purpose == "acceptance":
+        if config.snapshot is not None:
+            if report.snapshot is None:
+                return "Formal acceptance report is missing snapshot."
+            if not snapshots_match(report.snapshot, config.snapshot):
+                return "Report snapshot mismatch with dispatched manifest."
+        if report.repo_id is None:
+            return "Formal acceptance report is missing repo_id."
     if report.repo_id is not None and report.repo_id != config.repo_id:
         return f"Report repo_id mismatch: expected {config.repo_id!r}, got {report.repo_id!r}"
     if report.scope is not None and report.scope != config.scope:
@@ -427,14 +519,27 @@ class E2eRunner:
             raise
 
         started_at = datetime.now(timezone.utc)
-        secrets = _collect_secret_values(config.env_overrides)
+        secrets = _collect_secret_values({**config.env_overrides, **config.dev_server_env})
         cache_dir = config.cache_dir or (config.output_dir / "cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         def cleanup_nm() -> None:
             return None
 
-        dev_server = _ManagedDevServer(config)
+        pid_payload: dict[str, Any] = {
+            "requirement_id": config.requirement_id,
+            "e2e_run_id": config.e2e_run_id,
+            "worktree_path": str(config.worktree_path),
+            "dev_server_managed": False,
+        }
+
+        def _on_dev_server_started(dev_pid: int, dev_pgid: int) -> None:
+            pid_payload["dev_server_managed"] = True
+            pid_payload["dev_server_pid"] = dev_pid
+            pid_payload["dev_server_pgid"] = dev_pgid
+            _write_pid_file(config.output_dir, pid_payload)
+
+        dev_server = _ManagedDevServer(config, secrets=secrets, on_started=_on_dev_server_started)
         key = (config.requirement_id, config.e2e_run_id)
         proc: asyncio.subprocess.Process | None = None
         pgid: int | None = None
@@ -527,16 +632,9 @@ class E2eRunner:
                 worktree_path=config.worktree_path,
             )
             self._active[key] = active
-            _write_pid_file(
-                config.output_dir,
-                {
-                    "pid": proc.pid,
-                    "pgid": pgid,
-                    "requirement_id": config.requirement_id,
-                    "e2e_run_id": config.e2e_run_id,
-                    "worktree_path": str(config.worktree_path),
-                },
-            )
+            pid_payload["pid"] = proc.pid
+            pid_payload["pgid"] = pgid
+            _write_pid_file(config.output_dir, pid_payload)
 
             comm_task = asyncio.create_task(proc.communicate())
             cancel_task = asyncio.create_task(active.cancel_event.wait())
@@ -686,12 +784,13 @@ class E2eRunner:
             raise
         finally:
             self._active.pop(key, None)
-            await dev_server.stop()
+            dev_reaped, dev_term_res = await asyncio.shield(dev_server.stop())
             cleanup_nm()
-            # Only delete PID file after confirming subprocess is reaped and process group is clean.
+            # Only delete PID file after confirming both runner & managed dev server are reaped and clean.
             proc_reaped = proc is None or proc.returncode is not None
             pgid_clean = term_res is None or term_res.fully_clean
-            if proc_reaped and pgid_clean:
+            dev_pgid_clean = dev_term_res is None or dev_term_res.fully_clean
+            if proc_reaped and pgid_clean and dev_reaped and dev_pgid_clean:
                 _remove_pid_file(config.output_dir)
             run_lease.release()
             worktree_lease.release()
@@ -711,7 +810,7 @@ async def recover_stale_e2e_runs(
     store: RequirementStore,
     output_root: Path,
 ) -> list[E2eRunSummary]:
-    """Lease-safe startup recovery (R18): never batch-reset; acquire lease, verify pgid, mark interrupted."""
+    """Lease-safe startup recovery (R18): never batch-reset; acquire lease, verify pgids, mark interrupted."""
     recovered: list[E2eRunSummary] = []
     candidates = store.list_incomplete_e2e_runs()
     for candidate in candidates:
@@ -732,6 +831,7 @@ async def recover_stale_e2e_runs(
                 continue
 
             term_res: TerminationResult | None = None
+            dev_term_res: TerminationResult | None = None
             pid_info = _read_pid_file(run_output_dir)
             if pid_info is not None:
                 pgid = pid_info.get("pgid")
@@ -739,6 +839,10 @@ async def recover_stale_e2e_runs(
                 wt_path = Path(wt_raw) if isinstance(wt_raw, str) and wt_raw else None
                 if isinstance(pgid, int) and pgid > 0 and is_pgid_alive(pgid):
                     term_res = await terminate_pgid_and_verify(pgid, wt_path)
+                if pid_info.get("dev_server_managed") is True:
+                    dev_pgid = pid_info.get("dev_server_pgid")
+                    if isinstance(dev_pgid, int) and dev_pgid > 0 and is_pgid_alive(dev_pgid):
+                        dev_term_res = await terminate_pgid_and_verify(dev_pgid, wt_path)
 
             interrupted = latest.model_copy(
                 update={
@@ -749,7 +853,9 @@ async def recover_stale_e2e_runs(
                 }
             )
             saved = store.update_e2e_run_state(interrupted)
-            if term_res is None or term_res.fully_clean:
+            runner_clean = term_res is None or term_res.fully_clean
+            dev_clean = dev_term_res is None or dev_term_res.fully_clean
+            if runner_clean and dev_clean:
                 _remove_pid_file(run_output_dir)
             recovered.append(saved)
         finally:

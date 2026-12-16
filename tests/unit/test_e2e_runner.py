@@ -375,15 +375,15 @@ sys.exit({exit_code})
 
 @pytest.mark.asyncio
 async def test_c04_missing_snapshot_or_repo_id_never_backfilled_from_config(tmp_path: Path) -> None:
-    """C04: Missing snapshot or repo_id in summary.json is preserved as missing and cannot pass acceptance."""
+    """C04: Missing snapshot/repo_id in diagnostic report is never backfilled; formal report fails as error."""
     store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
     plan = store.get("req_run_1").plan
     assert plan is not None and plan.e2e_test_plan is not None
     snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=1)
 
-    payload = _sample_summary_json(
+    diag_payload = _sample_summary_json(
         req_id="req_run_1",
-        run_id="e2e_no_snap",
+        run_id="e2e_diag_no_snap",
         repo_id=None,
         snapshot=None,
         passed=True,
@@ -393,31 +393,32 @@ async def test_c04_missing_snapshot_or_repo_id_never_backfilled_from_config(tmp_
         f"""
 import os, pathlib
 out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
-(out / "summary.json").write_text({payload!r}, encoding="utf-8")
+(out / "summary.json").write_text({diag_payload!r}, encoding="utf-8")
 """,
     )
 
-    res = await E2eRunner(store).execute(
+    diag_res = await E2eRunner(store).execute(
         E2eRunConfig(
             requirement_id="req_run_1",
-            e2e_run_id="e2e_no_snap",
+            e2e_run_id="e2e_diag_no_snap",
             repo_id="web-app",
             repo_path=repo_path,
             worktree_path=worktree_path,
-            output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_no_snap",
+            output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_diag_no_snap",
+            purpose="diagnostic",
             base_url="http://localhost:5173",
             environment_confirmed=True,
             snapshot=snap,
             required_case_ids=["REQ-1-UI"],
         )
     )
-    assert res.snapshot is None
-    assert res.repo_id == ""
+    assert diag_res.snapshot is None
+    assert diag_res.repo_id == ""
 
     acc = evaluate_e2e_acceptance(
         plan.e2e_test_plan,
         snap,
-        [res],
+        [diag_res],
         [],
         repos_ready=True,
         requirement_id="req_run_1",
@@ -659,6 +660,7 @@ out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
                 environment_confirmed=True,
                 snapshot=snap,
                 required_case_ids=["REQ-1-UI"],
+                frontend_service_mode="external",
                 dev_server_command=[sys.executable, "-c", "import sys; sys.exit(99)"],
             )
         )
@@ -934,3 +936,407 @@ async def test_c11_lease_safe_startup_recovery_and_rolling_cleanup(tmp_path: Pat
     assert diag_dir in removed
     assert not diag_dir.exists()
     assert len(store.list_e2e_runs("req_run_1")) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_kind", ["missing_snapshot", "wrong_snapshot", "missing_repo_id"])
+async def test_c12_formal_acceptance_strict_snapshot_validation_preserves_dispatched_snapshot(
+    tmp_path: Path,
+    case_kind: str,
+) -> None:
+    """C12 (P0-1): Formal acceptance rejects missing/mismatched snapshot or missing repo_id as error, preserving running.snapshot."""
+    store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
+    plan = store.get("req_run_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=1)
+    wrong_snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=99)
+
+    report_snap = None if case_kind == "missing_snapshot" else (wrong_snap if case_kind == "wrong_snapshot" else snap)
+    report_repo = None if case_kind == "missing_repo_id" else "web-app"
+    payload = _sample_summary_json(
+        req_id="req_run_1",
+        run_id="e2e_c12",
+        repo_id=report_repo,
+        snapshot=report_snap,
+        passed=True,
+    )
+    _write_fake_af_e2e(
+        repo_path / "node_modules" / ".bin",
+        f"""
+import os, pathlib
+out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
+(out / "summary.json").write_text({payload!r}, encoding="utf-8")
+""",
+    )
+
+    res = await E2eRunner(store).execute(
+        E2eRunConfig(
+            requirement_id="req_run_1",
+            e2e_run_id="e2e_c12",
+            repo_id="web-app",
+            repo_path=repo_path,
+            worktree_path=worktree_path,
+            output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_c12",
+            purpose="acceptance",
+            base_url="http://localhost:5173",
+            environment_confirmed=True,
+            snapshot=snap,
+            required_case_ids=["REQ-1-UI"],
+        )
+    )
+    assert res.status == "error"
+    assert res.execution_complete is False
+    assert res.snapshot == snap
+    assert res.repo_id == "web-app"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_mode", ["missing_snapshot", "wrong_snapshot"])
+async def test_c13_consecutive_runs_bad_snapshot_cannot_fallback_to_prior_passed(
+    tmp_path: Path,
+    bad_mode: str,
+) -> None:
+    """C13 (P0-2): After Run 1 passes, Run 2 with missing/wrong snapshot MUST fail gate as error (no fallback to Run 1)."""
+    store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
+    plan = store.get("req_run_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=1)
+    wrong_snap = build_acceptance_snapshot({"web-app": "deadbeef" * 5}, plan.e2e_test_plan, revision=1)
+
+    runner = E2eRunner(store)
+
+    # Run 1: valid formal acceptance run passes
+    pass_payload = _sample_summary_json(
+        req_id="req_run_1",
+        run_id="e2e_seq_pass",
+        snapshot=snap,
+        passed=True,
+    )
+    _write_fake_af_e2e(
+        repo_path / "node_modules" / ".bin",
+        f"""
+import os, pathlib
+out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
+(out / "summary.json").write_text({pass_payload!r}, encoding="utf-8")
+""",
+    )
+    r1 = await runner.execute(
+        E2eRunConfig(
+            requirement_id="req_run_1",
+            e2e_run_id="e2e_seq_pass",
+            repo_id="web-app",
+            repo_path=repo_path,
+            worktree_path=worktree_path,
+            output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_seq_pass",
+            base_url="http://localhost:5173",
+            environment_confirmed=True,
+            snapshot=snap,
+            required_case_ids=["REQ-1-UI"],
+        )
+    )
+    assert r1.status == "passed"
+    acc1 = evaluate_e2e_acceptance(
+        plan.e2e_test_plan,
+        snap,
+        store.list_e2e_runs("req_run_1"),
+        [],
+        repos_ready=True,
+        requirement_id="req_run_1",
+    )
+    assert acc1.status == "passed"
+
+    # Run 2: latest formal acceptance run produces missing or wrong snapshot
+    bad_payload = _sample_summary_json(
+        req_id="req_run_1",
+        run_id="e2e_seq_bad",
+        snapshot=None if bad_mode == "missing_snapshot" else wrong_snap,
+        passed=True,
+    )
+    _write_fake_af_e2e(
+        repo_path / "node_modules" / ".bin",
+        f"""
+import os, pathlib
+out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
+(out / "summary.json").write_text({bad_payload!r}, encoding="utf-8")
+""",
+    )
+    r2 = await runner.execute(
+        E2eRunConfig(
+            requirement_id="req_run_1",
+            e2e_run_id="e2e_seq_bad",
+            repo_id="web-app",
+            repo_path=repo_path,
+            worktree_path=worktree_path,
+            output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_seq_bad",
+            base_url="http://localhost:5173",
+            environment_confirmed=True,
+            snapshot=snap,
+            required_case_ids=["REQ-1-UI"],
+        )
+    )
+    assert r2.sequence > r1.sequence
+    assert r2.status == "error"
+    assert r2.snapshot == snap
+    assert r2.execution_complete is False
+
+    acc2 = evaluate_e2e_acceptance(
+        plan.e2e_test_plan,
+        snap,
+        store.list_e2e_runs("req_run_1"),
+        [],
+        repos_ready=True,
+        requirement_id="req_run_1",
+    )
+    assert acc2.status == "error"
+    assert acc2.latest_acceptance_run is not None
+    assert acc2.latest_acceptance_run.e2e_run_id == "e2e_seq_bad"
+
+
+@pytest.mark.asyncio
+async def test_c14_c15_dev_server_env_isolation_and_log_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C14 & C15 (P1-1): Dev server receives dev_server_env only (no E2E/model secrets) and dev-server.log redacts secrets."""
+    import socket
+
+    store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
+    plan = store.get("req_run_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=1)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-model-key-9999")
+    monkeypatch.setenv("E2E_AUTH_PASS", "host-test-pass-8888")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    dev_env_dump = tmp_path / "dev_env.json"
+
+    dev_script = tmp_path / "dev_srv_env.py"
+    dev_script.write_text(
+        f"""
+import http.server, json, os, pathlib, sys
+pathlib.Path({str(dev_env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+print("Starting with Bearer tok_dev_secret_12345 https://u:pw_url_777@api.local Cookie: sid=ck_9999", flush=True)
+print("Config secret=" + os.environ.get("VITE_INTERNAL_TOKEN", ""), flush=True)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        return
+http.server.HTTPServer(("127.0.0.1", {port}), H).serve_forever()
+""",
+        encoding="utf-8",
+    )
+
+    payload = _sample_summary_json(
+        req_id="req_run_1",
+        run_id="e2e_dev_env",
+        base_url=base_url,
+        snapshot=snap,
+        passed=True,
+    )
+    _write_fake_af_e2e(
+        repo_path / "node_modules" / ".bin",
+        f"""
+import os, pathlib
+assert os.environ.get("E2E_AUTH_PASS") == "test_pw_secret_123"
+assert os.environ.get("OPENAI_API_KEY") == "sk-test-vision-key-456"
+out = pathlib.Path(os.environ["E2E_OUTPUT_DIR"])
+(out / "summary.json").write_text({payload!r}, encoding="utf-8")
+""",
+    )
+
+    out_dir = store.root / "e2e_runs" / "req_run_1" / "e2e_dev_env"
+    res = await E2eRunner(store).execute(
+        E2eRunConfig(
+            requirement_id="req_run_1",
+            e2e_run_id="e2e_dev_env",
+            repo_id="web-app",
+            repo_path=repo_path,
+            worktree_path=worktree_path,
+            output_dir=out_dir,
+            base_url=base_url,
+            environment_confirmed=True,
+            snapshot=snap,
+            required_case_ids=["REQ-1-UI"],
+            env_overrides={
+                "E2E_AUTH_PASS": "test_pw_secret_123",
+                "E2E_AUTH_COOKIE": "sid=cookie_secret_456",
+                "OPENAI_API_KEY": "sk-test-vision-key-456",
+            },
+            frontend_service_mode="managed",
+            dev_server_command=[sys.executable, str(dev_script)],
+            dev_server_env={
+                "VITE_API_BASE_URL": "http://backend.staging.local:8080",
+                "VITE_INTERNAL_TOKEN": "dev_tok_secret_987",
+            },
+            dev_server_ready_timeout_sec=5.0,
+        )
+    )
+    assert res.status == "passed"
+
+    dev_env = json.loads(dev_env_dump.read_text(encoding="utf-8"))
+    assert dev_env["VITE_API_BASE_URL"] == "http://backend.staging.local:8080"
+    assert "E2E_AUTH_PASS" not in dev_env
+    assert "E2E_AUTH_COOKIE" not in dev_env
+    assert "OPENAI_API_KEY" not in dev_env
+
+    dev_log = (out_dir / "dev-server.log").read_text(encoding="utf-8")
+    assert "tok_dev_secret_12345" not in dev_log
+    assert "pw_url_777" not in dev_log
+    assert "ck_9999" not in dev_log
+    assert "dev_tok_secret_987" not in dev_log
+    assert "***" in dev_log
+
+
+@pytest.mark.asyncio
+async def test_c16_managed_mode_refuses_occupied_port_and_external_never_killed(
+    tmp_path: Path,
+) -> None:
+    """C16 (P1-2): Managed mode refuses occupied port without killing owner; external mode keeps user server alive."""
+    store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
+    plan = store.get("req_run_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": sha}, plan.e2e_test_plan, revision=1)
+
+    class _UserHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"user-owned-service")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _UserHandler)
+    user_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # 1. Managed mode MUST refuse to silently reuse an occupied port
+        with pytest.raises(RuntimeError, match="already occupied"):
+            await E2eRunner(store).execute(
+                E2eRunConfig(
+                    requirement_id="req_run_1",
+                    e2e_run_id="e2e_port_conflict",
+                    repo_id="web-app",
+                    repo_path=repo_path,
+                    worktree_path=worktree_path,
+                    output_dir=store.root / "e2e_runs" / "req_run_1" / "e2e_port_conflict",
+                    base_url=user_url,
+                    environment_confirmed=True,
+                    snapshot=snap,
+                    required_case_ids=["REQ-1-UI"],
+                    frontend_service_mode="managed",
+                    dev_server_command=[sys.executable, "-c", "import time; time.sleep(10)"],
+                )
+            )
+        saved_conflict, _ = store.get_e2e_run("req_run_1", "e2e_port_conflict")
+        assert saved_conflict.status == "error"
+
+        # 2. User service MUST still be alive and serving requests
+        import urllib.request
+
+        with urllib.request.urlopen(user_url, timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"user-owned-service"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_c17_managed_dev_server_pid_persistence_and_crash_recovery(tmp_path: Path) -> None:
+    """C17 (P1-2): Managed dev server PID/PGID is persisted and killed by recovery; external service is never killed."""
+    store, _, worktree_path, _ = _setup_store_with_req(tmp_path)
+    t0 = datetime.now(timezone.utc) - timedelta(seconds=5)
+
+    # 1. Orphaned managed dev server -> recovery MUST kill dev_server_pgid and remove runner.pid.json
+    managed_dir = store.root / "e2e_runs" / "req_run_1" / "e2e_orphan_dev"
+    managed_dir.mkdir(parents=True)
+    dev_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    dev_pgid = os.getpgid(dev_proc.pid)
+    (managed_dir / "runner.pid.json").write_text(
+        json.dumps(
+            {
+                "requirement_id": "req_run_1",
+                "e2e_run_id": "e2e_orphan_dev",
+                "worktree_path": str(worktree_path),
+                "dev_server_managed": True,
+                "dev_server_pid": dev_proc.pid,
+                "dev_server_pgid": dev_pgid,
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.create_e2e_run(
+        E2eRunSummary(
+            e2e_run_id="e2e_orphan_dev",
+            sequence=1,
+            requirement_id="req_run_1",
+            repo_id="web-app",
+            status="running",
+            report_dir=str(managed_dir),
+            started_at=t0,
+        )
+    )
+
+    # 2. External service with dev_server_managed=False -> recovery MUST NOT kill its pgid
+    ext_dir = store.root / "e2e_runs" / "req_run_1" / "e2e_orphan_ext"
+    ext_dir.mkdir(parents=True)
+    ext_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    ext_pgid = os.getpgid(ext_proc.pid)
+    (ext_dir / "runner.pid.json").write_text(
+        json.dumps(
+            {
+                "requirement_id": "req_run_1",
+                "e2e_run_id": "e2e_orphan_ext",
+                "worktree_path": str(worktree_path),
+                "dev_server_managed": False,
+                "dev_server_pid": ext_proc.pid,
+                "dev_server_pgid": ext_pgid,
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.create_e2e_run(
+        E2eRunSummary(
+            e2e_run_id="e2e_orphan_ext",
+            sequence=2,
+            requirement_id="req_run_1",
+            repo_id="web-app",
+            status="running",
+            report_dir=str(ext_dir),
+            started_at=t0,
+        )
+    )
+
+    reaper = Thread(target=dev_proc.wait, daemon=True)
+    reaper.start()
+    try:
+        recovered = await recover_stale_e2e_runs(store, store.root / "e2e_runs")
+        reaper.join(timeout=2)
+        assert {r.e2e_run_id for r in recovered} == {"e2e_orphan_dev", "e2e_orphan_ext"}
+        assert not is_pgid_alive(dev_pgid)
+        assert not (managed_dir / "runner.pid.json").exists()
+        # External user service MUST still be alive!
+        assert is_pgid_alive(ext_pgid)
+    finally:
+        ext_proc.kill()
+        ext_proc.wait(timeout=2)
+        try:
+            dev_proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            dev_proc.kill()
