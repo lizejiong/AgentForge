@@ -269,6 +269,80 @@ class RequirementStore:
             )
         return updated, True
 
+    def create_e2e_run(self, summary: E2eRunSummary) -> E2eRunSummary:
+        """Create a brand-new non-terminal E2E run record; rejects duplicate (requirement_id, e2e_run_id)."""
+        if summary.status not in {"queued", "running"}:
+            raise ValueError(f"create_e2e_run requires non-terminal status, got {summary.status!r}")
+        with self.connect(write=True) as conn:
+            self._load(conn, summary.requirement_id)
+            exists = conn.execute(
+                "SELECT 1 FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (summary.requirement_id, summary.e2e_run_id),
+            ).fetchone()
+            if exists is not None:
+                raise ValueError(
+                    f"E2E 运行 {summary.e2e_run_id} 在需求 {summary.requirement_id} 下已存在，禁止重复创建或覆盖。"
+                )
+            row = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM e2e_runs WHERE requirement_id = ?",
+                (summary.requirement_id,),
+            ).fetchone()
+            next_seq = int(row[0]) if row else 1
+            to_save = summary.model_copy(update={"sequence": next_seq})
+            conn.execute(
+                """
+                INSERT INTO e2e_runs (
+                    requirement_id, e2e_run_id, sequence, summary_json, detail_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    to_save.requirement_id,
+                    to_save.e2e_run_id,
+                    to_save.sequence,
+                    to_save.model_dump_json(),
+                    None,
+                ),
+            )
+        return to_save
+
+    def update_e2e_run_state(
+        self,
+        summary: E2eRunSummary,
+        detail: E2eRunDetail | None = None,
+    ) -> E2eRunSummary:
+        """Update an existing non-terminal E2E run, preserving sequence and enforcing terminal immutability."""
+        with self.connect(write=True) as conn:
+            self._load(conn, summary.requirement_id)
+            row = conn.execute(
+                "SELECT summary_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (summary.requirement_id, summary.e2e_run_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"E2E run not found: {summary.e2e_run_id}")
+            existing = E2eRunSummary.model_validate_json(row[0])
+            if existing.status not in {"queued", "running"}:
+                raise ValueError(
+                    f"E2E 运行 {summary.e2e_run_id} 已处于终态 {existing.status!r}，禁止覆盖。"
+                )
+            to_save = summary.model_copy(update={"sequence": existing.sequence})
+            if detail is not None:
+                detail = detail.model_copy(update={"summary": to_save})
+            detail_json = detail.model_dump_json() if detail is not None else None
+            conn.execute(
+                """
+                UPDATE e2e_runs
+                SET summary_json = ?, detail_json = COALESCE(?, detail_json)
+                WHERE requirement_id = ? AND e2e_run_id = ?
+                """,
+                (
+                    to_save.model_dump_json(),
+                    detail_json,
+                    to_save.requirement_id,
+                    to_save.e2e_run_id,
+                ),
+            )
+        return to_save
+
     def save_e2e_run(
         self,
         summary: E2eRunSummary,
