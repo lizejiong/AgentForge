@@ -7,6 +7,11 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "files": [
+    "dist/src/**",
+    "schemas/**",
+    "fixtures/golden/**"
+  ],
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "exports": {
@@ -17,10 +22,11 @@
     "./schemas/*": "./schemas/*"
   },
   "bin": {
-    "af-e2e": "./dist/src/cli.js"
+    "af-e2e": "./dist/src/bin.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"require('fs').chmodSync('dist/src/bin.js', 0o755)\"",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/unit/*.test.js",
     "test:integration": "npm run build && node --test dist/tests/integration/*.test.js"

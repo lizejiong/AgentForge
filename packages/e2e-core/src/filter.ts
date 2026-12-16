@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   AcceptanceManifestV1,
   DiscoveredCase,
@@ -39,6 +40,29 @@ export function assertUniqueCases(cases: readonly DiscoveredCase[]): void {
   }
 }
 
+function matchesRequirementExact(c: DiscoveredCase, requirementId: string): boolean {
+  const reqId = requirementId.trim();
+  if (!reqId) return false;
+
+  // 1. Exact case_id or strict prefix `<REQ-ID>-`
+  if (c.caseId === reqId || c.caseId.startsWith(`${reqId}-`)) return true;
+
+  // 2. Exact requirement tag `@<REQ-ID>`
+  if (c.tags.includes(`@${reqId}`)) return true;
+
+  // 3. Exact spec filename stem (`<REQ-ID>.spec.yaml` or `<REQ-ID>-*.spec.yaml`)
+  const baseName = path.basename(c.filePath);
+  if (
+    baseName === `${reqId}.spec.yaml` ||
+    baseName === `${reqId}.spec.yml` ||
+    baseName.startsWith(`${reqId}-`)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function filterCases(
   allCases: readonly DiscoveredCase[],
   options: CaseFilterOptions,
@@ -47,8 +71,16 @@ export function filterCases(
 
   const explicitCaseIds = new Set((options.caseIds ?? []).map((id) => id.trim()).filter(Boolean));
   const manifestCaseIds = new Set(options.manifest?.required_case_ids ?? []);
+  const reqId = options.requirementId?.trim() || '';
   const explicitTags = (options.tags ?? []).map((t) => t.trim()).filter(Boolean);
   const grepRegex = options.grep ? new RegExp(options.grep, 'i') : null;
+
+  // P0-2: scope=req MUST NOT silently degrade to running all cases when no selector is provided
+  if (options.scope === 'req' && manifestCaseIds.size === 0 && !reqId && explicitCaseIds.size === 0) {
+    throw new Error(
+      'scope="req" requires --manifest, --requirement, or at least one --case-id (refusing to fall back to all cases)',
+    );
+  }
 
   return allCases.filter((c) => {
     // 1. Scope filtering
@@ -57,13 +89,12 @@ export function filterCases(
     } else if (options.scope === 'req') {
       if (manifestCaseIds.size > 0) {
         if (!manifestCaseIds.has(c.caseId)) return false;
-      } else if (options.requirementId) {
-        const reqTag = `@${options.requirementId}`;
-        const matchesReq =
-          c.caseId.startsWith(`${options.requirementId}-`) ||
-          c.tags.includes(reqTag) ||
-          c.filePath.includes(options.requirementId);
-        if (!matchesReq && explicitCaseIds.size === 0) return false;
+      } else if (reqId) {
+        if (!matchesRequirementExact(c, reqId) && !explicitCaseIds.has(c.caseId)) {
+          return false;
+        }
+      } else if (explicitCaseIds.size > 0) {
+        if (!explicitCaseIds.has(c.caseId)) return false;
       }
     }
 

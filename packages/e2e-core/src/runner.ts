@@ -3,12 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   chromium,
-  request as pwRequest,
   type Browser,
   type BrowserContext,
   type Page,
 } from 'playwright-core';
-import { CookieAuthProvider, cookiesToHeader } from './auth.js';
+import { CookieAuthProvider, createScopedApiClient, type ScopedApiClient } from './auth.js';
 import { E2eEnvConfig } from './env.js';
 import { filterCases } from './filter.js';
 import {
@@ -24,6 +23,7 @@ import {
   parseSpecFile,
   type ParsedSpecDocument,
 } from './spec-parser.js';
+import { redactText } from './trace.js';
 import {
   AcceptanceManifestV1,
   AuthProvider,
@@ -54,6 +54,7 @@ export interface AttemptArtifactHooks {
     caseId: string;
     attempt: number;
     traceId: string;
+    sensitive: boolean;
     errorSummary: string;
     failedRequests: FailedRequest[];
     consoleErrors: string[];
@@ -68,6 +69,28 @@ export interface AttemptArtifactHooks {
     videoStrategy: E2eEnvConfig['video'];
   }) => Promise<{ videoStatus: E2eVideoStatus; videoPath: string | null }>;
   onWriteReport?: (outputDir: string, summary: E2eSummaryReportV1) => Promise<void>;
+}
+
+export interface ExecutionPlanOptions {
+  scope: E2eScope;
+  requirementId?: string;
+  manifest?: AcceptanceManifestV1 | null;
+  specFiles?: string[];
+  specDir?: string;
+  caseIds?: string[];
+  tags?: string[];
+  grep?: string;
+}
+
+export interface ExecutionPlan {
+  specFiles: string[];
+  docsByFile: Map<string, ParsedSpecDocument>;
+  allCases: DiscoveredCase[];
+  selectedCases: DiscoveredCase[];
+  effectiveRequirementId: string;
+  needsBrowser: boolean;
+  needsVisionModel: boolean;
+  missingRequiredCaseIds: string[];
 }
 
 export interface RunE2eSuiteOptions {
@@ -90,26 +113,52 @@ function makeTraceId(runId: string, slug: string, attempt: number): string {
   return `af-${runId}-${slug}-a${attempt}-${rand}`;
 }
 
-export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSummaryReportV1> {
-  const { config, scope, manifest = null } = options;
-  const hooks = options.hooks ?? createDefaultArtifactHooks(config.baseUrl);
-  fs.mkdirSync(config.outputDir, { recursive: true });
-  fs.mkdirSync(config.cacheDir, { recursive: true });
+export function validateManifestConsistency(
+  manifest: AcceptanceManifestV1 | null | undefined,
+  explicitRequirementId?: string,
+): void {
+  if (!manifest) return;
+  const reqId = explicitRequirementId?.trim();
+  if (reqId && manifest.requirement_id && reqId !== manifest.requirement_id) {
+    throw new Error(
+      `Manifest requirement_id "${manifest.requirement_id}" does not match requested requirement "${reqId}".`,
+    );
+  }
+}
 
-  // 1. Discover & parse YAML spec files
-  const specFiles = options.specFiles ?? discoverSpecFiles(options.specDir ?? path.join(process.cwd(), 'e2e', 'specs'));
+/**
+ * Unified discovery, manifest consistency validation, filtering, and dependency detection
+ * shared by `run`, `preflight`, and `run --dry-run` (P1-7, P1-8).
+ */
+export function prepareExecutionPlan(options: ExecutionPlanOptions): ExecutionPlan {
+  const { scope, manifest = null } = options;
+  validateManifestConsistency(manifest, options.requirementId);
+
+  const effectiveRequirementId = options.requirementId?.trim() || manifest?.requirement_id || '';
+  const specFiles =
+    options.specFiles ?? discoverSpecFiles(options.specDir ?? path.join(process.cwd(), 'e2e', 'specs'));
   const docsByFile = new Map<string, ParsedSpecDocument>();
   const allCases: DiscoveredCase[] = [];
+
   for (const f of specFiles) {
     const parsed = parseSpecFile(f);
     docsByFile.set(f, parsed);
     allCases.push(...parsed.cases);
   }
 
-  // 2. Filter cases deterministically
+  const allCaseIdSet = new Set(allCases.map((c) => c.caseId));
+  const missingRequiredCaseIds: string[] = [];
+  if (manifest) {
+    for (const requiredId of manifest.required_case_ids) {
+      if (!allCaseIdSet.has(requiredId)) {
+        missingRequiredCaseIds.push(requiredId);
+      }
+    }
+  }
+
   const selectedCases = filterCases(allCases, {
     scope,
-    requirementId: config.requirementId || manifest?.requirement_id,
+    requirementId: effectiveRequirementId || undefined,
     manifest,
     caseIds: options.caseIds,
     tags: options.tags,
@@ -119,7 +168,51 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
   const needsBrowser = selectedCases.some((c) => c.kind !== 'api_flow');
   const needsVisionModel = selectedCases.some((c) => c.kind !== 'api_flow' && c.usesMidsceneAi);
 
-  // 3. Preflight checks
+  return {
+    specFiles,
+    docsByFile,
+    allCases,
+    selectedCases,
+    effectiveRequirementId,
+    needsBrowser,
+    needsVisionModel,
+    missingRequiredCaseIds,
+  };
+}
+
+export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSummaryReportV1> {
+  const { config, scope, manifest = null } = options;
+  const extraSecrets: readonly (string | undefined)[] = [
+    config.authPass,
+    config.authCookie,
+    config.openaiApiKey,
+    process.env.OPENAI_API_KEY,
+  ];
+  const hooks = options.hooks ?? createDefaultArtifactHooks(config.baseUrl, extraSecrets);
+  fs.mkdirSync(config.outputDir, { recursive: true });
+  fs.mkdirSync(config.cacheDir, { recursive: true });
+
+  // 1. Unified discovery, manifest validation, filtering & dependency detection
+  const plan = prepareExecutionPlan({
+    scope,
+    requirementId: config.requirementId,
+    manifest,
+    specFiles: options.specFiles,
+    specDir: options.specDir,
+    caseIds: options.caseIds,
+    tags: options.tags,
+    grep: options.grep,
+  });
+
+  if (plan.missingRequiredCaseIds.length > 0) {
+    throw new Error(
+      `Manifest requires missing case_id(s) not found in specs: ${plan.missingRequiredCaseIds.join(', ')}`,
+    );
+  }
+
+  const { docsByFile, selectedCases, needsBrowser, needsVisionModel, effectiveRequirementId } = plan;
+
+  // 2. Preflight checks
   if (!options.skipPreflight) {
     const preflight = await runPreflight({
       config,
@@ -127,20 +220,23 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
       needsVisionModel,
     });
     if (!preflight.ok) {
-      const reasons = preflight.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.message}`).join('; ');
-      throw new Error(`Preflight failed: ${reasons}`);
+      const reasons = preflight.checks
+        .filter((c) => !c.ok)
+        .map((c) => `${c.name}: ${c.message}`)
+        .join('; ');
+      throw new Error(redactText(`Preflight failed: ${reasons}`, 1000, extraSecrets));
     }
   }
 
-  // 4. Initialize isolated MidsceneAdapter
+  // 3. Initialize isolated MidsceneAdapter
   const adapter = new MidsceneAdapter({ customNodes: options.customNodes });
 
-  // 5. Authenticate via API-first AuthProvider BEFORE launching browser/recording
+  // 4. Authenticate via API-first AuthProvider BEFORE launching browser/recording
   const authProvider = options.authProvider ?? new CookieAuthProvider(config);
   const authResult = await authProvider.authenticate('default', config.baseUrl);
   const sharedCookies: E2eCookie[] = authResult.cookies;
 
-  // 6. Launch Chromium lazily ONLY if at least one selected case needs a browser
+  // 5. Launch Chromium lazily ONLY if at least one selected case needs a browser
   let browser: Browser | null = null;
   if (needsBrowser) {
     browser = await chromium.launch({
@@ -180,63 +276,59 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
         const traceId = makeTraceId(config.runId, c.slug, attemptIdx);
         const failedRequests: FailedRequest[] = [];
         const consoleErrors: string[] = [];
-
-        const cookieHeader = cookiesToHeader(sharedCookies);
-        const caseApi = await pwRequest.newContext({
-          baseURL: config.baseUrl,
-          extraHTTPHeaders: {
-            'X-Trace-Id': traceId,
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-          },
-        });
-
         const shouldRecordVideo =
           c.kind !== 'api_flow' && !c.sensitive && config.video !== 'off';
 
+        let caseApi: ScopedApiClient | null = null;
         let browserContext: BrowserContext | null = null;
         let page: Page | null = null;
-
-        if (c.kind !== 'api_flow' && browser) {
-          browserContext = await browser.newContext({
-            ...(shouldRecordVideo ? { recordVideo: { dir: attemptDir } } : {}),
-          });
-          if (sharedCookies.length > 0) {
-            await browserContext.addCookies(sharedCookies);
-          }
-          page = await browserContext.newPage();
-
-          if (hooks.onPageCreated) {
-            await hooks.onPageCreated({ page, traceId, failedRequests, consoleErrors });
-          }
-        }
-
-        const execContext: E2eExecutionContext = {
-          baseUrl: config.baseUrl,
-          traceId,
-          api: caseApi,
-          page,
-          state: {},
-          cacheDir: config.cacheDir,
-          cacheStrategy: config.cacheStrategy,
-          openaiApiKey: config.openaiApiKey,
-        };
-
-        // Write normalized single-case YAML into attemptDir (never touches business repo)
-        const normalizedYaml = buildNormalizedSingleCaseYaml(doc, c);
-        const normYamlPath = path.join(attemptDir, '.normalized.spec.yaml');
-        fs.writeFileSync(normYamlPath, normalizedYaml, 'utf-8');
+        let execContext: E2eExecutionContext | null = null;
 
         const attemptStart = Date.now();
-        let attemptPassed = false;
+        let attemptStatus: 'passed' | 'failed' | 'error' = 'failed';
         let attemptError = '';
         let screenshotPath: string | null = null;
         let videoStatus: E2eVideoStatus = 'not_recorded';
         let videoPath: string | null = null;
 
         try {
+          caseApi = await createScopedApiClient(config.baseUrl, traceId, sharedCookies);
+
+          if (c.kind !== 'api_flow' && browser) {
+            browserContext = await browser.newContext({
+              ...(shouldRecordVideo ? { recordVideo: { dir: attemptDir } } : {}),
+            });
+            if (sharedCookies.length > 0) {
+              await browserContext.addCookies(sharedCookies);
+            }
+            page = await browserContext.newPage();
+
+            if (hooks.onPageCreated) {
+              await hooks.onPageCreated({ page, traceId, failedRequests, consoleErrors });
+            }
+          }
+
+          execContext = {
+            baseUrl: config.baseUrl,
+            traceId,
+            cacheId: c.caseId,
+            api: caseApi,
+            page,
+            state: {},
+            cacheDir: config.cacheDir,
+            cacheStrategy: config.cacheStrategy,
+            openaiApiKey: config.openaiApiKey,
+          };
+
+          // Write normalized single-case YAML into attemptDir (never touches business repo)
+          const normalizedYaml = buildNormalizedSingleCaseYaml(doc, c);
+          const normYamlPath = path.join(attemptDir, '.normalized.spec.yaml');
+          fs.writeFileSync(normYamlPath, normalizedYaml, 'utf-8');
+
           const collected = adapter.collectDocument(c.filePath, normYamlPath, process.env);
           const execRes = await adapter.runDocument(collected, execContext, {
             onBeforeTeardownFailure: async (errSummary) => {
+              const safeErr = redactText(errSummary, 1000, extraSecrets);
               if (hooks.onFailureBeforeTeardown) {
                 const res = await hooks.onFailureBeforeTeardown({
                   page,
@@ -245,7 +337,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
                   caseId: c.caseId,
                   attempt: attemptIdx,
                   traceId,
-                  errorSummary: errSummary,
+                  sensitive: c.sensitive,
+                  errorSummary: safeErr,
                   failedRequests,
                   consoleErrors,
                 });
@@ -253,21 +346,47 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
               }
             },
           });
-          attemptPassed = execRes.passed;
-          attemptError = execRes.errorSummary;
+          attemptStatus = execRes.status;
+          attemptError = redactText(execRes.errorSummary, 1000, extraSecrets);
+        } catch (err) {
+          // P1-3: Classify setup/parse/infrastructure errors as 'error' and preserve completed cases
+          attemptStatus = 'error';
+          const rawMsg = (err as Error)?.message || String(err);
+          attemptError = redactText(rawMsg, 1000, extraSecrets);
+          if (hooks.onFailureBeforeTeardown) {
+            const res = await hooks
+              .onFailureBeforeTeardown({
+                page,
+                attemptDir,
+                outputDir: config.outputDir,
+                caseId: c.caseId,
+                attempt: attemptIdx,
+                traceId,
+                sensitive: c.sensitive,
+                errorSummary: attemptError,
+                failedRequests,
+                consoleErrors,
+              })
+              .catch(() => ({ screenshotPath: null }));
+            screenshotPath = res.screenshotPath;
+          }
         } finally {
-          await adapter.destroyAgent(execContext);
+          if (execContext) {
+            await adapter.destroyAgent(execContext).catch(() => {});
+          }
 
           if (hooks.onFinalizeVideo) {
-            const vidRes = await hooks.onFinalizeVideo({
-              page,
-              browserContext,
-              attemptDir,
-              outputDir: config.outputDir,
-              shouldRecordVideo,
-              attemptPassed,
-              videoStrategy: config.video,
-            });
+            const vidRes = await hooks
+              .onFinalizeVideo({
+                page,
+                browserContext,
+                attemptDir,
+                outputDir: config.outputDir,
+                shouldRecordVideo,
+                attemptPassed: attemptStatus === 'passed',
+                videoStrategy: config.video,
+              })
+              .catch(() => ({ videoStatus: 'record_failed' as E2eVideoStatus, videoPath: null }));
             videoStatus = vidRes.videoStatus;
             videoPath = vidRes.videoPath;
           } else {
@@ -275,7 +394,9 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
             if (browserContext) await browserContext.close().catch(() => {});
           }
 
-          await caseApi.dispose().catch(() => {});
+          if (caseApi) {
+            await caseApi.dispose().catch(() => {});
+          }
         }
 
         const attemptDurationMs = Date.now() - attemptStart;
@@ -283,7 +404,7 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
 
         attempts.push({
           attempt: attemptIdx,
-          status: attemptPassed ? 'passed' : 'failed',
+          status: attemptStatus,
           duration_ms: attemptDurationMs,
           trace_id: traceId,
           error_summary: attemptError,
@@ -292,7 +413,7 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
           screenshot_path: screenshotPath,
         });
 
-        finalStatus = attemptPassed ? 'passed' : 'failed';
+        finalStatus = attemptStatus;
         finalTraceId = traceId;
         finalErrorSummary = attemptError;
         finalFailedRequests = failedRequests;
@@ -301,7 +422,7 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
         finalVideoPath = videoPath;
         finalScreenshotPath = screenshotPath;
 
-        if (attemptPassed) break;
+        if (attemptStatus === 'passed') break;
       }
 
       caseResults.push({
@@ -326,8 +447,45 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     }
   } finally {
     if (browser) await browser.close().catch(() => {});
+
+    const counts: E2eCounts = {
+      total: caseResults.length,
+      passed: caseResults.filter((r) => r.status === 'passed').length,
+      failed: caseResults.filter((r) => r.status === 'failed').length,
+      skipped: caseResults.filter((r) => r.status === 'skipped').length,
+      error: caseResults.filter((r) => r.status === 'error').length,
+    };
+
+    const summary: E2eSummaryReportV1 = E2eSummaryReportV1Schema.parse({
+      schema_version: REPORT_SCHEMA_VERSION,
+      e2e_run_id: config.runId,
+      requirement_id: effectiveRequirementId,
+      repo_id: manifest?.repo_id ?? null,
+      scope,
+      base_url: config.baseUrl,
+      auth_mode: config.authMode,
+      browser_launched: needsBrowser,
+      snapshot: manifest?.snapshot ?? null,
+      started_at: startedAt,
+      finished_at: new Date().toISOString(),
+      duration_ms: Date.now() - suiteStart,
+      counts,
+      cases: caseResults,
+    });
+
+    // Always persist summary.json atomically even on unexpected aborts (P1-3)
+    if (hooks.onWriteReport) {
+      await hooks.onWriteReport(config.outputDir, summary).catch(() => {});
+    } else {
+      fs.writeFileSync(
+        path.join(config.outputDir, 'summary.json'),
+        JSON.stringify(summary, null, 2),
+        'utf-8',
+      );
+    }
   }
 
+  // Re-read the finalized summary object by returning freshly built validated report
   const counts: E2eCounts = {
     total: caseResults.length,
     passed: caseResults.filter((r) => r.status === 'passed').length,
@@ -336,10 +494,10 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     error: caseResults.filter((r) => r.status === 'error').length,
   };
 
-  const summary: E2eSummaryReportV1 = E2eSummaryReportV1Schema.parse({
+  return E2eSummaryReportV1Schema.parse({
     schema_version: REPORT_SCHEMA_VERSION,
     e2e_run_id: config.runId,
-    requirement_id: config.requirementId || manifest?.requirement_id || '',
+    requirement_id: effectiveRequirementId,
     repo_id: manifest?.repo_id ?? null,
     scope,
     base_url: config.baseUrl,
@@ -352,12 +510,4 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     counts,
     cases: caseResults,
   });
-
-  if (hooks.onWriteReport) {
-    await hooks.onWriteReport(config.outputDir, summary);
-  } else {
-    fs.writeFileSync(path.join(config.outputDir, 'summary.json'), JSON.stringify(summary, null, 2), 'utf-8');
-  }
-
-  return summary;
 }

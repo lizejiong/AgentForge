@@ -85,6 +85,7 @@ def test_scaffold_is_idempotent_and_preserves_custom_scripts_and_files(tmp_path:
     # Existing script must NOT be overwritten
     assert pkg["scripts"]["test:e2e:req"] == "custom-e2e-cmd"
     assert "test:e2e:p0" in pkg["scripts"]
+    assert pkg["scripts"]["e2e:spec"] == "af-e2e spec --nodes-module e2e/nodes/index.mjs"
     assert pkg["devDependencies"][DEFAULT_CORE_PACKAGE_NAME] == DEFAULT_CORE_PACKAGE_SPEC
 
     # Modify a generated template file, then re-run without --force -> must skip

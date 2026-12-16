@@ -42,12 +42,19 @@ export async function captureFailureEvidence(args: {
   caseId: string;
   attempt: number;
   traceId: string;
+  sensitive: boolean;
   errorSummary: string;
   failedRequests: FailedRequest[];
   consoleErrors: string[];
+  extraSecrets?: readonly (string | undefined)[];
 }): Promise<{ screenshotPath: string | null }> {
   let screenshotPath: string | null = null;
-  if (args.page && !args.page.isClosed()) {
+  let screenshotSkippedReason: string | undefined;
+
+  // P1-6: Sensitive cases disable failure screenshots by default
+  if (args.sensitive) {
+    screenshotSkippedReason = 'sensitive_case';
+  } else if (args.page && !args.page.isClosed()) {
     const shotFile = path.join(args.attemptDir, 'failure.png');
     try {
       await args.page.screenshot({ path: shotFile, fullPage: true });
@@ -57,14 +64,18 @@ export async function captureFailureEvidence(args: {
     }
   }
 
-  const meta = {
+  const meta: Record<string, unknown> = {
     case_id: args.caseId,
     attempt: args.attempt,
     trace_id: args.traceId,
-    error_summary: redactText(args.errorSummary, 1000),
+    sensitive: args.sensitive,
+    error_summary: redactText(args.errorSummary, 1000, args.extraSecrets),
     failed_requests: args.failedRequests,
     console_errors: args.consoleErrors,
   };
+  if (screenshotSkippedReason) {
+    meta.screenshot_skipped_reason = screenshotSkippedReason;
+  }
   writeFileAtomic(path.join(args.attemptDir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`);
 
   return { screenshotPath };
@@ -80,15 +91,15 @@ export async function finalizeAttemptVideo(args: {
   videoStrategy: E2eEnvConfig['video'];
 }): Promise<{ videoStatus: E2eVideoStatus; videoPath: string | null }> {
   let rawVideoPath: string | null = null;
+  const video = args.page && args.shouldRecordVideo ? args.page.video() : null;
   if (args.page) {
-    const video = args.page.video();
     await args.page.close().catch(() => {});
-    if (video && args.shouldRecordVideo) {
-      rawVideoPath = await video.path().catch(() => null);
-    }
   }
   if (args.browserContext) {
     await args.browserContext.close().catch(() => {});
+  }
+  if (video) {
+    rawVideoPath = await video.path().catch(() => null);
   }
 
   if (!args.shouldRecordVideo) {
@@ -112,12 +123,23 @@ export async function finalizeAttemptVideo(args: {
   return { videoStatus: 'playable', videoPath: relPath };
 }
 
-export function createDefaultArtifactHooks(baseUrl: string): AttemptArtifactHooks {
+export function createDefaultArtifactHooks(
+  baseUrl: string,
+  extraSecrets: readonly (string | undefined)[] = [],
+): AttemptArtifactHooks {
   return {
     onPageCreated: async ({ page, traceId, failedRequests, consoleErrors }) => {
-      await attachPageTracing({ page, baseUrl, traceId, failedRequests, consoleErrors });
+      await attachPageTracing({
+        page,
+        baseUrl,
+        traceId,
+        failedRequests,
+        consoleErrors,
+        extraSecrets,
+      });
     },
-    onFailureBeforeTeardown: async (args) => captureFailureEvidence(args),
+    onFailureBeforeTeardown: async (args) =>
+      captureFailureEvidence({ ...args, extraSecrets }),
     onFinalizeVideo: async (args) => finalizeAttemptVideo(args),
     onWriteReport: async (outputDir, summary) => {
       writeSummaryReportAtomic(outputDir, summary);

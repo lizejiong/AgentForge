@@ -1,4 +1,8 @@
-import { request as pwRequest } from 'playwright-core';
+import {
+  request as pwRequest,
+  type APIRequestContext,
+  type APIResponse,
+} from 'playwright-core';
 import { E2eEnvConfig } from './env.js';
 import { AuthProvider, E2eCookie } from './types.js';
 
@@ -53,7 +57,6 @@ export function parseSetCookieHeader(setCookieHeader: string, baseUrl: string): 
     } else if (key === 'path' && val) {
       cookie.path = val;
     } else if (key === 'domain' && val) {
-      // Preserve explicit domain when compatible, strip leading dot for Playwright addCookies
       const normalizedDomain = val.replace(/^\./, '');
       if (
         origin.hostname === normalizedDomain ||
@@ -77,8 +80,107 @@ export function parseSetCookieHeader(setCookieHeader: string, baseUrl: string): 
   return cookie;
 }
 
-export function cookiesToHeader(cookies: readonly E2eCookie[]): string {
-  return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+export function cookiesMatchingUrl(cookies: readonly E2eCookie[], targetUrl: URL, baseOrigin: string): string {
+  // Strict same-origin guard: never attach auth cookies to third-party origins
+  if (targetUrl.origin !== baseOrigin) {
+    return '';
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const matched = cookies.filter((c) => {
+    if (c.expires !== undefined && c.expires < nowSec) return false;
+    if (c.secure && targetUrl.protocol !== 'https:') return false;
+    const cookiePath = c.path || '/';
+    if (!targetUrl.pathname.startsWith(cookiePath)) return false;
+    if (c.domain) {
+      const host = targetUrl.hostname;
+      if (host !== c.domain && !host.endsWith(`.${c.domain}`)) return false;
+    }
+    return true;
+  });
+  return matched.map((c) => `${c.name}=${c.value}`).join('; ');
+}
+
+export interface ScopedApiRequestOptions {
+  data?: unknown;
+  headers?: Record<string, string>;
+  params?: Record<string, string | number | boolean>;
+  timeout?: number;
+}
+
+/**
+ * Memory-only same-origin API client wrapping Playwright's APIRequestContext.
+ * Never sets a global Cookie header; attaches Cookie and X-Trace-Id ONLY to requests
+ * targeting the configured same-origin E2E_BASE_URL, preventing credential leakage.
+ */
+export class ScopedApiClient {
+  private readonly raw: APIRequestContext;
+  private readonly baseUrl: string;
+  private readonly baseOrigin: string;
+  private readonly traceId: string;
+  private readonly cookies: E2eCookie[];
+
+  constructor(
+    raw: APIRequestContext,
+    baseUrl: string,
+    traceId: string,
+    cookies: readonly E2eCookie[],
+  ) {
+    this.raw = raw;
+    this.baseUrl = baseUrl;
+    this.baseOrigin = new URL(baseUrl).origin;
+    this.traceId = traceId;
+    this.cookies = cookies.map((c) => ({ ...c }));
+  }
+
+  private buildHeaders(urlOrPath: string, extra?: Record<string, string>): Record<string, string> {
+    const resolved = new URL(urlOrPath, `${this.baseUrl}/`);
+    const headers: Record<string, string> = { ...(extra ?? {}) };
+    if (resolved.origin === this.baseOrigin) {
+      headers['X-Trace-Id'] = headers['X-Trace-Id'] || this.traceId;
+      const cookieStr = cookiesMatchingUrl(this.cookies, resolved, this.baseOrigin);
+      if (cookieStr && !headers.Cookie && !headers.cookie) {
+        headers.Cookie = cookieStr;
+      }
+    }
+    return headers;
+  }
+
+  public async get(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
+    return this.raw.get(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async post(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
+    return this.raw.post(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async put(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
+    return this.raw.put(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async patch(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
+    return this.raw.patch(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async delete(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
+    return this.raw.delete(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async fetch(url: string, opts?: ScopedApiRequestOptions & { method?: string }): Promise<APIResponse> {
+    return this.raw.fetch(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+  }
+
+  public async dispose(): Promise<void> {
+    await this.raw.dispose();
+  }
+}
+
+export async function createScopedApiClient(
+  baseUrl: string,
+  traceId: string,
+  cookies: readonly E2eCookie[],
+): Promise<ScopedApiClient> {
+  const raw = await pwRequest.newContext({ baseURL: baseUrl });
+  return new ScopedApiClient(raw, baseUrl, traceId, cookies);
 }
 
 /**

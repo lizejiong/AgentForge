@@ -1,4 +1,4 @@
-"""CLI subcommands for AgentForge E2E (`af e2e init`)."""
+"""CLI subcommands for AgentForge E2E (`af e2e init`, `af e2e install-local`)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,13 @@ from typing import Optional
 import typer
 
 from agentforge.cli.views import console
-from agentforge.e2e.scaffold import DEFAULT_CORE_PACKAGE_SPEC, scaffold_e2e_repo
+from agentforge.e2e.scaffold import (
+    DEFAULT_CORE_PACKAGE_SPEC,
+    install_local_e2e_core,
+    scaffold_e2e_repo,
+)
 
-app = typer.Typer(name="e2e", help="管理业务仓 E2E 测试脚手架与前置检查。")
+app = typer.Typer(name="e2e", help="管理业务仓 E2E 测试脚手架与本地依赖安装。")
 
 
 @app.command("init")
@@ -44,3 +48,25 @@ def e2e_init(
         console.print("\n[bold]后续步骤：[/bold]")
         for step in res.next_steps:
             console.print(f"  - {step}")
+
+
+@app.command("install-local")
+def e2e_install_local(
+    repo: Optional[Path] = typer.Option(None, help="目标业务 Web 仓库路径（默认当前目录）"),
+    core_dir: Optional[Path] = typer.Option(
+        None,
+        "--core-dir",
+        help="本地 AgentForge/packages/e2e-core 目录路径（默认自动定位）",
+    ),
+) -> None:
+    """Phase 1 可重复本地依赖安装：打包并安装 @company/e2e-core 到 node_modules（不修改 package.json）。"""
+    root = (repo or Path.cwd()).resolve()
+    try:
+        res = install_local_e2e_core(root, core_dir=core_dir)
+    except (ValueError, RuntimeError) as exc:
+        console.print(f"[red]本地安装失败：[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[bold green]本地安装完成[/bold green]（{res.tarball_name}）")
+    console.print(f"  CLI 入口：{res.bin_path}")
+    console.print(f"  下一步：{res.package_manager} run e2e:spec")

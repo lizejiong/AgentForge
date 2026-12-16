@@ -8,14 +8,16 @@ import {
 } from '@midscene/test';
 import { createMidsceneNodes } from '@midscene/test/midscene';
 import { PlaywrightAgent } from '@midscene/web/playwright/agent';
-import type { APIRequestContext, Page } from 'playwright-core';
+import type { Page } from 'playwright-core';
+import type { ScopedApiClient } from './auth.js';
 
 export { defineNode, z, type NodeDefinition };
 
 export interface E2eExecutionContext {
   baseUrl: string;
   traceId: string;
-  api: APIRequestContext;
+  cacheId: string;
+  api: ScopedApiClient;
   page: Page | null;
   state: Record<string, unknown>;
   agent?: PlaywrightAgent;
@@ -25,7 +27,7 @@ export interface E2eExecutionContext {
 }
 
 export interface AdapterCaseExecutionResult {
-  passed: boolean;
+  status: 'passed' | 'failed' | 'error';
   errorSummary: string;
 }
 
@@ -33,13 +35,26 @@ export interface MidsceneAdapterOptions {
   customNodes?: readonly NodeDefinition<any, any, any>[];
 }
 
+export function buildMidsceneAgentOptions(context: E2eExecutionContext): Record<string, unknown> {
+  const agentOpts: Record<string, unknown> = {};
+  if (context.cacheStrategy !== 'off') {
+    // P1-5: Stable deterministic cache ID per case (never random traceId) + explicit cacheDir
+    agentOpts.cache = {
+      strategy: context.cacheStrategy,
+      id: context.cacheId,
+      cacheDir: context.cacheDir,
+    };
+  }
+  return agentOpts;
+}
+
 /**
  * Isolated adapter around @midscene/test (1.20.1) and @midscene/web (1.20.1).
- * All low-level Midscene runner primitives are confined to this module so upgrades
- * or engine swaps never leak across e2e-core.
+ * All low-level Midscene runner primitives are confined to this module.
  */
 export class MidsceneAdapter {
   private readonly nodeMap: Map<string, NodeDefinition<any, any, any>>;
+  private readonly aiNodeNames: string[];
   public readonly midsceneNodeCount: number;
 
   constructor(options: MidsceneAdapterOptions = {}) {
@@ -51,13 +66,10 @@ export class MidsceneAdapter {
         throw new Error('OPENAI_API_KEY is required to execute Midscene AI visual steps');
       }
       if (!context.agent) {
-        const agentOpts: Record<string, unknown> = {};
-        if (context.cacheStrategy !== 'off') {
-          agentOpts.cache = {
-            strategy: context.cacheStrategy,
-            id: context.traceId,
-          };
-        }
+        // Ensure Midscene's internal cache/run directories stay isolated under E2E_CACHE_DIR
+        process.env.MIDSCENE_CACHE_DIR = context.cacheDir;
+        process.env.MIDSCENE_RUN_DIR = context.cacheDir;
+        const agentOpts = buildMidsceneAgentOptions(context);
         context.agent = new PlaywrightAgent(context.page as any, agentOpts as any);
       }
       return context.agent;
@@ -68,12 +80,17 @@ export class MidsceneAdapter {
       getAgent: getAgent as any,
     });
     this.midsceneNodeCount = aiNodes.length;
+    this.aiNodeNames = aiNodes.map((n) => n.name).sort();
 
     const allNodes: NodeDefinition<any, any, any>[] = [
       ...(options.customNodes ?? []),
       ...aiNodes,
     ];
     this.nodeMap = new Map(allNodes.map((n) => [n.name, n]));
+  }
+
+  public listMidsceneNodeNames(): string[] {
+    return [...this.aiNodeNames];
   }
 
   public hasNode(name: string): boolean {
@@ -113,7 +130,7 @@ export class MidsceneAdapter {
       onBeforeTeardownFailure?: (errorSummary: string) => Promise<void>;
     },
   ): Promise<AdapterCaseExecutionResult> {
-    let passed = false;
+    let status: 'passed' | 'failed' | 'error' = 'failed';
     let errorSummary = '';
     let failureHookCalled = false;
 
@@ -131,12 +148,19 @@ export class MidsceneAdapter {
         resolveNode: (name: string) => this.resolveNode(name),
         onCaseResult: async (res: any) => {
           const isOk = res?.status === 'passed' || res?.status === 'success';
-          passed = isOk;
-          if (!isOk) {
+          if (isOk) {
+            status = 'passed';
+          } else {
             const steps = [...(res?.beforeEach ?? []), ...(res?.steps ?? [])];
             const failedStep = steps.find(
               (s: any) => s?.status !== 'passed' && s?.status !== 'success',
             );
+            const errCode = failedStep?.error?.code || '';
+            const isInfraErr =
+              errCode === 'NODE_NOT_FOUND' ||
+              errCode === 'WORKFLOW_PARSE_ERROR' ||
+              errCode === 'NODE_INPUT_VALIDATION_ERROR';
+            status = isInfraErr ? 'error' : 'failed';
             errorSummary = failedStep?.error?.message || `Case finished with status: ${res?.status}`;
             await triggerFailureHook(errorSummary);
           }
@@ -145,15 +169,15 @@ export class MidsceneAdapter {
 
       const outcome = docRes.cases?.[0] as any;
       if (outcome && (outcome.status === 'passed' || outcome.status === 'success')) {
-        passed = true;
+        status = 'passed';
       }
     } catch (err) {
-      passed = false;
+      status = 'error';
       errorSummary = (err as Error)?.message || String(err);
       await triggerFailureHook(errorSummary);
     }
 
-    return { passed, errorSummary };
+    return { status, errorSummary };
   }
 
   public async destroyAgent(context: E2eExecutionContext): Promise<void> {

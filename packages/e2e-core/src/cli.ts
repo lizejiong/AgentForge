@@ -1,16 +1,17 @@
-#!/usr/bin/env node
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { E2eScope, E2eScopeSchema } from './types.js';
 import { parseE2eEnv } from './env.js';
 import { loadAcceptanceManifest } from './manifest.js';
-import { runPreflight } from './preflight.js';
-import { runE2eSuite } from './runner.js';
 import type { NodeDefinition } from './midscene-adapter.js';
+import { runPreflight } from './preflight.js';
+import { prepareExecutionPlan, runE2eSuite, validateManifestConsistency } from './runner.js';
+import { generateNodeSpecs } from './spec-gen.js';
+import { redactText } from './trace.js';
+import { E2eScope, E2eScopeSchema } from './types.js';
 
 export interface ParsedCliArgs {
-  command: 'run' | 'preflight' | 'help';
+  command: 'run' | 'preflight' | 'spec' | 'help';
   scope: E2eScope;
   requirement?: string;
   manifest?: string;
@@ -21,6 +22,8 @@ export interface ParsedCliArgs {
   cacheDir?: string;
   specDir?: string;
   nodesModule?: string;
+  outMd?: string;
+  outJson?: string;
   dryRun: boolean;
 }
 
@@ -29,8 +32,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   if (!rawCmd || rawCmd === '-h' || rawCmd === '--help' || rawCmd === 'help') {
     return { command: 'help', scope: 'req', tags: [], caseIds: [], dryRun: false };
   }
-  if (rawCmd !== 'run' && rawCmd !== 'preflight') {
-    throw new Error(`Unknown command: ${rawCmd}. Expected "run" or "preflight".`);
+  if (rawCmd !== 'run' && rawCmd !== 'preflight' && rawCmd !== 'spec') {
+    throw new Error(`Unknown command: ${rawCmd}. Expected "run", "preflight", or "spec".`);
   }
 
   const { values } = parseArgs({
@@ -47,6 +50,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       'cache-dir': { type: 'string' },
       'spec-dir': { type: 'string' },
       'nodes-module': { type: 'string' },
+      'out-md': { type: 'string' },
+      'out-json': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
     },
   });
@@ -64,6 +69,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     cacheDir: values['cache-dir'],
     specDir: values['spec-dir'],
     nodesModule: values['nodes-module'],
+    outMd: values['out-md'],
+    outJson: values['out-json'],
     dryRun: Boolean(values['dry-run']),
   };
 }
@@ -81,12 +88,17 @@ async function loadCustomNodes(nodesModule?: string): Promise<NodeDefinition<any
   throw new Error(`Nodes module "${nodesModule}" must export createNodes() or a default Node array`);
 }
 
+function getEnvSecrets(env: NodeJS.ProcessEnv = process.env): readonly (string | undefined)[] {
+  return [env.E2E_AUTH_PASS, env.E2E_AUTH_COOKIE, env.OPENAI_API_KEY];
+}
+
 function printHelp(): void {
   console.log(`Usage: af-e2e <command> [options]
 
 Commands:
   run         Execute E2E specs with per-case isolation and structured report output
   preflight   Verify Node version, Base URL reachability, ffmpeg, and env configuration
+  spec        Generate Markdown and JSON Node specifications (midscene-node-spec)
 
 Options:
   --scope <req|p0|all>       Execution scope (default: req)
@@ -99,6 +111,8 @@ Options:
   --cache-dir <dir>          Override E2E_CACHE_DIR
   --spec-dir <dir>           Override spec directory (default: e2e/specs)
   --nodes-module <path>      Optional JS/MJS module exporting createNodes()
+  --out-md <path>            Output Markdown path for 'spec' (default: e2e/midscene-node-spec.md)
+  --out-json <path>          Output JSON path for 'spec' (default: e2e/midscene-node-spec.json)
   --dry-run                  Validate config/manifest/preflight without running cases
 `);
 }
@@ -110,23 +124,96 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (parsed.command === 'spec') {
+    const customNodes = await loadCustomNodes(parsed.nodesModule);
+    const outMd = parsed.outMd ?? path.join(process.cwd(), 'e2e', 'midscene-node-spec.md');
+    const outJson = parsed.outJson ?? path.join(process.cwd(), 'e2e', 'midscene-node-spec.json');
+    const spec = generateNodeSpecs({
+      customNodes,
+      outMarkdownPath: outMd,
+      outJsonPath: outJson,
+    });
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          schema_version: spec.schema_version,
+          custom_node_count: spec.custom_nodes.length,
+          midscene_builtin_count: spec.midscene_builtin_nodes.length,
+          out_md: path.resolve(outMd),
+          out_json: path.resolve(outJson),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+
   const manifest = parsed.manifest ? loadAcceptanceManifest(parsed.manifest) : null;
+  const requestedReqId = parsed.requirement ?? process.env.E2E_REQUIREMENT_ID;
+  validateManifestConsistency(manifest, requestedReqId);
+
   const config = parseE2eEnv({
     overrides: {
-      requirementId: parsed.requirement ?? manifest?.requirement_id,
+      requirementId: requestedReqId || manifest?.requirement_id,
       outputDir: parsed.outputDir,
       cacheDir: parsed.cacheDir,
     },
   });
 
   if (parsed.command === 'preflight' || parsed.dryRun) {
+    // P1-7: Share unified discovery, filtering, manifest validation, and dependency detection
+    const plan = prepareExecutionPlan({
+      scope: parsed.scope,
+      requirementId: config.requirementId,
+      manifest,
+      specDir: parsed.specDir,
+      caseIds: parsed.caseIds,
+      tags: parsed.tags,
+      grep: parsed.grep,
+    });
+
     const report = await runPreflight({
       config,
-      needsBrowser: true,
-      needsVisionModel: false,
+      needsBrowser: plan.needsBrowser,
+      needsVisionModel: plan.needsVisionModel,
     });
-    console.log(JSON.stringify({ ok: report.ok, manifestLoaded: Boolean(manifest), checks: report.checks }, null, 2));
-    return report.ok ? 0 : 1;
+
+    const checks = [...report.checks];
+    if (plan.missingRequiredCaseIds.length > 0) {
+      checks.push({
+        name: 'manifest_required_cases',
+        ok: false,
+        message: `Missing required case_id(s): ${plan.missingRequiredCaseIds.join(', ')}`,
+      });
+    }
+    if (plan.selectedCases.length === 0) {
+      checks.push({
+        name: 'selected_cases',
+        ok: false,
+        message: `No matching E2E cases found for scope "${parsed.scope}"`,
+      });
+    }
+
+    const overallOk = checks.every((c) => c.ok);
+    console.log(
+      JSON.stringify(
+        {
+          ok: overallOk,
+          manifestLoaded: Boolean(manifest),
+          scope: parsed.scope,
+          selectedCaseCount: plan.selectedCases.length,
+          selectedCaseIds: plan.selectedCases.map((c) => c.caseId),
+          needsBrowser: plan.needsBrowser,
+          needsVisionModel: plan.needsVisionModel,
+          checks,
+        },
+        null,
+        2,
+      ),
+    );
+    return overallOk ? 0 : 1;
   }
 
   const customNodes = await loadCustomNodes(parsed.nodesModule);
@@ -152,14 +239,18 @@ export async function runCli(argv: string[]): Promise<number> {
       2,
     ),
   );
-  return summary.counts.failed === 0 && summary.counts.error === 0 ? 0 : 1;
-}
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  runCli(process.argv.slice(2))
-    .then((code) => process.exit(code))
-    .catch((err) => {
-      console.error(`[af-e2e] ${(err as Error).message}`);
-      process.exit(1);
-    });
+  // P0-2: Zero matched cases must fail (non-zero exit code) instead of falsely passing
+  if (summary.counts.total === 0) {
+    console.error(
+      redactText(
+        `[af-e2e] No matching E2E cases found for scope "${parsed.scope}".`,
+        500,
+        getEnvSecrets(),
+      ),
+    );
+    return 1;
+  }
+
+  return summary.counts.failed === 0 && summary.counts.error === 0 ? 0 : 1;
 }

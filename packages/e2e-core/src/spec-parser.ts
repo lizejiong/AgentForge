@@ -33,10 +33,8 @@ const MIDSCENE_AI_STEP_NAMES = new Set([
 
 export interface ParsedSpecDocument {
   filePath: string;
-  beforeAll?: unknown[];
   beforeEach?: unknown[];
   afterEach?: unknown[];
-  afterAll?: unknown[];
   cases: DiscoveredCase[];
 }
 
@@ -83,6 +81,15 @@ export function parseSpecFile(filePath: string): ParsedSpecDocument {
     throw new Error(`Invalid E2E spec YAML (must be a mapping): ${filePath}`);
   }
   const doc = loaded as Record<string, unknown>;
+
+  // P1-4: Explicitly reject beforeAll/afterAll instead of silently dropping them
+  if (doc.beforeAll !== undefined || doc.afterAll !== undefined) {
+    throw new Error(
+      `Unsupported top-level hook (beforeAll/afterAll) in ${filePath}: ` +
+        'isolated per-case execution does not run file-level beforeAll/afterAll; use beforeEach/afterEach instead.',
+    );
+  }
+
   const rawCases = Array.isArray(doc.cases) ? doc.cases : [];
 
   const cases: DiscoveredCase[] = rawCases.map((item, idx) => {
@@ -135,10 +142,8 @@ export function parseSpecFile(filePath: string): ParsedSpecDocument {
 
   return {
     filePath,
-    beforeAll: Array.isArray(doc.beforeAll) ? doc.beforeAll : undefined,
     beforeEach: Array.isArray(doc.beforeEach) ? doc.beforeEach : undefined,
     afterEach: Array.isArray(doc.afterEach) ? doc.afterEach : undefined,
-    afterAll: Array.isArray(doc.afterAll) ? doc.afterAll : undefined,
     cases,
   };
 }

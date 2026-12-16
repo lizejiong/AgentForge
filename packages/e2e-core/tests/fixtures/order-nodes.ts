@@ -105,6 +105,7 @@ export function createOrderFixtureNodes(): NodeDefinition<any, any, E2eExecution
     async execute({ context }: { context: E2eExecutionContext }) {
       if (context.page) {
         await context.page.goto(`${context.baseUrl}/sensitive/payment`);
+        await context.page.waitForTimeout(80);
       }
       const resp = await context.api.get('/api/flaky');
       if (!resp.ok()) throw new Error(`Flaky endpoint returned ${resp.status()}`);
