@@ -77,7 +77,8 @@ def test_golden_fixtures_parse_cleanly_in_python_models() -> None:
     legacy_raw.pop("execution_status", None)
     legacy_raw.pop("planned_case_count", None)
     legacy_report = E2eReportSummaryV1.model_validate(legacy_raw)
-    assert is_report_execution_complete(legacy_report) is True
+    assert legacy_report.execution_status is None
+    assert is_report_execution_complete(legacy_report) is False
 
 
 def test_execution_completeness_rejects_interrupted_and_partial_reports() -> None:
@@ -130,6 +131,7 @@ def test_model_validation_constraints() -> None:
     snap = build_acceptance_snapshot({"web-app": "abc123"}, _sample_plan(), revision=1)
     with pytest.raises(ValidationError):
         E2eWaiverRecord(
+            waiver_id="w-1",
             reason="Verified manually",
             waived_at=datetime(2026, 12, 16, 10, 0, 0),  # naive
             snapshot=snap,
@@ -138,6 +140,7 @@ def test_model_validation_constraints() -> None:
     # Blank waiver reason rejected
     with pytest.raises(ValidationError, match="blank"):
         E2eWaiverRecord(
+            waiver_id="w-2",
             reason="   ",
             waived_at=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
             snapshot=snap,
@@ -162,3 +165,50 @@ def test_snapshot_canonical_serialization_and_deterministic_sha256() -> None:
     assert snapshots_match(s1, s_rev2) is False
     assert snapshots_match(s1, s_sha) is False
     assert snapshots_match(s1, None) is False
+
+
+def test_p0_2_report_summary_recomputes_counts_from_cases() -> None:
+    raw = json.loads((GOLDEN_DIR / "summary-passed.v1.json").read_text(encoding="utf-8"))
+    raw["counts"] = {"total": 2, "passed": 1, "failed": 1, "skipped": 0, "error": 0}
+    with pytest.raises(ValidationError, match="does not match recomputed"):
+        E2eReportSummaryV1.model_validate(raw)
+
+
+def test_p1_4_snapshot_rejects_empty_versions_and_duplicate_normalized_repo_id() -> None:
+    from agentforge.e2e.models import E2eAcceptanceSnapshot
+    from agentforge.e2e.snapshot import normalize_versions
+
+    with pytest.raises(ValidationError, match="empty|at least 1"):
+        E2eAcceptanceSnapshot(versions={}, plan_hash="sha256:abc", revision=1)
+
+    with pytest.raises(ValidationError, match="duplicate repo_id"):
+        E2eAcceptanceSnapshot(
+            versions={"web-app": "sha1", " web-app ": "sha2"},
+            plan_hash="sha256:abc",
+            revision=1,
+        )
+
+    with pytest.raises(ValueError, match="duplicate repo_id"):
+        normalize_versions({"web-app": "sha1", " web-app ": "sha2"})
+
+
+def test_p1_6_case_result_enforces_attempt_sequence_and_last_status_consistency() -> None:
+    raw = json.loads((GOLDEN_DIR / "summary-failed-retry.v1.json").read_text(encoding="utf-8"))
+
+    # Gap in attempt numbers [1, 3]
+    bad_seq = json.loads(json.dumps(raw))
+    bad_seq["cases"][0]["attempts"][1]["attempt"] = 3
+    with pytest.raises(ValidationError, match="sequentially"):
+        E2eReportSummaryV1.model_validate(bad_seq)
+
+    # Case status != last attempt status
+    bad_status = json.loads(json.dumps(raw))
+    bad_status["cases"][0]["attempts"][1]["status"] = "failed"
+    with pytest.raises(ValidationError, match="last attempt status"):
+        E2eReportSummaryV1.model_validate(bad_status)
+
+    # Case trace_id != last attempt trace_id
+    bad_trace = json.loads(json.dumps(raw))
+    bad_trace["cases"][0]["attempts"][1]["trace_id"] = "af-wrong-trace"
+    with pytest.raises(ValidationError, match="last attempt trace_id"):
+        E2eReportSummaryV1.model_validate(bad_trace)

@@ -13,18 +13,21 @@ from agentforge.e2e.models import (
     E2eTestPlan,
     E2eWaiverRecord,
 )
-from agentforge.e2e.snapshot import snapshots_match
+from agentforge.e2e.snapshot import compute_plan_hash, snapshots_match
 
 
 def is_report_execution_complete(report: E2eReportSummaryV1) -> bool:
     """Verify a raw summary.json report represents a complete, non-aborted execution.
 
-    Prevents partial/interrupted reports saved during abnormal termination from
-    satisfying formal acceptance.
+    Legacy v1 reports lacking `execution_status` or `planned_case_count` can still be
+    parsed for diagnostic inspection, but MUST return False here unless explicit
+    execution completion evidence is present.
     """
-    if report.execution_status == "interrupted":
+    if report.execution_status != "completed":
         return False
-    if report.planned_case_count is not None and report.counts.total != report.planned_case_count:
+    if report.planned_case_count is None:
+        return False
+    if report.counts.total != report.planned_case_count:
         return False
     if report.counts.total != len(report.cases):
         return False
@@ -42,9 +45,38 @@ def is_run_execution_complete(run: E2eRunSummary) -> bool:
         return False
     if run.status in {"queued", "running", "canceled", "timed_out", "interrupted"}:
         return False
+    if run.finished_at is None:
+        return False
     if run.planned_case_count is not None and run.counts.total != run.planned_case_count:
         return False
     return True
+
+
+def _validate_unique_sequences(runs: Sequence[E2eRunSummary]) -> None:
+    seen_sequences: set[int] = set()
+    for run in runs:
+        if run.sequence in seen_sequences:
+            raise ValueError(f"Duplicate run sequence detected: {run.sequence}")
+        seen_sequences.add(run.sequence)
+
+
+def _validate_run_requirement_ownership(
+    runs: Sequence[E2eRunSummary],
+    requirement_id: str | None,
+) -> None:
+    if requirement_id is not None:
+        clean_req = requirement_id.strip()
+        if not clean_req:
+            raise ValueError("requirement_id cannot be blank")
+        for run in runs:
+            if run.requirement_id != clean_req:
+                raise ValueError(
+                    f"Run {run.e2e_run_id!r} belongs to requirement {run.requirement_id!r}, expected {clean_req!r}"
+                )
+    elif runs:
+        req_ids = {r.requirement_id for r in runs}
+        if len(req_ids) > 1:
+            raise ValueError(f"Runs belong to multiple requirements: {sorted(req_ids)}")
 
 
 def select_latest_run(
@@ -54,33 +86,42 @@ def select_latest_run(
 ) -> E2eRunSummary | None:
     """Select the latest run strictly by platform-generated monotonic `sequence`.
 
-    Never uses `finished_at` or `started_at` so late-arriving historical reports
-    cannot overwrite newer formal runs.
+    Rejects duplicate sequence numbers instead of silently breaking ties by list order.
+    Never uses `finished_at` or `started_at`.
     """
+    _validate_unique_sequences(runs)
     filtered = [r for r in runs if purpose is None or r.purpose == purpose]
     if not filtered:
         return None
-    # Higher monotonic sequence wins; list position breaks identical-sequence ties deterministically.
-    best_idx, best_run = max(enumerate(filtered), key=lambda item: (item[1].sequence, item[0]))
-    _ = best_idx
-    return best_run
+    return max(filtered, key=lambda r: r.sequence)
 
 
 def find_active_waiver(
     waivers: Sequence[E2eWaiverRecord],
     snapshot: E2eAcceptanceSnapshot,
 ) -> E2eWaiverRecord | None:
-    """Return the latest non-revoked waiver bound to `snapshot`, or None."""
+    """Return the unique non-revoked waiver bound to `snapshot`, or None.
+
+    Rejects duplicate `waiver_id`s or multiple active waivers for the same snapshot.
+    """
+    seen_ids: set[str] = set()
+    for w in waivers:
+        if w.waiver_id in seen_ids:
+            raise ValueError(f"Duplicate waiver_id detected: {w.waiver_id!r}")
+        seen_ids.add(w.waiver_id)
+
     active = [w for w in waivers if w.is_active and snapshots_match(w.snapshot, snapshot)]
-    if not active:
-        return None
-    return active[-1]
+    if len(active) > 1:
+        raise ValueError("Multiple active waivers found for the same snapshot")
+    return active[0] if active else None
 
 
 def check_run_acceptance_qualification(
     run: E2eRunSummary,
     plan: E2eTestPlan,
     snapshot: E2eAcceptanceSnapshot,
+    *,
+    requirement_id: str | None = None,
 ) -> tuple[bool, list[str], list[str]]:
     """Validate whether a formal acceptance run satisfies every gate condition.
 
@@ -91,6 +132,12 @@ def check_run_acceptance_qualification(
 
     if not required_ids:
         return False, [], ["empty_required_case_ids"]
+
+    if requirement_id is not None and run.requirement_id != requirement_id:
+        reasons.append("requirement_id_mismatch")
+
+    if plan.target_repo_id and run.repo_id != plan.target_repo_id:
+        reasons.append("repo_id_mismatch")
 
     if run.purpose != "acceptance":
         reasons.append("diagnostic_run_cannot_satisfy_acceptance")
@@ -109,6 +156,9 @@ def check_run_acceptance_qualification(
 
     if run.counts.total <= 0:
         reasons.append("zero_cases_executed")
+
+    if run.counts.passed < len(required_ids):
+        reasons.append("passed_count_less_than_required")
 
     if run.counts.failed > 0 or run.counts.error > 0:
         reasons.append("formal_scope_has_failures")
@@ -139,14 +189,19 @@ def evaluate_e2e_acceptance(
     waivers: Sequence[E2eWaiverRecord],
     *,
     repos_ready: bool = True,
+    requirement_id: str | None = None,
 ) -> E2eAcceptanceSummary:
     """Pure-function E2E acceptance gate evaluator.
 
     - Zero side effects (no DB, file I/O, network, or system clock access).
     - Repo-count agnostic (no single-repo vs multi-repo branching).
+    - Validates snapshot consistency (`versions`, `plan_hash`) BEFORE checking waivers.
     - Diagnostic runs never alter formal acceptance state.
     - Latest formal run is selected by monotonic `sequence`, never timestamps.
     """
+    _validate_run_requirement_ownership(runs, requirement_id)
+    _validate_unique_sequences(runs)
+
     if plan is None or not plan.enabled:
         return E2eAcceptanceSummary(
             enabled=False,
@@ -185,12 +240,40 @@ def evaluate_e2e_acceptance(
             reasons=["empty_required_case_ids"],
         )
 
+    # P0-4: Validate current snapshot integrity (non-empty versions + plan_hash match) BEFORE waiver lookup
+    if not snapshot.versions:
+        return E2eAcceptanceSummary(
+            enabled=True,
+            ready=True,
+            status="failed",
+            current_snapshot=snapshot,
+            latest_run=latest_run,
+            latest_acceptance_run=latest_acceptance_run,
+            required_case_ids=required_ids,
+            missing_case_ids=list(required_ids),
+            reasons=["empty_snapshot_versions"],
+        )
+
+    expected_plan_hash = compute_plan_hash(plan)
+    if snapshot.plan_hash != expected_plan_hash:
+        return E2eAcceptanceSummary(
+            enabled=True,
+            ready=True,
+            status="failed",
+            current_snapshot=snapshot,
+            latest_run=latest_run,
+            latest_acceptance_run=latest_acceptance_run,
+            required_case_ids=required_ids,
+            missing_case_ids=list(required_ids),
+            reasons=["snapshot_plan_hash_mismatch"],
+        )
+
     matching_acceptance_runs = [
         r for r in runs if r.purpose == "acceptance" and snapshots_match(r.snapshot, snapshot)
     ]
     current_acceptance_run = select_latest_run(matching_acceptance_runs)
 
-    # Active waiver scoped strictly to current_snapshot
+    # Active waiver scoped strictly to validated current_snapshot
     active_waiver = find_active_waiver(waivers, snapshot)
     if active_waiver is not None:
         return E2eAcceptanceSummary(
@@ -265,7 +348,10 @@ def evaluate_e2e_acceptance(
         )
 
     qualified, missing_ids, reasons = check_run_acceptance_qualification(
-        current_acceptance_run, plan, snapshot
+        current_acceptance_run,
+        plan,
+        snapshot,
+        requirement_id=requirement_id,
     )
     return E2eAcceptanceSummary(
         enabled=True,

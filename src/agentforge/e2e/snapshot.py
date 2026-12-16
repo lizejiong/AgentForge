@@ -17,16 +17,20 @@ def canonical_json_dumps(payload: Any) -> str:
 
 def normalize_versions(versions: Mapping[str, str]) -> dict[str, str]:
     """Normalize repo -> commit SHA mapping with sorted keys and stripped values."""
+    if not versions:
+        raise ValueError("versions cannot be empty")
     normalized: dict[str, str] = {}
-    for repo_id in sorted(versions.keys()):
-        clean_repo = repo_id.strip()
-        clean_sha = versions[repo_id].strip()
+    for raw_repo in versions:
+        clean_repo = raw_repo.strip()
+        clean_sha = versions[raw_repo].strip()
         if not clean_repo:
             raise ValueError("versions cannot contain a blank repo_id")
         if not clean_sha:
             raise ValueError(f"versions[{clean_repo!r}] cannot be blank")
+        if clean_repo in normalized:
+            raise ValueError(f"duplicate repo_id in versions after normalization: {clean_repo!r}")
         normalized[clean_repo] = clean_sha
-    return normalized
+    return {k: normalized[k] for k in sorted(normalized.keys())}
 
 
 def normalize_plan_for_hash(plan: E2eTestPlan) -> dict[str, Any]:

@@ -66,7 +66,7 @@ def _run(
     status: str = "passed",
     snapshot: E2eAcceptanceSnapshot | None = None,
     environment_confirmed: bool = True,
-    execution_complete: bool = True,
+    execution_complete: bool | None = None,
     planned_case_count: int | None = 2,
     total: int = 2,
     passed: int = 2,
@@ -92,14 +92,18 @@ def _run(
         counts=E2eCounts(total=total, passed=passed, failed=failed, skipped=skipped, error=error),
         snapshot=snapshot,
         environment_confirmed=environment_confirmed,
-        execution_complete=execution_complete,
+        execution_complete=(
+            execution_complete
+            if execution_complete is not None
+            else status in {"passed", "failed", "error"}
+        ),
         planned_case_count=planned_case_count,
         matched_required_case_ids=["REQ-1-UI", "REQ-1-API"] if matched_required is None else matched_required,
         missing_required_case_ids=[] if missing_required is None else missing_required,
         skipped_required_case_ids=[] if skipped_required is None else skipped_required,
         required_all_passed=required_all_passed,
         started_at=T0,
-        finished_at=T0 + timedelta(minutes=finished_offset_min),
+        finished_at=None if status in {"queued", "running"} else T0 + timedelta(minutes=finished_offset_min),
     )
 
 
@@ -133,7 +137,7 @@ def _run(
         ),
         (
             "running_acceptance",
-            lambda p, s: (p, s, [_run(status="running", snapshot=s, total=0, passed=0)], [], True),
+            lambda p, s: (p, s, [_run(status="running", snapshot=s, total=0, passed=0, matched_required=[], required_all_passed=False)], [], True),
             "running",
         ),
         (
@@ -181,17 +185,17 @@ def _run(
         ),
         (
             "canceled_run_status",
-            lambda p, s: (p, s, [_run(status="canceled", snapshot=s, total=0, passed=0)], [], True),
+            lambda p, s: (p, s, [_run(status="canceled", snapshot=s, total=0, passed=0, matched_required=[], required_all_passed=False)], [], True),
             "canceled",
         ),
         (
             "timed_out_run_status",
-            lambda p, s: (p, s, [_run(status="timed_out", snapshot=s, total=0, passed=0)], [], True),
+            lambda p, s: (p, s, [_run(status="timed_out", snapshot=s, total=0, passed=0, matched_required=[], required_all_passed=False)], [], True),
             "timed_out",
         ),
         (
             "interrupted_run_status",
-            lambda p, s: (p, s, [_run(status="interrupted", snapshot=s, total=1, passed=1)], [], True),
+            lambda p, s: (p, s, [_run(status="interrupted", snapshot=s, total=1, passed=1, matched_required=["REQ-1-UI"], required_all_passed=False)], [], True),
             "interrupted",
         ),
         (
@@ -200,7 +204,7 @@ def _run(
                 p,
                 s,
                 [_run(status="failed", snapshot=s, passed=1, failed=1, required_all_passed=False)],
-                [E2eWaiverRecord(reason="Known staging env issue", waived_at=T0, snapshot=s)],
+                [E2eWaiverRecord(waiver_id="w-1", reason="Known staging env issue", waived_at=T0, snapshot=s)],
                 True,
             ),
             "waived",
@@ -222,7 +226,7 @@ def _run(
                 p,
                 _snap(p, revision=2),
                 [],
-                [E2eWaiverRecord(reason="Old waiver", waived_at=T0, snapshot=_snap(p, revision=1))],
+                [E2eWaiverRecord(waiver_id="w-1", reason="Old waiver", waived_at=T0, snapshot=_snap(p, revision=1))],
                 True,
             ),
             "stale",
@@ -235,6 +239,7 @@ def _run(
                 [_run(status="failed", snapshot=s, passed=1, failed=1, required_all_passed=False)],
                 [
                     E2eWaiverRecord(
+                        waiver_id="w-1",
                         reason="Temporary waiver",
                         waived_at=T0,
                         snapshot=s,
@@ -253,6 +258,7 @@ def _run(
                 [_run(status="passed", snapshot=s)],
                 [
                     E2eWaiverRecord(
+                        waiver_id="w-1",
                         reason="Temporary waiver",
                         waived_at=T0,
                         snapshot=s,
@@ -273,7 +279,7 @@ def _run(
             lambda p, s: (
                 p,
                 s,
-                [_run(status="passed", snapshot=s, execution_complete=False, total=1, passed=1, planned_case_count=2)],
+                [_run(status="passed", snapshot=s, execution_complete=False, total=2, passed=2, planned_case_count=2)],
                 [],
                 True,
             ),
@@ -284,7 +290,7 @@ def _run(
             lambda p, s: (
                 p,
                 s,
-                [_run(status="passed", snapshot=s, execution_complete=True, total=1, passed=1, planned_case_count=2)],
+                [_run(status="passed", snapshot=s, execution_complete=True, total=2, passed=2, planned_case_count=3)],
                 [],
                 True,
             ),
@@ -301,6 +307,7 @@ def _run(
                         snapshot=s,
                         matched_required=["REQ-1-UI"],
                         missing_required=["REQ-1-API"],
+                        required_all_passed=False,
                     )
                 ],
                 [],
@@ -376,6 +383,7 @@ def test_diagnostic_runs_never_affect_formal_acceptance_state() -> None:
         total=1,
         passed=0,
         failed=1,
+        matched_required=["REQ-1-UI"],
         required_all_passed=False,
     )
     res_pending = evaluate_e2e_acceptance(plan, snap, [diag_fail], [])
@@ -441,3 +449,130 @@ def test_monotonic_sequence_prevents_late_old_report_overwrite_and_detects_retes
     )
     res_pass = evaluate_e2e_acceptance(plan, snap, [new_pass, old_fail_late], [])
     assert res_pass.status == "passed"
+
+
+def test_p0_1_run_summary_coverage_and_required_all_passed_invariants() -> None:
+    from pydantic import ValidationError
+
+    plan = _plan()
+    snap = _snap(plan)
+
+    # matched_required_case_ids cannot exceed counts.total
+    with pytest.raises(ValidationError, match="counts.total"):
+        _run(snapshot=snap, total=1, passed=1, matched_required=["REQ-1-UI", "REQ-1-API"])
+
+    # matched and missing must be disjoint
+    with pytest.raises(ValidationError, match="disjoint"):
+        _run(
+            snapshot=snap,
+            matched_required=["REQ-1-UI"],
+            missing_required=["REQ-1-UI"],
+            required_all_passed=False,
+        )
+
+    # required_all_passed=True cannot coexist with skipped required or insufficient passed count
+    with pytest.raises(ValidationError, match="contradicts|counts.passed"):
+        _run(
+            snapshot=snap,
+            total=2,
+            passed=1,
+            failed=1,
+            matched_required=["REQ-1-UI", "REQ-1-API"],
+            required_all_passed=True,
+        )
+
+
+def test_p0_3_execution_complete_defaults_to_false() -> None:
+    plan = _plan()
+    snap = _snap(plan)
+
+    # Direct E2eRunSummary without explicit execution_complete defaults to False -> cannot pass!
+    default_incomplete = E2eRunSummary(
+        e2e_run_id="run-legacy-default",
+        sequence=1,
+        requirement_id="REQ-1",
+        repo_id="web-app",
+        status="passed",
+        counts=E2eCounts(total=2, passed=2),
+        snapshot=snap,
+        environment_confirmed=True,
+        matched_required_case_ids=["REQ-1-UI", "REQ-1-API"],
+        required_all_passed=True,
+        started_at=T0,
+        finished_at=T0 + timedelta(minutes=1),
+    )
+    assert default_incomplete.execution_complete is False
+    res = evaluate_e2e_acceptance(plan, snap, [default_incomplete], [])
+    assert res.status == "failed"
+    assert "incomplete_execution" in res.reasons
+
+
+def test_p0_4_snapshot_plan_hash_and_repo_id_checked_before_waivers() -> None:
+    plan = _plan(repo_id="web-app")
+    forged_snap = E2eAcceptanceSnapshot(
+        versions={"web-app": "sha-v1"},
+        plan_hash="sha256:forged_or_stale_plan_hash",
+        revision=1,
+    )
+    waiver = E2eWaiverRecord(waiver_id="w-forged", reason="Tried to waive forged snapshot", waived_at=T0, snapshot=forged_snap)
+
+    # Even with an active waiver matching forged_snap, plan_hash mismatch must fail BEFORE waiver check!
+    res = evaluate_e2e_acceptance(plan, forged_snap, [], [waiver])
+    assert res.status == "failed"
+    assert "snapshot_plan_hash_mismatch" in res.reasons
+
+    # Mismatched run.repo_id vs plan.target_repo_id cannot pass formal acceptance
+    valid_snap = _snap(plan)
+    wrong_repo_run = _run(snapshot=valid_snap)
+    wrong_repo_run.repo_id = "other-repo"
+    res_repo = evaluate_e2e_acceptance(plan, valid_snap, [wrong_repo_run], [])
+    assert res_repo.status == "failed"
+    assert "repo_id_mismatch" in res_repo.reasons
+
+
+def test_p1_1_2_3_5_sequence_waiver_status_and_requirement_ownership_invariants() -> None:
+    from pydantic import ValidationError
+
+    plan = _plan()
+    snap = _snap(plan)
+
+    # P1-1: sequence must be >= 1 and duplicate sequences must raise (not silently pick by list order)
+    with pytest.raises(ValidationError):
+        _run(sequence=0, snapshot=snap)
+
+    r1 = _run(run_id="r-a", sequence=1, snapshot=snap)
+    r2 = _run(run_id="r-b", sequence=1, snapshot=snap)
+    with pytest.raises(ValueError, match="Duplicate run sequence"):
+        evaluate_e2e_acceptance(plan, snap, [r1, r2], [])
+
+    # P1-2: only one active waiver per snapshot is allowed
+    w1 = E2eWaiverRecord(waiver_id="w-1", reason="First", waived_at=T0, snapshot=snap)
+    w2 = E2eWaiverRecord(waiver_id="w-2", reason="Second", waived_at=T0, snapshot=snap)
+    with pytest.raises(ValueError, match="Multiple active waivers"):
+        evaluate_e2e_acceptance(plan, snap, [], [w1, w2])
+
+    # P1-3: running cannot have finished_at or execution_complete=True; passed must have finished_at
+    with pytest.raises(ValidationError, match="Non-terminal"):
+        E2eRunSummary(
+            e2e_run_id="r-bad-running",
+            sequence=1,
+            requirement_id="REQ-1",
+            status="running",
+            execution_complete=True,
+            started_at=T0,
+        )
+    with pytest.raises(ValidationError, match="must have finished_at"):
+        E2eRunSummary(
+            e2e_run_id="r-bad-passed",
+            sequence=1,
+            requirement_id="REQ-1",
+            status="passed",
+            started_at=T0,
+            finished_at=None,
+        )
+
+    # P1-5: foreign requirement_id run must be rejected
+    foreign_run = _run(run_id="r-foreign", sequence=1, snapshot=snap)
+    foreign_run.requirement_id = "REQ-999"
+    with pytest.raises(ValueError, match="belongs to requirement"):
+        evaluate_e2e_acceptance(plan, snap, [foreign_run], [], requirement_id="REQ-1")

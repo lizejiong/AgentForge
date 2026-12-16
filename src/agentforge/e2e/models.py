@@ -22,23 +22,27 @@ class FeedbackSource(StrEnum):
 class E2eAcceptanceSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    versions: dict[str, str] = Field(default_factory=dict)
+    versions: dict[str, str] = Field(min_length=1)
     plan_hash: str = Field(min_length=1)
     revision: int = Field(ge=1)
 
     @field_validator("versions")
     @classmethod
     def _normalize_versions(cls, v: dict[str, str]) -> dict[str, str]:
+        if not v:
+            raise ValueError("snapshot.versions cannot be empty")
         normalized: dict[str, str] = {}
-        for repo_id in sorted(v.keys()):
-            clean_repo = repo_id.strip()
-            clean_sha = v[repo_id].strip()
+        for raw_repo in v:
+            clean_repo = raw_repo.strip()
+            clean_sha = v[raw_repo].strip()
             if not clean_repo:
                 raise ValueError("snapshot.versions keys cannot be blank")
             if not clean_sha:
                 raise ValueError(f"snapshot.versions[{clean_repo!r}] cannot be blank")
+            if clean_repo in normalized:
+                raise ValueError(f"duplicate repo_id in snapshot.versions after normalization: {clean_repo!r}")
             normalized[clean_repo] = clean_sha
-        return normalized
+        return {k: normalized[k] for k in sorted(normalized.keys())}
 
 
 class E2ePlannedCase(BaseModel):
@@ -172,6 +176,26 @@ class E2eCaseResult(BaseModel):
             raise ValueError("invalid case slug")
         return v
 
+    @model_validator(mode="after")
+    def _validate_attempts_consistency(self) -> E2eCaseResult:
+        if self.attempts:
+            expected_seq = list(range(1, len(self.attempts) + 1))
+            actual_seq = [a.attempt for a in self.attempts]
+            if actual_seq != expected_seq:
+                raise ValueError(
+                    f"case {self.case_id} attempts must be numbered sequentially 1..{len(self.attempts)}, got {actual_seq}"
+                )
+            last_attempt = self.attempts[-1]
+            if self.status != last_attempt.status:
+                raise ValueError(
+                    f"case {self.case_id} status ({self.status}) != last attempt status ({last_attempt.status})"
+                )
+            if self.trace_id and last_attempt.trace_id and self.trace_id != last_attempt.trace_id:
+                raise ValueError(
+                    f"case {self.case_id} trace_id ({self.trace_id}) != last attempt trace_id ({last_attempt.trace_id})"
+                )
+        return self
+
 
 class E2eReportSummaryV1(BaseModel):
     """Python counterpart to packages/e2e-core/schemas/report-summary.v1.schema.json."""
@@ -196,9 +220,10 @@ class E2eReportSummaryV1(BaseModel):
     cases: list[E2eCaseResult]
 
     @model_validator(mode="after")
-    def _validate_unique_cases(self) -> E2eReportSummaryV1:
+    def _validate_unique_cases_and_counts(self) -> E2eReportSummaryV1:
         seen_ids: set[str] = set()
         seen_slugs: set[str] = set()
+        recomputed = {"passed": 0, "failed": 0, "skipped": 0, "error": 0}
         for c in self.cases:
             if c.case_id in seen_ids:
                 raise ValueError(f"duplicate case_id in report: {c.case_id}")
@@ -206,6 +231,20 @@ class E2eReportSummaryV1(BaseModel):
                 raise ValueError(f"conflicting slug in report: {c.slug}")
             seen_ids.add(c.case_id)
             seen_slugs.add(c.slug)
+            recomputed[c.status] += 1
+
+        actual_total = len(self.cases)
+        if (
+            self.counts.total != actual_total
+            or self.counts.passed != recomputed["passed"]
+            or self.counts.failed != recomputed["failed"]
+            or self.counts.skipped != recomputed["skipped"]
+            or self.counts.error != recomputed["error"]
+        ):
+            raise ValueError(
+                f"report.counts {self.counts.model_dump()} does not match recomputed case statuses "
+                f"(total={actual_total}, {recomputed})"
+            )
         return self
 
 
@@ -243,13 +282,22 @@ E2eRunStatus = Literal[
 ]
 
 
+def _validate_unique_id_list(values: list[str], field_name: str) -> list[str]:
+    cleaned = [v.strip() for v in values]
+    if any(not v for v in cleaned):
+        raise ValueError(f"{field_name} entries cannot be blank")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError(f"{field_name} entries must be unique")
+    return cleaned
+
+
 class E2eRunSummary(BaseModel):
-    """Lightweight run summary persisted per requirement (ordered by monotonic sequence)."""
+    """Lightweight run summary persisted per requirement (ordered by mandatory monotonic sequence >= 1)."""
 
     schema_version: str = REPORT_SCHEMA_VERSION
     e2e_run_id: str = Field(min_length=1)
-    sequence: int = Field(default=0, ge=0)
-    requirement_id: str
+    sequence: int = Field(ge=1)
+    requirement_id: str = Field(min_length=1)
     repo_id: str = ""
     purpose: Literal["acceptance", "diagnostic"] = "acceptance"
     origin: Literal["local_run", "imported"] = "local_run"
@@ -261,7 +309,7 @@ class E2eRunSummary(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
     snapshot: E2eAcceptanceSnapshot | None = None
     environment_confirmed: bool = False
-    execution_complete: bool = True
+    execution_complete: bool = False
     planned_case_count: int | None = Field(default=None, ge=0)
     matched_required_case_ids: list[str] = Field(default_factory=list)
     missing_required_case_ids: list[str] = Field(default_factory=list)
@@ -274,6 +322,57 @@ class E2eRunSummary(BaseModel):
     feedback_id: str | None = None
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None
+
+    @field_validator("matched_required_case_ids", "missing_required_case_ids", "skipped_required_case_ids")
+    @classmethod
+    def _validate_id_lists(cls, v: list[str], info: object) -> list[str]:
+        field_name = getattr(info, "field_name", "case_ids")
+        return _validate_unique_id_list(v, field_name)
+
+    @model_validator(mode="after")
+    def _validate_run_consistency(self) -> E2eRunSummary:
+        # 1. Status vs finished_at & execution_complete consistency
+        if self.status in {"queued", "running"}:
+            if self.finished_at is not None:
+                raise ValueError(f"Non-terminal status {self.status!r} cannot have finished_at")
+            if self.execution_complete:
+                raise ValueError(f"Non-terminal status {self.status!r} cannot have execution_complete=True")
+        elif self.status in {"canceled", "timed_out", "interrupted"}:
+            if self.finished_at is None:
+                raise ValueError(f"Terminal aborted status {self.status!r} must have finished_at")
+            if self.execution_complete:
+                raise ValueError(f"Aborted status {self.status!r} cannot have execution_complete=True")
+        else:
+            # passed / failed / error
+            if self.finished_at is None:
+                raise ValueError(f"Terminal status {self.status!r} must have finished_at")
+
+        if self.finished_at is not None and self.finished_at < self.started_at:
+            raise ValueError("finished_at cannot be earlier than started_at")
+
+        # 2. Required coverage consistency
+        matched_set = set(self.matched_required_case_ids)
+        missing_set = set(self.missing_required_case_ids)
+        skipped_set = set(self.skipped_required_case_ids)
+
+        if matched_set & missing_set:
+            raise ValueError("matched_required_case_ids and missing_required_case_ids must be disjoint")
+        if skipped_set & missing_set:
+            raise ValueError("skipped_required_case_ids and missing_required_case_ids must be disjoint")
+        if len(matched_set) > self.counts.total:
+            raise ValueError("matched_required_case_ids count cannot exceed counts.total")
+        if len(skipped_set) > self.counts.skipped:
+            raise ValueError("skipped_required_case_ids count cannot exceed counts.skipped")
+
+        if self.required_all_passed:
+            if not matched_set:
+                raise ValueError("required_all_passed=True requires non-empty matched_required_case_ids")
+            if missing_set or skipped_set:
+                raise ValueError("required_all_passed=True contradicts missing or skipped required cases")
+            if len(matched_set) > self.counts.passed:
+                raise ValueError("required_all_passed=True requires counts.passed >= len(matched_required_case_ids)")
+
+        return self
 
 
 class E2eRunDetail(BaseModel):
@@ -297,10 +396,19 @@ class E2eRunDetail(BaseModel):
 
 
 class E2eWaiverRecord(BaseModel):
+    waiver_id: str = Field(min_length=1)
     reason: str
     waived_at: AwareDatetime
     snapshot: E2eAcceptanceSnapshot
     revoked_at: AwareDatetime | None = None
+
+    @field_validator("waiver_id")
+    @classmethod
+    def _validate_waiver_id(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("waiver_id cannot be blank")
+        return v
 
     @field_validator("reason")
     @classmethod
