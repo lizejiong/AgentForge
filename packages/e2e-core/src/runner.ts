@@ -16,14 +16,14 @@ import {
   type NodeDefinition,
 } from './midscene-adapter.js';
 import { runPreflight } from './preflight.js';
-import { createDefaultArtifactHooks } from './reporter.js';
+import { createDefaultArtifactHooks, writeSummaryReportAtomic } from './reporter.js';
 import {
   buildNormalizedSingleCaseYaml,
   discoverSpecFiles,
   parseSpecFile,
   type ParsedSpecDocument,
 } from './spec-parser.js';
-import { redactText } from './trace.js';
+import { collectSecretsFromEnv, redactText } from './trace.js';
 import {
   AcceptanceManifestV1,
   AuthProvider,
@@ -91,6 +91,7 @@ export interface ExecutionPlan {
   needsBrowser: boolean;
   needsVisionModel: boolean;
   missingRequiredCaseIds: string[];
+  unselectedRequiredCaseIds: string[];
 }
 
 export interface RunE2eSuiteOptions {
@@ -165,6 +166,16 @@ export function prepareExecutionPlan(options: ExecutionPlanOptions): ExecutionPl
     grep: options.grep,
   });
 
+  const selectedCaseIdSet = new Set(selectedCases.map((c) => c.caseId));
+  const unselectedRequiredCaseIds: string[] = [];
+  if (manifest) {
+    for (const requiredId of manifest.required_case_ids) {
+      if (allCaseIdSet.has(requiredId) && !selectedCaseIdSet.has(requiredId)) {
+        unselectedRequiredCaseIds.push(requiredId);
+      }
+    }
+  }
+
   const needsBrowser = selectedCases.some((c) => c.kind !== 'api_flow');
   const needsVisionModel = selectedCases.some((c) => c.kind !== 'api_flow' && c.usesMidsceneAi);
 
@@ -177,17 +188,75 @@ export function prepareExecutionPlan(options: ExecutionPlanOptions): ExecutionPl
     needsBrowser,
     needsVisionModel,
     missingRequiredCaseIds,
+    unselectedRequiredCaseIds,
   };
+}
+
+function buildSummaryReport(args: {
+  config: E2eEnvConfig;
+  effectiveRequirementId: string;
+  manifest: AcceptanceManifestV1 | null;
+  scope: E2eScope;
+  needsBrowser: boolean;
+  startedAt: string;
+  suiteStart: number;
+  caseResults: E2eCaseResult[];
+}): E2eSummaryReportV1 {
+  const { config, effectiveRequirementId, manifest, scope, needsBrowser, startedAt, suiteStart, caseResults } = args;
+  const counts: E2eCounts = {
+    total: caseResults.length,
+    passed: caseResults.filter((r) => r.status === 'passed').length,
+    failed: caseResults.filter((r) => r.status === 'failed').length,
+    skipped: caseResults.filter((r) => r.status === 'skipped').length,
+    error: caseResults.filter((r) => r.status === 'error').length,
+  };
+
+  return E2eSummaryReportV1Schema.parse({
+    schema_version: REPORT_SCHEMA_VERSION,
+    e2e_run_id: config.runId,
+    requirement_id: effectiveRequirementId,
+    repo_id: manifest?.repo_id ?? null,
+    scope,
+    base_url: config.baseUrl,
+    auth_mode: config.authMode,
+    browser_launched: needsBrowser,
+    snapshot: manifest?.snapshot ?? null,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+    duration_ms: Date.now() - suiteStart,
+    counts,
+    cases: caseResults,
+  });
+}
+
+async function persistSummaryReport(
+  outputDir: string,
+  summary: E2eSummaryReportV1,
+  hooks: AttemptArtifactHooks,
+): Promise<void> {
+  if (hooks.onWriteReport) {
+    await hooks.onWriteReport(outputDir, summary);
+  } else {
+    writeSummaryReportAtomic(outputDir, summary);
+  }
 }
 
 export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSummaryReportV1> {
   const { config, scope, manifest = null } = options;
-  const extraSecrets: readonly (string | undefined)[] = [
-    config.authPass,
-    config.authCookie,
-    config.openaiApiKey,
-    process.env.OPENAI_API_KEY,
-  ];
+  const extraSecrets: string[] = Array.from(
+    new Set(
+      [
+        config.authPass,
+        config.authCookie,
+        config.openaiApiKey,
+        ...collectSecretsFromEnv({
+          E2E_AUTH_PASS: config.authPass,
+          E2E_AUTH_COOKIE: config.authCookie,
+          OPENAI_API_KEY: config.openaiApiKey ?? process.env.OPENAI_API_KEY,
+        }),
+      ].filter((s): s is string => Boolean(s && s.length >= 4)),
+    ),
+  );
   const hooks = options.hooks ?? createDefaultArtifactHooks(config.baseUrl, extraSecrets);
   fs.mkdirSync(config.outputDir, { recursive: true });
   fs.mkdirSync(config.cacheDir, { recursive: true });
@@ -211,6 +280,24 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
   }
 
   const { docsByFile, selectedCases, needsBrowser, needsVisionModel, effectiveRequirementId } = plan;
+  const startedAt = new Date().toISOString();
+  const suiteStart = Date.now();
+
+  // Terminate BEFORE login & browser launch when 0 cases match
+  if (selectedCases.length === 0) {
+    const emptySummary = buildSummaryReport({
+      config,
+      effectiveRequirementId,
+      manifest,
+      scope,
+      needsBrowser: false,
+      startedAt,
+      suiteStart,
+      caseResults: [],
+    });
+    await persistSummaryReport(config.outputDir, emptySummary, hooks);
+    return emptySummary;
+  }
 
   // 2. Preflight checks
   if (!options.skipPreflight) {
@@ -236,6 +323,13 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
   const authResult = await authProvider.authenticate('default', config.baseUrl);
   const sharedCookies: E2eCookie[] = authResult.cookies;
 
+  // Register every individual cookie value (from both Cookie mode and API login mode) for redaction
+  for (const cookie of sharedCookies) {
+    if (cookie.value && cookie.value.length >= 4 && !extraSecrets.includes(cookie.value)) {
+      extraSecrets.push(cookie.value);
+    }
+  }
+
   // 5. Launch Chromium lazily ONLY if at least one selected case needs a browser
   let browser: Browser | null = null;
   if (needsBrowser) {
@@ -245,9 +339,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     });
   }
 
-  const startedAt = new Date().toISOString();
-  const suiteStart = Date.now();
   const caseResults: E2eCaseResult[] = [];
+  let suiteError: unknown = null;
 
   try {
     for (const c of selectedCases) {
@@ -445,69 +538,30 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
         attempts,
       });
     }
+  } catch (err) {
+    suiteError = err;
   } finally {
     if (browser) await browser.close().catch(() => {});
-
-    const counts: E2eCounts = {
-      total: caseResults.length,
-      passed: caseResults.filter((r) => r.status === 'passed').length,
-      failed: caseResults.filter((r) => r.status === 'failed').length,
-      skipped: caseResults.filter((r) => r.status === 'skipped').length,
-      error: caseResults.filter((r) => r.status === 'error').length,
-    };
-
-    const summary: E2eSummaryReportV1 = E2eSummaryReportV1Schema.parse({
-      schema_version: REPORT_SCHEMA_VERSION,
-      e2e_run_id: config.runId,
-      requirement_id: effectiveRequirementId,
-      repo_id: manifest?.repo_id ?? null,
-      scope,
-      base_url: config.baseUrl,
-      auth_mode: config.authMode,
-      browser_launched: needsBrowser,
-      snapshot: manifest?.snapshot ?? null,
-      started_at: startedAt,
-      finished_at: new Date().toISOString(),
-      duration_ms: Date.now() - suiteStart,
-      counts,
-      cases: caseResults,
-    });
-
-    // Always persist summary.json atomically even on unexpected aborts (P1-3)
-    if (hooks.onWriteReport) {
-      await hooks.onWriteReport(config.outputDir, summary).catch(() => {});
-    } else {
-      fs.writeFileSync(
-        path.join(config.outputDir, 'summary.json'),
-        JSON.stringify(summary, null, 2),
-        'utf-8',
-      );
-    }
   }
 
-  // Re-read the finalized summary object by returning freshly built validated report
-  const counts: E2eCounts = {
-    total: caseResults.length,
-    passed: caseResults.filter((r) => r.status === 'passed').length,
-    failed: caseResults.filter((r) => r.status === 'failed').length,
-    skipped: caseResults.filter((r) => r.status === 'skipped').length,
-    error: caseResults.filter((r) => r.status === 'error').length,
-  };
-
-  return E2eSummaryReportV1Schema.parse({
-    schema_version: REPORT_SCHEMA_VERSION,
-    e2e_run_id: config.runId,
-    requirement_id: effectiveRequirementId,
-    repo_id: manifest?.repo_id ?? null,
+  // Construct summary ONCE so returned object and persisted file are identical,
+  // and propagate persistence errors instead of swallowing them.
+  const summary = buildSummaryReport({
+    config,
+    effectiveRequirementId,
+    manifest,
     scope,
-    base_url: config.baseUrl,
-    auth_mode: config.authMode,
-    browser_launched: needsBrowser,
-    snapshot: manifest?.snapshot ?? null,
-    started_at: startedAt,
-    finished_at: new Date().toISOString(),
-    duration_ms: Date.now() - suiteStart,
-    counts,
-    cases: caseResults,
+    needsBrowser,
+    startedAt,
+    suiteStart,
+    caseResults,
   });
+
+  await persistSummaryReport(config.outputDir, summary, hooks);
+
+  if (suiteError) {
+    throw suiteError;
+  }
+
+  return summary;
 }

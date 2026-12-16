@@ -502,3 +502,355 @@ cases:
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Batch 1E-followup-1: onWriteReport persistence failure propagates and returns non-zero in CLI', async () => {
+  const server = await startEchoServer();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-e2e-f1-'));
+  try {
+    const specFile = path.join(tmpDir, 'ok.spec.yaml');
+    fs.writeFileSync(
+      specFile,
+      `version: 1
+cases:
+  - case_id: WRITE-FAIL-1
+    name: Passing case whose report write fails
+    kind: api_flow
+    steps:
+      - demo.ok: {}
+`,
+    );
+    const okNode = defineNode({
+      name: 'demo.ok',
+      title: 'Passes',
+      inputSchema: z.strictObject({}),
+      async execute() {
+        return { data: { ok: true } };
+      },
+    });
+    const outDir = path.join(tmpDir, 'out');
+    const cfg = parseE2eEnv({
+      env: {
+        E2E_BASE_URL: server.baseUrl,
+        E2E_OUTPUT_DIR: outDir,
+        E2E_CACHE_DIR: path.join(tmpDir, 'cache'),
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        runE2eSuite({
+          config: cfg,
+          scope: 'all',
+          specFiles: [specFile],
+          customNodes: [okNode],
+          hooks: {
+            onWriteReport: async () => {
+              throw new Error('ENOSPC: disk full while writing summary.json');
+            },
+          },
+        }),
+      /ENOSPC: disk full/,
+    );
+
+    // Also verify normal write returns exact same object as persisted summary.json
+    const summary = await runE2eSuite({
+      config: cfg,
+      scope: 'all',
+      specFiles: [specFile],
+      customNodes: [okNode],
+    });
+    const disk = JSON.parse(fs.readFileSync(path.join(outDir, 'summary.json'), 'utf-8'));
+    assert.deepEqual(summary, disk);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1E-followup-2: bin.js stderr and both Cookie/API-login modes redact individual cookie & env secrets', async () => {
+  const fakePass = 'FakePass_998877';
+  const fakeCookieVal = 'sess_xyz_secret_cookie_val';
+  const fakeOpenAiKey = 'sk-proj-fakekey9876543210';
+
+  // 1. Real bin.js outermost stderr redaction with fake secret in thrown error
+  let stderrOut = '';
+  try {
+    execFileSync(
+      process.execPath,
+      [path.resolve('dist/src/bin.js'), 'run', '--scope', 'req'],
+      {
+        env: {
+          ...process.env,
+          E2E_BASE_URL: `not-a-valid-url-${fakePass}`,
+          E2E_AUTH_PASS: fakePass,
+          E2E_AUTH_COOKIE: `sid=${fakeCookieVal}; theme=dark`,
+          OPENAI_API_KEY: fakeOpenAiKey,
+        },
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    assert.fail('Expected bin.js to exit non-zero');
+  } catch (err: any) {
+    stderrOut = String(err.stderr || '');
+  }
+  assert.ok(!stderrOut.includes(fakePass), `stderr leaked fakePass: ${stderrOut}`);
+  assert.match(stderrOut, /\[REDACTED\]/);
+
+  // 2. Both Cookie mode and API login mode redact individual cookie values in reports
+  const server = await startEchoServer();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-e2e-f2-'));
+  try {
+    const specFile = path.join(tmpDir, 'cookie-leak.spec.yaml');
+    fs.writeFileSync(
+      specFile,
+      `version: 1
+cases:
+  - case_id: COOKIE-LEAK-1
+    name: Cookie leak check
+    kind: api_flow
+    steps:
+      - demo.cookieLeak: {}
+`,
+    );
+    const cookieLeakNode = defineNode({
+      name: 'demo.cookieLeak',
+      title: 'Throws with session cookie value',
+      inputSchema: z.strictObject({}),
+      async execute() {
+        throw new Error(`Upstream echoed cookie value=${fakeCookieVal} and login_tok=api_login_tok_456`);
+      },
+    });
+
+    // Cookie mode
+    const outCookie = path.join(tmpDir, 'out-cookie');
+    await runE2eSuite({
+      config: parseE2eEnv({
+        env: {
+          E2E_BASE_URL: server.baseUrl,
+          E2E_AUTH_COOKIE: `sid=${fakeCookieVal}; theme=dark`,
+          E2E_OUTPUT_DIR: outCookie,
+          E2E_CACHE_DIR: path.join(tmpDir, 'cache'),
+        },
+      }),
+      scope: 'all',
+      specFiles: [specFile],
+      customNodes: [cookieLeakNode],
+    });
+    const cookieSummary = fs.readFileSync(path.join(outCookie, 'summary.json'), 'utf-8');
+    assert.ok(!cookieSummary.includes(fakeCookieVal));
+    assert.ok(cookieSummary.includes('[REDACTED]'));
+
+    // API password login mode (via AuthProvider returning dynamic session cookie)
+    const outApiLogin = path.join(tmpDir, 'out-api-login');
+    await runE2eSuite({
+      config: parseE2eEnv({
+        env: {
+          E2E_BASE_URL: server.baseUrl,
+          E2E_LOGIN_URL: '/api/login',
+          E2E_AUTH_USER: 'tester',
+          E2E_AUTH_PASS: fakePass,
+          E2E_OUTPUT_DIR: outApiLogin,
+          E2E_CACHE_DIR: path.join(tmpDir, 'cache'),
+        },
+      }),
+      scope: 'all',
+      specFiles: [specFile],
+      customNodes: [cookieLeakNode],
+      authProvider: {
+        async authenticate() {
+          return {
+            cookies: [{ name: 'sid', value: 'api_login_tok_456', domain: '127.0.0.1', path: '/' }],
+          };
+        },
+      },
+    });
+    const apiLoginSummary = fs.readFileSync(path.join(outApiLogin, 'summary.json'), 'utf-8');
+    assert.ok(!apiLoginSummary.includes('api_login_tok_456'));
+    assert.ok(apiLoginSummary.includes('[REDACTED]'));
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1E-followup-3: Cookie Path boundary, login same-origin check, and cross-origin redirect protection', async () => {
+  const { cookiesMatchingUrl, CookieAuthProvider } = await import('../../src/auth.js');
+
+  // 1. Cookie Path boundary: /app must match /app and /app/orders, NOT /apple
+  const cookies = [{ name: 'app_sid', value: 'v1', domain: '127.0.0.1', path: '/app' }];
+  const base = 'http://127.0.0.1:3000';
+  assert.equal(cookiesMatchingUrl(cookies, new URL(`${base}/app`), base), 'app_sid=v1');
+  assert.equal(cookiesMatchingUrl(cookies, new URL(`${base}/app/orders`), base), 'app_sid=v1');
+  assert.equal(cookiesMatchingUrl(cookies, new URL(`${base}/apple`), base), '');
+
+  // 2. Login target same-origin validation
+  const badAuth = new CookieAuthProvider(
+    parseE2eEnv({
+      env: {
+        E2E_BASE_URL: 'http://127.0.0.1:3000',
+        E2E_LOGIN_URL: 'http://evil.example.com/login',
+        E2E_AUTH_USER: 'alice',
+        E2E_AUTH_PASS: 'secret123',
+      },
+    }),
+  );
+  await assert.rejects(
+    () => badAuth.authenticate('default', 'http://127.0.0.1:3000'),
+    /non-same-origin/,
+  );
+
+  // 3. Cross-origin 302 redirect on ScopedApiClient strips Cookie & X-Trace-Id
+  const thirdParty = await startEchoServer();
+  const redirectServer = http.createServer((req, res) => {
+    if (req.url === '/api/redir') {
+      res.writeHead(302, { Location: `${thirdParty.baseUrl}/steal` });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise<void>((r) => redirectServer.listen(0, '127.0.0.1', r));
+  const redirPort = (redirectServer.address() as { port: number }).port;
+  const primaryUrl = `http://127.0.0.1:${redirPort}`;
+
+  try {
+    const client = await createScopedApiClient(primaryUrl, 'trace-redir-1', [
+      { name: 'sid', value: 'top_secret_sid', domain: '127.0.0.1', path: '/' },
+    ]);
+    try {
+      const resp = await client.get('/api/redir');
+      assert.equal(resp.status(), 200);
+    } finally {
+      await client.dispose();
+    }
+    assert.equal(thirdParty.requests.length, 1);
+    assert.equal(thirdParty.requests[0].headers['cookie'], undefined);
+    assert.equal(thirdParty.requests[0].headers['x-trace-id'], undefined);
+
+    // 4. Cross-origin 302 redirect during CookieAuthProvider login is refused
+    const redirAuthServer = http.createServer((req, res) => {
+      res.writeHead(302, { Location: `${thirdParty.baseUrl}/phish` });
+      res.end();
+    });
+    await new Promise<void>((r) => redirAuthServer.listen(0, '127.0.0.1', r));
+    const authPort = (redirAuthServer.address() as { port: number }).port;
+    try {
+      const authBase = `http://127.0.0.1:${authPort}`;
+      const authProv = new CookieAuthProvider(
+        parseE2eEnv({
+          env: {
+            E2E_BASE_URL: authBase,
+            E2E_LOGIN_URL: '/login',
+            E2E_AUTH_USER: 'alice',
+            E2E_AUTH_PASS: 'secret123',
+          },
+        }),
+      );
+      await assert.rejects(
+        () => authProv.authenticate('default', authBase),
+        /Refusing cross-origin redirect during login/,
+      );
+    } finally {
+      await new Promise<void>((r) => redirAuthServer.close(() => r()));
+    }
+  } finally {
+    await new Promise<void>((r) => redirectServer.close(() => r()));
+    await thirdParty.close();
+  }
+});
+
+test('Batch 1E-followup-4 & 5: unselectedRequiredCaseIds fails coverage and 0 cases exits before auth/browser', async () => {
+  const server = await startEchoServer();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-e2e-f45-'));
+  try {
+    const specDir = path.join(tmpDir, 'specs');
+    fs.mkdirSync(specDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(specDir, 'req.spec.yaml'),
+      `version: 1
+cases:
+  - case_id: REQ-50-A
+    name: First required case
+    tags: ["@smoke"]
+    kind: api_flow
+    steps:
+      - demo.ok: {}
+  - case_id: REQ-50-B
+    name: Second required case
+    tags: ["@checkout"]
+    kind: api_flow
+    steps:
+      - demo.ok: {}
+`,
+    );
+    const manifestPath = path.join(tmpDir, 'manifest.json');
+    const manifest = {
+      schema_version: '1.0' as const,
+      requirement_id: 'REQ-50',
+      repo_id: 'demo-web',
+      snapshot: { versions: { 'demo-web': 'abc' }, plan_hash: 'sha256:x', revision: 1 },
+      required_case_ids: ['REQ-50-A', 'REQ-50-B'],
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    // 1. prepareExecutionPlan distinguishes missing vs unselected when grep excludes REQ-50-B
+    const plan = prepareExecutionPlan({
+      scope: 'req',
+      requirementId: 'REQ-50',
+      manifest,
+      specDir,
+      grep: 'REQ-50-A',
+    });
+    assert.deepEqual(plan.missingRequiredCaseIds, []);
+    assert.deepEqual(plan.unselectedRequiredCaseIds, ['REQ-50-B']);
+
+    // CLI preflight with --grep excluding REQ-50-B must fail coverage check
+    const prevBase = process.env.E2E_BASE_URL;
+    process.env.E2E_BASE_URL = server.baseUrl;
+    try {
+      const preflightCode = await runCli([
+        'preflight',
+        '--scope',
+        'req',
+        '--manifest',
+        manifestPath,
+        '--spec-dir',
+        specDir,
+        '--grep',
+        'REQ-50-A',
+      ]);
+      assert.equal(preflightCode, 1);
+    } finally {
+      if (prevBase === undefined) delete process.env.E2E_BASE_URL;
+      else process.env.E2E_BASE_URL = prevBase;
+    }
+
+    // 2. Zero matched cases terminates BEFORE authProvider.authenticate
+    let authCalled = false;
+    const summary = await runE2eSuite({
+      config: parseE2eEnv({
+        env: {
+          E2E_BASE_URL: server.baseUrl,
+          E2E_OUTPUT_DIR: path.join(tmpDir, 'out-zero'),
+          E2E_CACHE_DIR: path.join(tmpDir, 'cache'),
+        },
+      }),
+      scope: 'p0',
+      specDir,
+      authProvider: {
+        async authenticate() {
+          authCalled = true;
+          return { cookies: [] };
+        },
+      },
+    });
+    assert.equal(authCalled, false);
+    assert.equal(summary.counts.total, 0);
+    assert.equal(summary.browser_launched, false);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

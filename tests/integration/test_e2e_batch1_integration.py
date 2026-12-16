@@ -193,3 +193,140 @@ def test_scaffolded_repo_real_local_install_and_yarn_npm_scripts_in_clean_worktr
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.skipif(_find_node22_dir() is None, reason="Node >=22.19.0 not available")
+def test_install_local_preserves_existing_react_yarn_project_and_subsequent_installs(
+    tmp_path: Path,
+) -> None:
+    node_dir = _find_node22_dir()
+    assert node_dir is not None
+    bin_js = E2E_CORE_ROOT / "dist" / "src" / "bin.js"
+    if not bin_js.exists():
+        pytest.skip("packages/e2e-core/dist/src/bin.js not built")
+
+    path_env = f"{node_dir}:{os.environ.get('PATH', '')}"
+    yarn_bin = shutil.which("yarn", path=path_env)
+    npm_bin = shutil.which("npm", path=path_env)
+    assert npm_bin is not None
+
+    # 1. Existing React + Yarn project with pre-installed node_modules
+    repo = tmp_path / "react-yarn-app"
+    (repo / "node_modules" / "react").mkdir(parents=True)
+    (repo / "node_modules" / "vite").mkdir(parents=True)
+    (repo / "node_modules" / "react" / "package.json").write_text(
+        json.dumps({"name": "react", "version": "18.3.1", "main": "index.js"}),
+        encoding="utf-8",
+    )
+    (repo / "node_modules" / "react" / "index.js").write_text(
+        "module.exports = { version: '18.3.1' };\n",
+        encoding="utf-8",
+    )
+    (repo / "node_modules" / "vite" / "package.json").write_text(
+        json.dumps({"name": "vite", "version": "5.4.0", "main": "index.js"}),
+        encoding="utf-8",
+    )
+    (repo / "node_modules" / "vite" / "index.js").write_text(
+        "module.exports = { version: '5.4.0' };\n",
+        encoding="utf-8",
+    )
+    (repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "react-yarn-app",
+                "private": True,
+                "scripts": {
+                    "build": "node -e \"const r=require('react'); const v=require('vite'); console.log('REACT_OK', r.version, v.version)\"",
+                },
+                "dependencies": {"react": "^18.3.1"},
+                "devDependencies": {"vite": "^5.4.0"},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo / "yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
+
+    scaffold_e2e_repo(repo)
+
+    prev_path = os.environ.get("PATH")
+    os.environ["PATH"] = path_env
+    try:
+        # Run install_local_e2e_core twice to verify repeatability
+        first = install_local_e2e_core(repo, core_dir=E2E_CORE_ROOT)
+        second = install_local_e2e_core(repo, core_dir=E2E_CORE_ROOT)
+        assert first.bin_path.exists()
+        assert second.bin_path.exists()
+    finally:
+        if prev_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = prev_path
+
+    env = {**os.environ, "PATH": path_env}
+    pm_cmd = [yarn_bin, "run"] if yarn_bin else [npm_bin, "run"]
+
+    # 2. Existing React build still works
+    build_proc = subprocess.run(
+        [*pm_cmd, "build"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_proc.returncode == 0, f"stdout={build_proc.stdout}\nstderr={build_proc.stderr}"
+    assert "REACT_OK 18.3.1 5.4.0" in build_proc.stdout
+
+    # 3. Subsequent local package install does not break e2e-core or React build
+    extra_pkg = tmp_path / "extra-helper"
+    extra_pkg.mkdir()
+    (extra_pkg / "package.json").write_text(
+        json.dumps({"name": "extra-helper", "version": "1.0.0", "main": "index.js"}),
+        encoding="utf-8",
+    )
+    (extra_pkg / "index.js").write_text("module.exports = { ok: true };\n", encoding="utf-8")
+    pack_proc = subprocess.run(
+        [npm_bin, "pack", "--pack-destination", str(tmp_path)],
+        cwd=extra_pkg,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    extra_tgz = tmp_path / pack_proc.stdout.strip().splitlines()[-1]
+    subprocess.run(
+        [npm_bin, "install", "--no-save", "--no-package-lock", "--prefer-offline", str(extra_tgz)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert (repo / "node_modules" / "react" / "index.js").is_file()
+    assert (repo / "node_modules" / "extra-helper" / "index.js").is_file()
+    assert (repo / "node_modules" / ".bin" / "af-e2e").exists()
+
+    build_after = subprocess.run(
+        [*pm_cmd, "build"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_after.returncode == 0
+    assert "REACT_OK 18.3.1 5.4.0" in build_after.stdout
+
+    spec_after = subprocess.run(
+        [*pm_cmd, "e2e:spec"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert spec_after.returncode == 0, f"stdout={spec_after.stdout}\nstderr={spec_after.stderr}"
+    assert (repo / "e2e" / "midscene-node-spec.json").is_file()

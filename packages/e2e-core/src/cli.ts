@@ -7,7 +7,7 @@ import type { NodeDefinition } from './midscene-adapter.js';
 import { runPreflight } from './preflight.js';
 import { prepareExecutionPlan, runE2eSuite, validateManifestConsistency } from './runner.js';
 import { generateNodeSpecs } from './spec-gen.js';
-import { redactText } from './trace.js';
+import { collectSecretsFromEnv, redactText } from './trace.js';
 import { E2eScope, E2eScopeSchema } from './types.js';
 
 export interface ParsedCliArgs {
@@ -89,7 +89,7 @@ async function loadCustomNodes(nodesModule?: string): Promise<NodeDefinition<any
 }
 
 function getEnvSecrets(env: NodeJS.ProcessEnv = process.env): readonly (string | undefined)[] {
-  return [env.E2E_AUTH_PASS, env.E2E_AUTH_COOKIE, env.OPENAI_API_KEY];
+  return collectSecretsFromEnv(env);
 }
 
 function printHelp(): void {
@@ -188,6 +188,13 @@ export async function runCli(argv: string[]): Promise<number> {
         message: `Missing required case_id(s): ${plan.missingRequiredCaseIds.join(', ')}`,
       });
     }
+    if (plan.unselectedRequiredCaseIds.length > 0) {
+      checks.push({
+        name: 'manifest_required_coverage',
+        ok: false,
+        message: `Required case_id(s) excluded by filters: ${plan.unselectedRequiredCaseIds.join(', ')}`,
+      });
+    }
     if (plan.selectedCases.length === 0) {
       checks.push({
         name: 'selected_cases',
@@ -205,6 +212,8 @@ export async function runCli(argv: string[]): Promise<number> {
           scope: parsed.scope,
           selectedCaseCount: plan.selectedCases.length,
           selectedCaseIds: plan.selectedCases.map((c) => c.caseId),
+          missingRequiredCaseIds: plan.missingRequiredCaseIds,
+          unselectedRequiredCaseIds: plan.unselectedRequiredCaseIds,
           needsBrowser: plan.needsBrowser,
           needsVisionModel: plan.needsVisionModel,
           checks,

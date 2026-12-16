@@ -15,6 +15,27 @@ const REDACTION_PATTERNS: Array<[RegExp, string]> = [
   [/sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'],
 ];
 
+export function collectSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  const secrets: string[] = [];
+  for (const val of [env.E2E_AUTH_PASS, env.E2E_AUTH_COOKIE, env.OPENAI_API_KEY]) {
+    if (val && val.trim().length >= 4) {
+      secrets.push(val.trim());
+    }
+  }
+  if (env.E2E_AUTH_COOKIE) {
+    for (const part of env.E2E_AUTH_COOKIE.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        const cookieVal = part.slice(eq + 1).trim();
+        if (cookieVal.length >= 4) {
+          secrets.push(cookieVal);
+        }
+      }
+    }
+  }
+  return Array.from(new Set(secrets));
+}
+
 export function redactText(
   input: string,
   maxLen = 1000,

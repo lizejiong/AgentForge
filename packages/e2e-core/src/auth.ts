@@ -6,6 +6,9 @@ import {
 import { E2eEnvConfig } from './env.js';
 import { AuthProvider, E2eCookie } from './types.js';
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
+
 export function parseCookieString(rawCookie: string, baseUrl: string): E2eCookie[] {
   const origin = new URL(baseUrl);
   const cookies: E2eCookie[] = [];
@@ -80,6 +83,17 @@ export function parseSetCookieHeader(setCookieHeader: string, baseUrl: string): 
   return cookie;
 }
 
+export function matchesCookiePath(targetPath: string, cookiePath: string): boolean {
+  const normalizedCookiePath = cookiePath || '/';
+  if (targetPath === normalizedCookiePath) {
+    return true;
+  }
+  if (normalizedCookiePath.endsWith('/')) {
+    return targetPath.startsWith(normalizedCookiePath);
+  }
+  return targetPath.startsWith(`${normalizedCookiePath}/`);
+}
+
 export function cookiesMatchingUrl(cookies: readonly E2eCookie[], targetUrl: URL, baseOrigin: string): string {
   // Strict same-origin guard: never attach auth cookies to third-party origins
   if (targetUrl.origin !== baseOrigin) {
@@ -89,8 +103,7 @@ export function cookiesMatchingUrl(cookies: readonly E2eCookie[], targetUrl: URL
   const matched = cookies.filter((c) => {
     if (c.expires !== undefined && c.expires < nowSec) return false;
     if (c.secure && targetUrl.protocol !== 'https:') return false;
-    const cookiePath = c.path || '/';
-    if (!targetUrl.pathname.startsWith(cookiePath)) return false;
+    if (!matchesCookiePath(targetUrl.pathname, c.path || '/')) return false;
     if (c.domain) {
       const host = targetUrl.hostname;
       if (host !== c.domain && !host.endsWith(`.${c.domain}`)) return false;
@@ -107,10 +120,23 @@ export interface ScopedApiRequestOptions {
   timeout?: number;
 }
 
+function stripCredentialHeaders(headers: Record<string, string> = {}): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'cookie' || lk === 'x-trace-id' || lk === 'authorization') {
+      continue;
+    }
+    clean[k] = v;
+  }
+  return clean;
+}
+
 /**
  * Memory-only same-origin API client wrapping Playwright's APIRequestContext.
  * Never sets a global Cookie header; attaches Cookie and X-Trace-Id ONLY to requests
- * targeting the configured same-origin E2E_BASE_URL, preventing credential leakage.
+ * targeting the configured same-origin E2E_BASE_URL, and prevents credential leakage
+ * across cross-origin HTTP redirects.
  */
 export class ScopedApiClient {
   private readonly raw: APIRequestContext;
@@ -132,41 +158,99 @@ export class ScopedApiClient {
     this.cookies = cookies.map((c) => ({ ...c }));
   }
 
-  private buildHeaders(urlOrPath: string, extra?: Record<string, string>): Record<string, string> {
-    const resolved = new URL(urlOrPath, `${this.baseUrl}/`);
+  private buildHeaders(resolved: URL, extra?: Record<string, string>): Record<string, string> {
+    if (resolved.origin !== this.baseOrigin) {
+      return stripCredentialHeaders(extra);
+    }
     const headers: Record<string, string> = { ...(extra ?? {}) };
-    if (resolved.origin === this.baseOrigin) {
-      headers['X-Trace-Id'] = headers['X-Trace-Id'] || this.traceId;
-      const cookieStr = cookiesMatchingUrl(this.cookies, resolved, this.baseOrigin);
-      if (cookieStr && !headers.Cookie && !headers.cookie) {
-        headers.Cookie = cookieStr;
-      }
+    headers['X-Trace-Id'] = headers['X-Trace-Id'] || this.traceId;
+    const cookieStr = cookiesMatchingUrl(this.cookies, resolved, this.baseOrigin);
+    if (cookieStr && !headers.Cookie && !headers.cookie) {
+      headers.Cookie = cookieStr;
     }
     return headers;
   }
 
+  private async requestWithSafeRedirects(
+    method: string,
+    urlOrPath: string,
+    opts?: ScopedApiRequestOptions,
+  ): Promise<APIResponse> {
+    let currentUrl = new URL(urlOrPath, `${this.baseUrl}/`);
+    let currentMethod = method.toUpperCase();
+    let currentOpts: ScopedApiRequestOptions = { ...(opts ?? {}) };
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const resp = await this.raw.fetch(currentUrl.toString(), {
+        ...currentOpts,
+        method: currentMethod,
+        headers: this.buildHeaders(currentUrl, currentOpts.headers),
+        maxRedirects: 0,
+      });
+
+      const status = resp.status();
+      const location = resp.headers()['location'];
+      if (!REDIRECT_STATUSES.has(status) || !location) {
+        return resp;
+      }
+
+      const nextUrl = new URL(location, currentUrl);
+      const isCrossOrigin = nextUrl.origin !== this.baseOrigin;
+
+      if (isCrossOrigin) {
+        // Never forward non-GET/mutating requests or credentials across origins on redirect
+        if (
+          (status === 307 || status === 308) &&
+          currentMethod !== 'GET' &&
+          currentMethod !== 'HEAD'
+        ) {
+          throw new Error(
+            `Refusing cross-origin ${status} redirect for ${currentMethod} request to ${nextUrl.origin}`,
+          );
+        }
+        currentOpts = {
+          timeout: currentOpts.timeout,
+          headers: stripCredentialHeaders(currentOpts.headers),
+        };
+        if (status === 301 || status === 302 || status === 303) {
+          currentMethod = 'GET';
+        }
+      } else if (status === 301 || status === 302 || status === 303) {
+        currentMethod = 'GET';
+        currentOpts = {
+          timeout: currentOpts.timeout,
+          headers: currentOpts.headers,
+        };
+      }
+
+      currentUrl = nextUrl;
+    }
+
+    throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) for ${urlOrPath}`);
+  }
+
   public async get(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
-    return this.raw.get(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects('GET', url, opts);
   }
 
   public async post(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
-    return this.raw.post(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects('POST', url, opts);
   }
 
   public async put(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
-    return this.raw.put(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects('PUT', url, opts);
   }
 
   public async patch(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
-    return this.raw.patch(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects('PATCH', url, opts);
   }
 
   public async delete(url: string, opts?: ScopedApiRequestOptions): Promise<APIResponse> {
-    return this.raw.delete(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects('DELETE', url, opts);
   }
 
   public async fetch(url: string, opts?: ScopedApiRequestOptions & { method?: string }): Promise<APIResponse> {
-    return this.raw.fetch(url, { ...opts, headers: this.buildHeaders(url, opts?.headers) });
+    return this.requestWithSafeRedirects(opts?.method ?? 'GET', url, opts);
   }
 
   public async dispose(): Promise<void> {
@@ -209,15 +293,35 @@ export class CookieAuthProvider implements AuthProvider {
       this.config.authUser &&
       this.config.authPass
     ) {
+      const baseOrigin = new URL(baseUrl).origin;
+      const loginTarget = new URL(this.config.loginUrl, `${baseUrl}/`);
+      if (loginTarget.origin !== baseOrigin) {
+        throw new Error(
+          `Refusing to send login credentials to non-same-origin URL: ${loginTarget.origin}`,
+        );
+      }
+
       const apiCtx = await pwRequest.newContext({ baseURL: baseUrl });
       try {
-        const resp = await apiCtx.post(this.config.loginUrl, {
+        const resp = await apiCtx.post(loginTarget.toString(), {
           data: {
             username: this.config.authUser,
             password: this.config.authPass,
           },
+          maxRedirects: 0,
         });
-        if (!resp.ok()) {
+        if (REDIRECT_STATUSES.has(resp.status())) {
+          const location = resp.headers()['location'];
+          if (location) {
+            const redirectTarget = new URL(location, loginTarget);
+            if (redirectTarget.origin !== baseOrigin) {
+              throw new Error(
+                `Refusing cross-origin redirect during login to ${redirectTarget.origin}`,
+              );
+            }
+          }
+        }
+        if (!resp.ok() && !REDIRECT_STATUSES.has(resp.status())) {
           throw new Error(`API login failed (${this.config.loginUrl}): HTTP ${resp.status()}`);
         }
         const cookies: E2eCookie[] = [];
