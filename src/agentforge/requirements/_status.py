@@ -189,9 +189,16 @@ class RequirementStatusMixin:
             feedbacks=list(review_state.feedbacks),
         )
 
-        e2e_snapshot, e2e_repos_ready = self._resolve_e2e_snapshot(record, repos)
-        e2e_runs = self.store.list_e2e_runs(record.requirement_id)
-        e2e_waivers = self.store.list_e2e_waivers(record.requirement_id)
+        e2e_enabled = bool(
+            record.plan.e2e_test_plan is not None and record.plan.e2e_test_plan.enabled
+        )
+        if e2e_enabled:
+            e2e_snapshot, e2e_repos_ready = self._resolve_e2e_snapshot(record, repos)
+            e2e_runs = self.store.list_e2e_runs(record.requirement_id)
+            e2e_waivers = self.store.list_e2e_waivers(record.requirement_id)
+        else:
+            e2e_snapshot, e2e_repos_ready = None, False
+            e2e_runs, e2e_waivers = [], []
         e2e_acceptance = evaluate_e2e_acceptance(
             record.plan.e2e_test_plan,
             e2e_snapshot,
@@ -310,20 +317,18 @@ class RequirementStatusMixin:
 
             s2_state = "SKIPPED" if record.entry_mode == "verify" else _agg(s2_statuses)
             s3_state = _agg(s3_statuses)
-            if snap.status == "accepted":
-                s3_state = "COMPLETED"
-            elif snap.status in ("integration", "retest"):
-                s3_state = "PAUSED_HITL"
-            elif (
+            if (
                 any(c.status == "failed" for c in snap.integration)
                 or snap.cross_repo_integration.status == "issue_open"
-                or (
-                    snap.e2e_acceptance.enabled
-                    and snap.e2e_acceptance.status
-                    in {"failed", "error", "canceled", "timed_out", "interrupted"}
-                )
             ):
                 s3_state = "FAILED"
+            elif (
+                snap.cross_repo_integration.status in ("pending", "stale")
+                or any(c.status in ("pending", "stale") for c in snap.integration)
+            ):
+                s3_state = "PAUSED_HITL"
+            elif snap.status == "accepted":
+                s3_state = "COMPLETED"
             s1_state = "COMPLETED" if record.entry_mode == "standard" else "SKIPPED"
             stage_states = {"stage1": s1_state, "stage2": s2_state, "stage3": s3_state}
 

@@ -341,6 +341,7 @@ class RequirementSpecLifecycleMixin:
                     "evidence": {},
                     "deliveries": {},
                     "dispatch_error": None,
+                    "e2e_snapshot_revision": record.e2e_snapshot_revision + 1,
                 }
             )
         )

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
-from agentforge.e2e.acceptance import find_active_waiver, is_report_execution_complete
+from agentforge.e2e.acceptance import is_report_execution_complete
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
     E2eReportSummaryV1,
-    E2eRunDetail,
     E2eRunStatus,
     E2eRunSummary,
     E2eWaiverRecord,
@@ -22,6 +23,22 @@ from agentforge.requirements.models import (
     RequirementRecord,
     RequirementStatus,
 )
+
+
+def compute_import_digest(
+    report: E2eReportSummaryV1,
+    *,
+    purpose: Literal["acceptance", "diagnostic"],
+    environment_confirmed: bool,
+) -> str:
+    """Compute a deterministic SHA-256 digest of an imported E2E report and import parameters."""
+    payload = {
+        "report": report.model_dump(mode="json"),
+        "purpose": purpose,
+        "environment_confirmed": environment_confirmed,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class RequirementE2eMixin:
@@ -58,8 +75,12 @@ class RequirementE2eMixin:
 
     def e2e_overview(self, requirement_id: str) -> dict:
         status = self.status(requirement_id)
-        runs = self.store.list_e2e_runs(requirement_id)
-        waivers = self.store.list_e2e_waivers(requirement_id)
+        if not status.e2e_acceptance.enabled:
+            runs = []
+            waivers = []
+        else:
+            runs = self.store.list_e2e_runs(requirement_id)
+            waivers = self.store.list_e2e_waivers(requirement_id)
         return {
             "requirement_id": requirement_id,
             "acceptance": status.e2e_acceptance.model_dump(mode="json"),
@@ -80,16 +101,10 @@ class RequirementE2eMixin:
         requirement_id: str,
         report: E2eReportSummaryV1,
         *,
-        repo_id: str | None = None,
         purpose: Literal["acceptance", "diagnostic"] = "acceptance",
-        origin: Literal["local_run", "imported"] = "imported",
-        environment_confirmed: bool = True,
-        snapshot: E2eAcceptanceSnapshot | None = None,
-        scope: str = "req",
-        base_url: str = "",
+        environment_confirmed: bool = False,
     ) -> RequirementStatus:
-        status_snap = self.status(requirement_id)
-        record = status_snap.requirement
+        record = self.store.get(requirement_id)
         if not record.approved_at or record.plan is None:
             raise ValueError("当前需求尚未批准方案，无法导入 E2E 验收报告。")
         if report.requirement_id != requirement_id:
@@ -98,10 +113,12 @@ class RequirementE2eMixin:
             )
 
         e2e_plan = record.plan.e2e_test_plan
-        resolved_repo_id = (repo_id or (e2e_plan.target_repo_id if e2e_plan else "")).strip()
-        effective_snapshot = (
-            snapshot if snapshot is not None else status_snap.e2e_acceptance.current_snapshot
-        )
+        # Preserve original report identity strictly; never substitute current_snapshot or target_repo_id.
+        resolved_repo_id = (report.repo_id or "").strip()
+        original_snapshot = report.snapshot
+        resolved_scope = report.scope or "req"
+        resolved_base_url = (report.base_url or "").strip()
+        resolved_auth_mode = report.auth_mode or "none"
 
         execution_complete = is_report_execution_complete(report)
         if report.execution_status == "interrupted":
@@ -130,23 +147,29 @@ class RequirementE2eMixin:
             and all(case_map[cid].status == "passed" for cid in matched_required)
         )
 
-        # Ensure E2eRunSummary invariants hold even if a diagnostic report has 0 required cases.
         if run_status == "interrupted" and execution_complete:
             execution_complete = False
 
+        import_digest = compute_import_digest(
+            report,
+            purpose=purpose,
+            environment_confirmed=environment_confirmed,
+        )
+
         summary = E2eRunSummary(
             e2e_run_id=report.e2e_run_id,
-            sequence=1,  # Atomically overwritten by store.save_e2e_run(..., assign_sequence=True)
+            sequence=1,  # Atomically assigned inside store.ingest_e2e_run(...)
             requirement_id=requirement_id,
             repo_id=resolved_repo_id,
             purpose=purpose,
-            origin=origin,
-            scope=scope or report.scope,
-            base_url=base_url or report.base_url,
+            origin="imported",
+            scope=resolved_scope,
+            base_url=resolved_base_url,
+            auth_mode=resolved_auth_mode,
             status=run_status,
             counts=report.counts,
             duration_ms=report.duration_ms,
-            snapshot=effective_snapshot,
+            snapshot=original_snapshot,
             environment_confirmed=environment_confirmed,
             execution_complete=execution_complete,
             planned_case_count=report.planned_case_count,
@@ -154,28 +177,25 @@ class RequirementE2eMixin:
             missing_required_case_ids=missing_required,
             skipped_required_case_ids=skipped_required,
             required_all_passed=required_all_passed,
+            import_digest=import_digest,
             started_at=report.started_at,
             finished_at=report.finished_at,
         )
-        saved_summary = self.store.save_e2e_run(summary, assign_sequence=True)
-        detail = E2eRunDetail(
-            summary=saved_summary,
-            cases=report.cases,
-        )
-        self.store.save_e2e_run(saved_summary, detail=detail, assign_sequence=False)
-        self._event_log(requirement_id).append(
-            "requirement.e2e_run_recorded",
-            step_key=f"R-E2E:{saved_summary.e2e_run_id}",
-            payload={
-                "stage": "stage3",
-                "e2e_run_id": saved_summary.e2e_run_id,
-                "sequence": saved_summary.sequence,
-                "purpose": saved_summary.purpose,
-                "status": saved_summary.status,
-                "execution_complete": saved_summary.execution_complete,
-                "message": f"已记录 E2E 运行 {saved_summary.e2e_run_id}（#{saved_summary.sequence}，{saved_summary.status}）",
-            },
-        )
+        saved_summary, created = self.store.ingest_e2e_run(summary, report.cases)
+        if created:
+            self._event_log(requirement_id).append(
+                "requirement.e2e_run_recorded",
+                step_key=f"R-E2E:{saved_summary.e2e_run_id}",
+                payload={
+                    "stage": "stage3",
+                    "e2e_run_id": saved_summary.e2e_run_id,
+                    "sequence": saved_summary.sequence,
+                    "purpose": saved_summary.purpose,
+                    "status": saved_summary.status,
+                    "execution_complete": saved_summary.execution_complete,
+                    "message": f"已记录 E2E 运行 {saved_summary.e2e_run_id}（#{saved_summary.sequence}，{saved_summary.status}）",
+                },
+            )
         return self.status(requirement_id)
 
     def waive_e2e(self, requirement_id: str, reason: str) -> RequirementStatus:
@@ -189,12 +209,6 @@ class RequirementE2eMixin:
         if not e2e_acc.ready or e2e_acc.current_snapshot is None:
             raise ValueError("请等待相关仓库完成仓内验收并生成当前快照后再申请 E2E 豁免。")
 
-        existing = find_active_waiver(
-            self.store.list_e2e_waivers(requirement_id), e2e_acc.current_snapshot
-        )
-        if existing is not None:
-            raise ValueError(f"当前快照已存在有效豁免（{existing.waiver_id}），请先撤销后再新建。")
-
         waiver = E2eWaiverRecord(
             requirement_id=requirement_id,
             waiver_id=new_id("wvr"),
@@ -202,7 +216,7 @@ class RequirementE2eMixin:
             waived_at=datetime.now(timezone.utc),
             snapshot=e2e_acc.current_snapshot,
         )
-        self.store.save_e2e_waiver(waiver)
+        self.store.create_e2e_waiver(waiver)
         self._event_log(requirement_id).append(
             "requirement.e2e_waived",
             step_key=f"R-E2EWaive:{waiver.waiver_id}",

@@ -9,7 +9,14 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from agentforge.e2e.models import E2eRunDetail, E2eRunSummary, E2eWaiverRecord
+from agentforge.e2e.acceptance import find_active_waiver
+from agentforge.e2e.models import (
+    E2eCaseResult,
+    E2eRunDetail,
+    E2eRunSummary,
+    E2eWaiverRecord,
+)
+from agentforge.e2e.snapshot import compute_snapshot_digest
 from agentforge.requirements.models import BusinessProject, RequirementRecord
 
 
@@ -22,17 +29,18 @@ class RequirementStore:
         )
         self.db_path = self.root / "requirements.db"
         self.root.mkdir(parents=True, exist_ok=True)
-        with self.connect() as conn:
+        with self.connect(write=True) as conn:
             conn.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS e2e_runs (
-                    e2e_run_id TEXT PRIMARY KEY,
                     requirement_id TEXT NOT NULL,
+                    e2e_run_id TEXT NOT NULL,
                     sequence INTEGER NOT NULL,
                     summary_json TEXT NOT NULL,
                     detail_json TEXT,
+                    PRIMARY KEY (requirement_id, e2e_run_id),
                     UNIQUE(requirement_id, sequence)
                 );
                 CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq
@@ -40,11 +48,71 @@ class RequirementStore:
                 CREATE TABLE IF NOT EXISTS e2e_waivers (
                     waiver_id TEXT PRIMARY KEY,
                     requirement_id TEXT NOT NULL,
+                    snapshot_digest TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
                     payload TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_e2e_waivers_req
                     ON e2e_waivers (requirement_id);
             """)
+            self._migrate_e2e_tables(conn)
+
+    @staticmethod
+    def _migrate_e2e_tables(conn: sqlite3.Connection) -> None:
+        run_cols = {
+            row[1]: row[5] for row in conn.execute("PRAGMA table_info(e2e_runs)").fetchall()
+        }
+        if run_cols and run_cols.get("requirement_id", 0) == 0:
+            conn.executescript("""
+                CREATE TABLE e2e_runs_migrated (
+                    requirement_id TEXT NOT NULL,
+                    e2e_run_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    detail_json TEXT,
+                    PRIMARY KEY (requirement_id, e2e_run_id),
+                    UNIQUE(requirement_id, sequence)
+                );
+                INSERT INTO e2e_runs_migrated (
+                    requirement_id, e2e_run_id, sequence, summary_json, detail_json
+                )
+                SELECT requirement_id, e2e_run_id, sequence, summary_json, detail_json
+                FROM e2e_runs;
+                DROP TABLE e2e_runs;
+                ALTER TABLE e2e_runs_migrated RENAME TO e2e_runs;
+                CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq
+                    ON e2e_runs (requirement_id, sequence);
+            """)
+
+        waiver_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(e2e_waivers)").fetchall()
+        }
+        if "snapshot_digest" not in waiver_cols:
+            conn.execute("ALTER TABLE e2e_waivers ADD COLUMN snapshot_digest TEXT")
+        if "is_active" not in waiver_cols:
+            conn.execute(
+                "ALTER TABLE e2e_waivers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
+            )
+        if "snapshot_digest" not in waiver_cols or "is_active" not in waiver_cols:
+            rows = conn.execute("SELECT waiver_id, payload FROM e2e_waivers").fetchall()
+            for waiver_id, payload in rows:
+                waiver = E2eWaiverRecord.model_validate_json(payload)
+                conn.execute(
+                    "UPDATE e2e_waivers SET snapshot_digest = ?, is_active = ? WHERE waiver_id = ?",
+                    (
+                        compute_snapshot_digest(waiver.snapshot),
+                        1 if waiver.is_active else 0,
+                        waiver_id,
+                    ),
+                )
+
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_e2e_waivers_active_snapshot
+                ON e2e_waivers (requirement_id, snapshot_digest)
+                WHERE is_active = 1
+            """
+        )
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -135,6 +203,52 @@ class RequirementStore:
             ).fetchone()
         return int(row[0]) if row else 1
 
+    def ingest_e2e_run(
+        self,
+        summary: E2eRunSummary,
+        cases: list[E2eCaseResult],
+    ) -> tuple[E2eRunSummary, bool]:
+        """Atomically validate idempotency/conflict, assign monotonic sequence, and persist summary + detail."""
+        with self.connect(write=True) as conn:
+            self._load(conn, summary.requirement_id)
+            existing_row = conn.execute(
+                "SELECT summary_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (summary.requirement_id, summary.e2e_run_id),
+            ).fetchone()
+            if existing_row is not None:
+                existing_summary = E2eRunSummary.model_validate_json(existing_row[0])
+                if (
+                    summary.import_digest is not None
+                    and existing_summary.import_digest == summary.import_digest
+                ):
+                    return existing_summary, False
+                raise ValueError(
+                    f"E2E 运行 {summary.e2e_run_id} 在需求 {summary.requirement_id} 下已存在且内容不一致，拒绝覆盖。"
+                )
+
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM e2e_runs WHERE requirement_id = ?",
+                (summary.requirement_id,),
+            ).fetchone()
+            next_seq = int(seq_row[0]) if seq_row else 1
+            saved_summary = summary.model_copy(update={"sequence": next_seq})
+            detail = E2eRunDetail(summary=saved_summary, cases=cases)
+            conn.execute(
+                """
+                INSERT INTO e2e_runs (
+                    requirement_id, e2e_run_id, sequence, summary_json, detail_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    saved_summary.requirement_id,
+                    saved_summary.e2e_run_id,
+                    saved_summary.sequence,
+                    saved_summary.model_dump_json(),
+                    detail.model_dump_json(),
+                ),
+            )
+        return saved_summary, True
+
     def save_e2e_run(
         self,
         summary: E2eRunSummary,
@@ -155,16 +269,16 @@ class RequirementStore:
             detail_json = detail.model_dump_json() if detail is not None else None
             conn.execute(
                 """
-                INSERT INTO e2e_runs (e2e_run_id, requirement_id, sequence, summary_json, detail_json)
+                INSERT INTO e2e_runs (requirement_id, e2e_run_id, sequence, summary_json, detail_json)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(e2e_run_id) DO UPDATE SET
+                ON CONFLICT(requirement_id, e2e_run_id) DO UPDATE SET
                     sequence = excluded.sequence,
                     summary_json = excluded.summary_json,
                     detail_json = COALESCE(excluded.detail_json, e2e_runs.detail_json)
                 """,
                 (
-                    to_save.e2e_run_id,
                     to_save.requirement_id,
+                    to_save.e2e_run_id,
                     to_save.sequence,
                     to_save.model_dump_json(),
                     detail_json,
@@ -194,17 +308,68 @@ class RequirementStore:
         detail = E2eRunDetail.model_validate_json(row[1]) if row[1] else None
         return summary, detail
 
-    def save_e2e_waiver(self, waiver: E2eWaiverRecord) -> E2eWaiverRecord:
+    def create_e2e_waiver(self, waiver: E2eWaiverRecord) -> E2eWaiverRecord:
+        """Atomically check for an active waiver on the same snapshot and insert in one write transaction."""
+        digest = compute_snapshot_digest(waiver.snapshot)
         with self.connect(write=True) as conn:
             self._load(conn, waiver.requirement_id)
-            conn.execute(
-                """
-                INSERT INTO e2e_waivers (waiver_id, requirement_id, payload)
-                VALUES (?, ?, ?)
-                ON CONFLICT(waiver_id) DO UPDATE SET payload = excluded.payload
-                """,
-                (waiver.waiver_id, waiver.requirement_id, waiver.model_dump_json()),
+            rows = conn.execute(
+                "SELECT payload FROM e2e_waivers WHERE requirement_id = ? ORDER BY rowid ASC",
+                (waiver.requirement_id,),
+            ).fetchall()
+            existing = find_active_waiver(
+                [E2eWaiverRecord.model_validate_json(row[0]) for row in rows],
+                waiver.snapshot,
             )
+            if existing is not None:
+                raise ValueError(
+                    f"当前快照已存在有效豁免（{existing.waiver_id}），请先撤销后再新建。"
+                )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO e2e_waivers (
+                        waiver_id, requirement_id, snapshot_digest, is_active, payload
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        waiver.waiver_id,
+                        waiver.requirement_id,
+                        digest,
+                        1 if waiver.is_active else 0,
+                        waiver.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("当前快照已存在有效豁免，请勿重复创建。") from exc
+        return waiver
+
+    def save_e2e_waiver(self, waiver: E2eWaiverRecord) -> E2eWaiverRecord:
+        digest = compute_snapshot_digest(waiver.snapshot)
+        with self.connect(write=True) as conn:
+            self._load(conn, waiver.requirement_id)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO e2e_waivers (
+                        waiver_id, requirement_id, snapshot_digest, is_active, payload
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(waiver_id) DO UPDATE SET
+                        snapshot_digest = excluded.snapshot_digest,
+                        is_active = excluded.is_active,
+                        payload = excluded.payload
+                    """,
+                    (
+                        waiver.waiver_id,
+                        waiver.requirement_id,
+                        digest,
+                        1 if waiver.is_active else 0,
+                        waiver.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("当前快照已存在有效豁免，请勿重复创建。") from exc
         return waiver
 
     def list_e2e_waivers(self, requirement_id: str) -> list[E2eWaiverRecord]:
@@ -228,7 +393,11 @@ class RequirementStore:
             waiver = E2eWaiverRecord.model_validate_json(row[0])
             updated = waiver.model_copy(update={"revoked_at": revoked_at})
             conn.execute(
-                "UPDATE e2e_waivers SET payload = ? WHERE waiver_id = ?",
-                (updated.model_dump_json(), waiver_id),
+                """
+                UPDATE e2e_waivers
+                SET is_active = 0, payload = ?
+                WHERE requirement_id = ? AND waiver_id = ?
+                """,
+                (updated.model_dump_json(), requirement_id, waiver_id),
             )
         return updated

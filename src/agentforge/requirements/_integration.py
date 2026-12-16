@@ -458,6 +458,7 @@ class RequirementIntegrationMixin:
 
         def _mark_dispatched(row: RequirementRecord) -> None:
             row.integration_review.approval = None
+            row.e2e_snapshot_revision += 1
             for fb in row.integration_review.feedbacks:
                 if fb.feedback_id == feedback_id:
                     fb.status = "dispatched"

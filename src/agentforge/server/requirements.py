@@ -6,11 +6,11 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from agentforge.config.loader import build_role_resolver
 from agentforge.control.controller import diagnose_roles
-from agentforge.e2e.models import E2eAcceptanceSnapshot, E2eReportSummaryV1
+from agentforge.e2e.models import E2eReportSummaryV1
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     BusinessProject,
@@ -56,14 +56,11 @@ class DispatchIntegrationFixRequest(BaseModel):
 
 
 class ImportE2eReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     report: E2eReportSummaryV1
-    repo_id: str | None = None
     purpose: Literal["acceptance", "diagnostic"] = "acceptance"
-    origin: Literal["local_run", "imported"] = "imported"
-    environment_confirmed: bool = True
-    snapshot: E2eAcceptanceSnapshot | None = None
-    scope: str = "req"
-    base_url: str = ""
+    environment_confirmed: bool = False
 
 
 class WaiveE2eRequest(BaseModel):
@@ -424,13 +421,8 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
             return controller.import_e2e_report(
                 requirement_id,
                 body.report,
-                repo_id=body.repo_id,
                 purpose=body.purpose,
-                origin=body.origin,
                 environment_confirmed=body.environment_confirmed,
-                snapshot=body.snapshot,
-                scope=body.scope,
-                base_url=body.base_url,
             )
 
     @router.post("/requirements/{requirement_id}/e2e/waive")
