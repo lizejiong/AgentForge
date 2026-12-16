@@ -160,7 +160,14 @@ class RequirementStatusMixin:
             None,
         )
         if not multi_repo:
-            cross_status = "not_applicable"
+            if dispatched_feedback is not None and repo_states != {"COMPLETED"}:
+                cross_status = "fixing"
+            elif open_feedback is not None and open_feedback.versions == expected_versions:
+                cross_status = "issue_open"
+            elif dispatched_feedback is not None:
+                cross_status = "stale"
+            else:
+                cross_status = "not_applicable"
         elif not all_repos_verified:
             cross_status = "fixing" if dispatched_feedback is not None else "waiting_repos"
         elif review_state.approval is not None:
@@ -233,7 +240,7 @@ class RequirementStatusMixin:
                 "UNAVAILABLE",
             }
             or "failed" in check_states
-            or cross_status == "issue_open"
+            or (multi_repo and cross_status == "issue_open")
             or e2e_blocked
         ):
             state = "blocked"
@@ -243,7 +250,7 @@ class RequirementStatusMixin:
             state = "ready"
         elif repo_states != {"COMPLETED"}:
             state = "running"
-        elif cross_status == "stale" or "stale" in check_states or e2e_stale:
+        elif (multi_repo and cross_status == "stale") or "stale" in check_states or e2e_stale:
             state = "retest"
         elif cross_status == "pending" or (check_states - {"passed"}) or e2e_pending:
             state = "integration"

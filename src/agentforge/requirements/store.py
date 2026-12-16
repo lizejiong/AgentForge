@@ -269,6 +269,39 @@ class RequirementStore:
             )
         return updated, True
 
+    def link_e2e_run_feedback(
+        self, requirement_id: str, e2e_run_id: str, feedback_id: str
+    ) -> E2eRunSummary:
+        """Bind an integration feedback_id onto an existing E2E run without altering terminal status."""
+        clean_fb = feedback_id.strip()
+        if not clean_fb:
+            raise ValueError("feedback_id cannot be blank")
+        with self.connect(write=True) as conn:
+            self._load(conn, requirement_id)
+            row = conn.execute(
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (requirement_id, e2e_run_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"E2E run not found: {e2e_run_id}")
+            summary = E2eRunSummary.model_validate_json(row[0])
+            updated = summary.model_copy(update={"feedback_id": clean_fb})
+            new_detail_json = row[1]
+            if new_detail_json is not None:
+                detail = E2eRunDetail.model_validate_json(new_detail_json)
+                new_detail_json = detail.model_copy(
+                    update={"summary": updated}
+                ).model_dump_json()
+            conn.execute(
+                """
+                UPDATE e2e_runs
+                SET summary_json = ?, detail_json = ?
+                WHERE requirement_id = ? AND e2e_run_id = ?
+                """,
+                (updated.model_dump_json(), new_detail_json, requirement_id, e2e_run_id),
+            )
+        return updated
+
     def create_e2e_run(self, summary: E2eRunSummary) -> E2eRunSummary:
         """Create a brand-new non-terminal E2E run record; rejects duplicate (requirement_id, e2e_run_id)."""
         if summary.status not in {"queued", "running"}:

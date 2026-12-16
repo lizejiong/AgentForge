@@ -6,6 +6,8 @@ import asyncio
 from pathlib import Path
 
 from agentforge.control.controller import WorkflowController
+from agentforge.e2e.models import E2eRunSummary
+from agentforge.e2e.runner import E2eRunner
 from agentforge.kernel.store import EventLog
 from agentforge.requirements._acceptance import RequirementAcceptanceMixin
 from agentforge.requirements._analysis import (
@@ -50,6 +52,8 @@ class RequirementController(
         self._controllers: dict[Path, WorkflowController] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._rescan_needed: set[str] = set()
+        self.e2e_runner = E2eRunner(self.store)
+        self._e2e_tasks: dict[tuple[str, str], asyncio.Task[E2eRunSummary]] = {}
 
     def _export_commit(self, *args, **kwargs):
         return export_commit(*args, **kwargs)

@@ -450,6 +450,7 @@ time.sleep(60)
             E2eRunConfig(
                 requirement_id="req_run_1",
                 e2e_run_id="e2e_outer_cancel",
+                purpose="diagnostic",
                 repo_id="web-app",
                 repo_path=repo_path,
                 worktree_path=worktree_path,
@@ -524,6 +525,7 @@ time.sleep(60)
                 E2eRunConfig(
                     requirement_id="req_run_1",
                     e2e_run_id="e2e_post_exc",
+                purpose="diagnostic",
                     repo_id="web-app",
                     repo_path=repo_path,
                     worktree_path=worktree_path,
@@ -696,6 +698,7 @@ sys.exit(2)
         E2eRunConfig(
             requirement_id="req_run_1",
             e2e_run_id="e2e_redact",
+                purpose="diagnostic",
             repo_id="web-app",
             repo_path=repo_path,
             worktree_path=worktree_path,
@@ -798,6 +801,7 @@ time.sleep(5)
             E2eRunConfig(
                 requirement_id="req_run_1",
                 e2e_run_id="e2e_wt_1",
+                purpose="diagnostic",
                 repo_id="web-app",
                 repo_path=repo_path,
                 worktree_path=worktree_path,
@@ -819,6 +823,7 @@ time.sleep(5)
             E2eRunConfig(
                 requirement_id="req_run_1",
                 e2e_run_id="e2e_wt_2",
+                purpose="diagnostic",
                 repo_id="web-app",
                 repo_path=repo_path,
                 worktree_path=worktree_path,

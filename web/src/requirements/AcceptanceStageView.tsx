@@ -22,6 +22,7 @@ import {
 import { RequirementReviewPanel, getRequirementReviewAvailability } from "../review/RequirementReviewPanel";
 import { formatDateTime, statusInfo, Tone } from "../run/model";
 import { CrossRepoIntegrationPanel } from "./CrossRepoIntegrationPanel";
+import { E2eAcceptancePanel } from "./E2eAcceptancePanel";
 
 type AcceptanceSubTab = "overview" | "details";
 
@@ -725,6 +726,7 @@ export function AcceptanceStageView({
       {subTab === "overview" && (
         <div className="form-stack">
           <CrossRepoIntegrationPanel snapshot={snapshot} onUpdate={onUpdateSnapshot} />
+          <E2eAcceptancePanel snapshot={snapshot} onUpdate={onUpdateSnapshot} />
 
           <section className="panel form-stack" aria-label="各仓库验收与交付">
             <div className="section-heading">

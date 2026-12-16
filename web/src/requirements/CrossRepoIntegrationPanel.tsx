@@ -318,7 +318,7 @@ export function CrossRepoIntegrationPanel({
   const [error, setError] = useState("");
   const pasteSeqRef = useRef(1);
 
-  if (!cross || !cross.required) return null;
+  if (!cross || (!cross.required && cross.feedbacks.length === 0)) return null;
 
   const meta = integrationStatusMeta[cross.status];
   const writableRepos = (plan?.repositories ?? [])
@@ -371,10 +371,13 @@ export function CrossRepoIntegrationPanel({
   };
 
   return (
-    <section className="panel form-stack" aria-label="跨仓联调验收">
+    <section
+      className="panel form-stack"
+      aria-label={cross.required ? "跨仓联调验收" : "故障诊断与定向修复"}
+    >
       <div className="section-heading">
         <div className="inline-actions" style={{ gap: 8 }}>
-          <h3>跨仓联调验收</h3>
+          <h3>{cross.required ? "跨仓联调验收" : "故障诊断与定向修复"}</h3>
           <span className={`badge ${meta.tone}`}>
             {cross.status === "passed" ? (
               <IconCheckCircle size={13} />
@@ -384,7 +387,7 @@ export function CrossRepoIntegrationPanel({
             <span>{meta.label}</span>
           </span>
         </div>
-        {cross.ready && (
+        {cross.required && cross.ready && (
           <div className="inline-actions" style={{ gap: 8 }}>
             {cross.status !== "passed" && (
               <button

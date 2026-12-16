@@ -19,6 +19,7 @@ def build_code_review_prompt(
         "请用简洁自然的中文撰写问题标题、描述与修复建议，输出结构化 Finding（`FND-001` 等），准确标注严重度（`Blocker`/`Critical`/`Major`/`Minor`）、文件与行号以及根因分类（`root_cause`）。\n"
         "严重度判定原则：\n"
         "- 仅针对明确违反需求规格、接口契约或会引发真实缺陷的问题提出阻断级问题（`Blocker`/`Critical`/`Major`）；若某缺陷确实导致必选验收标准不满足，请标为 `Major` 以便自动修复，不要标为 `Minor`。\n"
+        "- 若规格包含《E2E 测试资产维护清单》，需核查对应 `e2e/specs/*.spec.yaml` 是否已按清单新建或更新并覆盖全部必跑 `case_id`。\n"
         "- 不要针对超出需求契约范围的极端边缘字符或主观风格偏好吹毛求疵；若未发现实质问题，请返回空的 `findings` 列表。"
     )
     payload = f"规格上下文：\n{spec_summary[:4000]}\n\n待审查 Diff：\n{formatted_diff}"

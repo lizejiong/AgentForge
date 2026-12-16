@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agentforge.e2e.acceptance import is_report_execution_complete
 from agentforge.e2e.models import (
@@ -126,6 +126,20 @@ class E2eRunConfig(BaseModel):
     dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
     dev_server_ready_timeout_sec: float = Field(default=30.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_acceptance_requirements(self) -> E2eRunConfig:
+        if self.purpose == "acceptance":
+            if self.snapshot is None:
+                raise ValueError("Formal acceptance run requires a dispatched snapshot.")
+            if not self.required_case_ids:
+                raise ValueError("Formal acceptance run requires non-empty required_case_ids.")
+        if self.frontend_service_mode == "managed":
+            if self.dev_server_command is not None and not [
+                part for part in self.dev_server_command if part.strip()
+            ]:
+                raise ValueError("Managed frontend mode requires a non-empty dev_server_command.")
+        return self
 
     def resolved_frontend_service_mode(self) -> Literal["external", "managed"]:
         if self.frontend_service_mode is not None:
@@ -567,9 +581,24 @@ class E2eRunner:
                 started_at=started_at,
                 finished_at=None,
             )
-            saved_queued = self.store.create_e2e_run(queued)
-            run_created = True
-            seq = saved_queued.sequence
+            existing_queued: E2eRunSummary | None = None
+            try:
+                existing_summary, _ = self.store.get_e2e_run(
+                    config.requirement_id, config.e2e_run_id
+                )
+                if existing_summary.status == "queued":
+                    existing_queued = existing_summary
+            except KeyError:
+                existing_queued = None
+
+            if existing_queued is not None:
+                saved_queued = existing_queued
+                run_created = True
+                seq = saved_queued.sequence
+            else:
+                saved_queued = self.store.create_e2e_run(queued)
+                run_created = True
+                seq = saved_queued.sequence
 
             running = saved_queued.model_copy(update={"status": "running"})
             self.store.update_e2e_run_state(running)

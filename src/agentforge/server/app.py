@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -10,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agentforge.control.controller import WorkflowController
+from agentforge.e2e.runner import recover_stale_e2e_runs
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.store import RequirementStore
 from agentforge.server.managed_config import build_managed_config_router
@@ -34,9 +37,29 @@ def create_app(
         "http://testserver",
     }
 
-    app = FastAPI(title="AgentForge Local Console", version="0.1.0")
+
+    requirements = RequirementController(controller, requirement_store)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        await recover_stale_e2e_runs(requirements.store, requirements.store.root / "e2e_runs")
+        try:
+            yield
+        finally:
+            active_keys = list(requirements._e2e_tasks.keys())
+            for req_id, run_id in active_keys:
+                try:
+                    await asyncio.wait_for(
+                        requirements.cancel_e2e_run(req_id, run_id),
+                        timeout=6.0,
+                    )
+                except Exception:
+                    pass
+
+    app = FastAPI(title="AgentForge Local Console", version="0.1.0", lifespan=_lifespan)
     app.state.session_token = token
     app.state.controller = controller
+    app.state.requirements = requirements
 
     @app.middleware("http")
     async def csrf_and_origin_guard(request: Request, call_next):
@@ -55,7 +78,6 @@ def create_app(
                 )
         return await call_next(request)
 
-    requirements = RequirementController(controller, requirement_store)
     app.include_router(build_api_router(controller, requirements.for_run))
     app.include_router(build_requirement_router(requirements))
     app.include_router(build_review_router(requirements))

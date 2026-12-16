@@ -31,12 +31,12 @@ from agentforge.requirements.sources import IMAGE_MEDIA_TYPES
 
 class RequirementIntegrationMixin:
     def _require_multi_repo_ready(
-        self, snapshot: RequirementStatus
+        self, snapshot: RequirementStatus, *, allow_single_repo: bool = False
     ) -> tuple[dict[str, str], list[str], list[str]]:
         plan = snapshot.requirement.plan
         if plan is None or not snapshot.requirement.approved_at:
-            raise ValueError("当前需求尚未批准方案，无法执行跨仓联调操作。")
-        if len(plan.repositories) <= 1:
+            raise ValueError("当前需求尚未批准方案，无法执行联调反馈操作。")
+        if not allow_single_repo and len(plan.repositories) <= 1:
             raise ValueError("当前为单仓库需求，无需跨仓联调。")
         versions = {
             repo.repo_id: repo.verified_commit_sha
@@ -110,18 +110,23 @@ class RequirementIntegrationMixin:
         description: str,
         logs: str = "",
         images: Sequence[tuple[str, bytes]] = (),
+        *,
+        allow_single_repo: bool = False,
+        feedback_id: str | None = None,
     ) -> RequirementStatus:
         clean_desc = description.strip()
         if not clean_desc:
             raise ValueError("请填写联调发现的问题现象。")
         snapshot = self.status(requirement_id)
-        versions, writable, references = self._require_multi_repo_ready(snapshot)
+        versions, writable, references = self._require_multi_repo_ready(
+            snapshot, allow_single_repo=allow_single_repo
+        )
         record = snapshot.requirement
         plan = record.plan
         assert plan is not None
 
         attachments = self._store_feedback_attachments(images)
-        feedback_id = new_id("ifb")
+        feedback_id = (feedback_id or "").strip() or new_id("ifb")
         event_log = self._event_log(requirement_id)
         event_log.append(
             "requirement.integration_triage_started",
