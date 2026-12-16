@@ -548,7 +548,7 @@ def test_b10_b11_atomic_waiver_uniqueness_and_ingest_rollback(tmp_path: Path, mo
         store.save_e2e_waiver(dup_waiver)
 
     # B11: Simulated failure inside E2eRunDetail creation rolls back summary + sequence
-    from agentforge.requirements import store as store_mod
+    from agentforge.requirements import _e2e_store as store_mod
 
     orig_detail = store_mod.E2eRunDetail
 
