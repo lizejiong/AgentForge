@@ -1,0 +1,401 @@
+"""Local E2E test runner with 8-state lifecycle, worktree isolation, and dev server management."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from agentforge.e2e._runner_env import (
+    E2eRunConfig,
+    E2eRunLease,
+    _ActiveProcess,
+    _build_child_env,
+    _build_dev_server_env,
+    _collect_secret_values,
+    _ManagedDevServer,
+    _prepare_node_modules,
+    _resolve_af_e2e_cmd,
+    redact_secrets,
+)
+from agentforge.e2e._runner_helpers import (
+    _build_summary_from_report,
+    _remove_pid_file,
+    _validate_report_identity,
+    _write_pid_file,
+    cleanup_e2e_artifacts,
+    recover_stale_e2e_runs,
+)
+from agentforge.e2e.models import (
+    E2eAcceptanceManifestV1,
+    E2eCounts,
+    E2eReportSummaryV1,
+    E2eRunSummary,
+)
+from agentforge.kernel.lock import (
+    TerminationResult,
+    is_pgid_alive,
+    terminate_pgid_and_verify,
+)
+from agentforge.requirements.store import RequirementStore
+
+__all__ = [
+    "E2eRunConfig",
+    "E2eRunLease",
+    "E2eRunner",
+    "_ManagedDevServer",
+    "_build_child_env",
+    "_build_dev_server_env",
+    "_validate_report_identity",
+    "cleanup_e2e_artifacts",
+    "recover_stale_e2e_runs",
+    "redact_secrets",
+]
+
+async def _terminate_and_reap(
+    proc: asyncio.subprocess.Process | None,
+    pgid: int | None,
+    worktree_path: Path,
+) -> TerminationResult | None:
+    term_res: TerminationResult | None = None
+    if pgid is not None and (proc is None or proc.returncode is None or is_pgid_alive(pgid)):
+        term_res = await terminate_pgid_and_verify(pgid, worktree_path)
+    if proc is not None and proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except (TimeoutError, ProcessLookupError):
+            pass
+    return term_res
+
+
+
+class E2eRunner:
+    """Drives local `af-e2e run` subprocesses under process-group isolation and SQLite state tracking."""
+
+    def __init__(self, store: RequirementStore) -> None:
+        self.store = store
+        self._active: dict[tuple[str, str], _ActiveProcess] = {}
+
+    async def execute(self, config: E2eRunConfig) -> E2eRunSummary:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+        wt_hash = hashlib.sha256(str(config.worktree_path.resolve()).encode("utf-8")).hexdigest()[:16]
+        worktree_lease = E2eRunLease(self.store.root / "e2e_locks" / f"wt_{wt_hash}.lock")
+        run_lease = E2eRunLease(config.output_dir / "runner.lock")
+
+        worktree_lease.acquire()
+        try:
+            run_lease.acquire()
+        except Exception:
+            worktree_lease.release()
+            raise
+
+        started_at = datetime.now(timezone.utc)
+        secrets = _collect_secret_values({**config.env_overrides, **config.dev_server_env})
+        cache_dir = config.cache_dir or (config.output_dir / "cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        def cleanup_nm() -> None:
+            return None
+
+        pid_payload: dict[str, Any] = {
+            "requirement_id": config.requirement_id,
+            "e2e_run_id": config.e2e_run_id,
+            "worktree_path": str(config.worktree_path),
+            "dev_server_managed": False,
+        }
+
+        def _on_dev_server_started(dev_pid: int, dev_pgid: int) -> None:
+            pid_payload["dev_server_managed"] = True
+            pid_payload["dev_server_pid"] = dev_pid
+            pid_payload["dev_server_pgid"] = dev_pgid
+            _write_pid_file(config.output_dir, pid_payload)
+
+        dev_server = _ManagedDevServer(config, secrets=secrets, on_started=_on_dev_server_started)
+        key = (config.requirement_id, config.e2e_run_id)
+        proc: asyncio.subprocess.Process | None = None
+        pgid: int | None = None
+        term_res: TerminationResult | None = None
+        run_created = False
+        running: E2eRunSummary | None = None
+
+        try:
+            queued = E2eRunSummary(
+                e2e_run_id=config.e2e_run_id,
+                sequence=1,
+                requirement_id=config.requirement_id,
+                repo_id=config.repo_id,
+                purpose=config.purpose,
+                origin="local_run",
+                scope=config.scope,
+                base_url=config.base_url,
+                status="queued",
+                counts=E2eCounts(),
+                snapshot=config.snapshot,
+                environment_confirmed=config.environment_confirmed,
+                execution_complete=False,
+                parent_run_id=config.parent_run_id,
+                report_dir=str(config.output_dir),
+                started_at=started_at,
+                finished_at=None,
+            )
+            existing_queued: E2eRunSummary | None = None
+            try:
+                existing_summary, _ = self.store.get_e2e_run(
+                    config.requirement_id, config.e2e_run_id
+                )
+                if existing_summary.status == "queued":
+                    existing_queued = existing_summary
+            except KeyError:
+                existing_queued = None
+
+            if existing_queued is not None:
+                saved_queued = existing_queued
+                run_created = True
+                seq = saved_queued.sequence
+            else:
+                saved_queued = self.store.create_e2e_run(queued)
+                run_created = True
+                seq = saved_queued.sequence
+
+            running = saved_queued.model_copy(update={"status": "running"})
+            self.store.update_e2e_run_state(running)
+
+            cleanup_nm = _prepare_node_modules(config.repo_path, config.worktree_path)
+            await dev_server.ensure_ready()
+
+            manifest_path: Path | None = None
+            if config.snapshot is not None and config.required_case_ids:
+                manifest = E2eAcceptanceManifestV1(
+                    requirement_id=config.requirement_id,
+                    repo_id=config.repo_id,
+                    snapshot=config.snapshot,
+                    required_case_ids=config.required_case_ids,
+                )
+                manifest_path = config.output_dir / "manifest.json"
+                manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+            cmd = [
+                *_resolve_af_e2e_cmd(config.worktree_path),
+                "--requirement",
+                config.requirement_id,
+                "--scope",
+                config.scope,
+                "--output-dir",
+                str(config.output_dir),
+                "--cache-dir",
+                str(cache_dir),
+            ]
+            if manifest_path is not None:
+                cmd.extend(["--manifest", str(manifest_path)])
+            nodes_module = config.nodes_module
+            if not nodes_module:
+                default_nodes = config.worktree_path / "e2e" / "nodes" / "index.mjs"
+                if default_nodes.is_file():
+                    nodes_module = str(default_nodes)
+            if nodes_module:
+                cmd.extend(["--nodes-module", nodes_module])
+            for cid in config.case_ids:
+                cmd.extend(["--case-id", cid])
+            for tag in config.tags:
+                cmd.extend(["--tag", tag])
+            if config.grep:
+                cmd.extend(["--grep", config.grep])
+
+            env = _build_child_env(config, cache_dir)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(config.worktree_path),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            pgid = os.getpgid(proc.pid)
+            active = _ActiveProcess(
+                requirement_id=config.requirement_id,
+                e2e_run_id=config.e2e_run_id,
+                pgid=pgid,
+                worktree_path=config.worktree_path,
+            )
+            self._active[key] = active
+            pid_payload["pid"] = proc.pid
+            pid_payload["pgid"] = pgid
+            _write_pid_file(config.output_dir, pid_payload)
+
+            comm_task = asyncio.create_task(proc.communicate())
+            cancel_task = asyncio.create_task(active.cancel_event.wait())
+            done, _ = await asyncio.wait(
+                {comm_task, cancel_task},
+                timeout=config.timeout_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if active.canceled:
+                if not comm_task.done():
+                    comm_task.cancel()
+                    try:
+                        await comm_task
+                    except (asyncio.CancelledError, ProcessLookupError):
+                        pass
+                cancel_task.cancel()
+                term_res = await _terminate_and_reap(proc, pgid, config.worktree_path)
+                finished_at = max(datetime.now(timezone.utc), started_at)
+                canceled_summary = running.model_copy(
+                    update={
+                        "status": "canceled",
+                        "execution_complete": False,
+                        "finished_at": finished_at,
+                        "duration_ms": max(0, int((finished_at - started_at).total_seconds() * 1000)),
+                    }
+                )
+                return self.store.update_e2e_run_state(canceled_summary)
+
+            if comm_task not in done:
+                cancel_task.cancel()
+                comm_task.cancel()
+                try:
+                    await comm_task
+                except (asyncio.CancelledError, ProcessLookupError):
+                    pass
+                term_res = await _terminate_and_reap(proc, pgid, config.worktree_path)
+                finished_at = max(datetime.now(timezone.utc), started_at)
+                timed_out_summary = running.model_copy(
+                    update={
+                        "status": "timed_out",
+                        "execution_complete": False,
+                        "error_message": f"E2E runner timed out after {config.timeout_sec}s.",
+                        "finished_at": finished_at,
+                        "duration_ms": max(0, int((finished_at - started_at).total_seconds() * 1000)),
+                    }
+                )
+                return self.store.update_e2e_run_state(timed_out_summary)
+
+            cancel_task.cancel()
+            _, stderr_bytes = comm_task.result()
+            stderr_text = redact_secrets(
+                stderr_bytes.decode("utf-8", errors="replace").strip(), secrets
+            )
+
+            summary_path = config.output_dir / "summary.json"
+            if proc.returncode not in (0, 1):
+                finished_at = max(datetime.now(timezone.utc), started_at)
+                err_summary = running.model_copy(
+                    update={
+                        "status": "error",
+                        "execution_complete": False,
+                        "error_message": (
+                            stderr_text[:500]
+                            if stderr_text
+                            else f"Runner exited with unexpected code {proc.returncode}"
+                        ),
+                        "finished_at": finished_at,
+                        "duration_ms": max(0, int((finished_at - started_at).total_seconds() * 1000)),
+                    }
+                )
+                return self.store.update_e2e_run_state(err_summary)
+
+            if summary_path.is_file():
+                report = E2eReportSummaryV1.model_validate_json(
+                    summary_path.read_text(encoding="utf-8")
+                )
+                identity_err = _validate_report_identity(config, report, proc.returncode)
+                if identity_err is not None:
+                    finished_at = max(datetime.now(timezone.utc), started_at)
+                    mismatch_summary = running.model_copy(
+                        update={
+                            "status": "error",
+                            "execution_complete": False,
+                            "error_message": redact_secrets(identity_err, secrets)[:500],
+                            "finished_at": finished_at,
+                            "duration_ms": max(0, int((finished_at - started_at).total_seconds() * 1000)),
+                        }
+                    )
+                    return self.store.update_e2e_run_state(mismatch_summary)
+
+                final_summary, detail = _build_summary_from_report(
+                    config, sequence=seq, report=report
+                )
+                return self.store.update_e2e_run_state(final_summary, detail=detail)
+
+            finished_at = max(datetime.now(timezone.utc), started_at)
+            err_summary = running.model_copy(
+                update={
+                    "status": "error",
+                    "execution_complete": False,
+                    "error_message": (
+                        stderr_text[:500]
+                        if stderr_text
+                        else f"Runner exited with code {proc.returncode} without summary.json"
+                    ),
+                    "finished_at": finished_at,
+                    "duration_ms": max(0, int((finished_at - started_at).total_seconds() * 1000)),
+                }
+            )
+            return self.store.update_e2e_run_state(err_summary)
+        except asyncio.CancelledError:
+            term_res = await asyncio.shield(_terminate_and_reap(proc, pgid, config.worktree_path))
+            if run_created and running is not None:
+                finished_at = max(datetime.now(timezone.utc), started_at)
+                try:
+                    self.store.update_e2e_run_state(
+                        running.model_copy(
+                            update={
+                                "status": "canceled",
+                                "execution_complete": False,
+                                "error_message": "Runner task was canceled.",
+                                "finished_at": finished_at,
+                            }
+                        )
+                    )
+                except (KeyError, ValueError):
+                    pass
+            raise
+        except Exception as exc:
+            term_res = await _terminate_and_reap(proc, pgid, config.worktree_path)
+            if run_created and running is not None:
+                finished_at = max(datetime.now(timezone.utc), started_at)
+                try:
+                    self.store.update_e2e_run_state(
+                        running.model_copy(
+                            update={
+                                "status": "error",
+                                "execution_complete": False,
+                                "error_message": redact_secrets(str(exc), secrets)[:500],
+                                "finished_at": finished_at,
+                            }
+                        )
+                    )
+                except (KeyError, ValueError):
+                    pass
+            raise
+        finally:
+            self._active.pop(key, None)
+            dev_reaped, dev_term_res = await asyncio.shield(dev_server.stop())
+            cleanup_nm()
+            # Only delete PID file after confirming both runner & managed dev server are reaped and clean.
+            proc_reaped = proc is None or proc.returncode is not None
+            pgid_clean = term_res is None or term_res.fully_clean
+            dev_pgid_clean = dev_term_res is None or dev_term_res.fully_clean
+            if proc_reaped and pgid_clean and dev_reaped and dev_pgid_clean:
+                _remove_pid_file(config.output_dir)
+            run_lease.release()
+            worktree_lease.release()
+            if run_created:
+                try:
+                    cleanup_e2e_artifacts(self.store, config.requirement_id)
+                except Exception:
+                    pass
+
+    async def cancel(self, requirement_id: str, e2e_run_id: str) -> bool:
+        """Request cooperative/process-group cancellation for an active run."""
+        active = self._active.get((requirement_id, e2e_run_id))
+        if active is None:
+            return False
+        active.canceled = True
+        active.cancel_event.set()
+        await terminate_pgid_and_verify(active.pgid, active.worktree_path)
+        return True
+

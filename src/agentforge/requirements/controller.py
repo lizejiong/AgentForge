@@ -6,6 +6,8 @@ import asyncio
 from pathlib import Path
 
 from agentforge.control.controller import WorkflowController
+from agentforge.e2e.models import E2eRunSummary
+from agentforge.e2e.runner import E2eRunner
 from agentforge.kernel.store import EventLog
 from agentforge.requirements._acceptance import RequirementAcceptanceMixin
 from agentforge.requirements._analysis import (
@@ -16,6 +18,7 @@ from agentforge.requirements._analysis import (
 )
 from agentforge.requirements._catalog import RequirementCatalogMixin
 from agentforge.requirements._dispatch import RequirementDispatchMixin
+from agentforge.requirements._e2e import RequirementE2eMixin
 from agentforge.requirements._integration import RequirementIntegrationMixin
 from agentforge.requirements._repo_delivery import RequirementRepoDeliveryMixin
 from agentforge.requirements._spec_lifecycle import RequirementSpecLifecycleMixin
@@ -41,6 +44,7 @@ class RequirementController(
     RequirementRepoDeliveryMixin,
     RequirementAcceptanceMixin,
     RequirementIntegrationMixin,
+    RequirementE2eMixin,
 ):
     def __init__(self, workflow: WorkflowController, store: RequirementStore | None = None) -> None:
         self.workflow = workflow
@@ -48,6 +52,8 @@ class RequirementController(
         self._controllers: dict[Path, WorkflowController] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._rescan_needed: set[str] = set()
+        self.e2e_runner = E2eRunner(self.store)
+        self._e2e_tasks: dict[tuple[str, str], asyncio.Task[E2eRunSummary]] = {}
 
     def _export_commit(self, *args, **kwargs):
         return export_commit(*args, **kwargs)

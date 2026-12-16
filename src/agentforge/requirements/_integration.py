@@ -5,13 +5,15 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from collections.abc import Sequence
-from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from agentforge.adapters.base import ExitReason, TaskDelegation
 from agentforge.adapters.runner import InvocationRunner
 from agentforge.config.loader import build_role_resolver
 from agentforge.contracts.base import to_strict_json_schema
+from agentforge.e2e.models import E2eAcceptanceSnapshot
+from agentforge.e2e.snapshot import snapshots_match
 from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLockBusyError, inspect_run_lock
 from agentforge.kernel.redactor import redact_text
@@ -26,17 +28,17 @@ from agentforge.requirements.models import (
     RequirementStatus,
 )
 from agentforge.requirements.prd import render_enterprise_prd
-from agentforge.requirements.sources import IMAGE_MEDIA_TYPES
+from agentforge.requirements.sources import store_feedback_attachments
 
 
 class RequirementIntegrationMixin:
     def _require_multi_repo_ready(
-        self, snapshot: RequirementStatus
+        self, snapshot: RequirementStatus, *, allow_single_repo: bool = False
     ) -> tuple[dict[str, str], list[str], list[str]]:
         plan = snapshot.requirement.plan
         if plan is None or not snapshot.requirement.approved_at:
-            raise ValueError("当前需求尚未批准方案，无法执行跨仓联调操作。")
-        if len(plan.repositories) <= 1:
+            raise ValueError("当前需求尚未批准方案，无法执行联调反馈操作。")
+        if not allow_single_repo and len(plan.repositories) <= 1:
             raise ValueError("当前为单仓库需求，无需跨仓联调。")
         versions = {
             repo.repo_id: repo.verified_commit_sha
@@ -62,7 +64,7 @@ class RequirementIntegrationMixin:
         def _apply(row: RequirementRecord) -> None:
             row.integration_review.approval = approval
             for fb in row.integration_review.feedbacks:
-                if fb.status in ("triaged", "dispatched"):
+                if fb.source != "e2e" and fb.status in ("triaged", "dispatched"):
                     fb.status = "resolved"
 
         self.store.update(requirement_id, _apply)
@@ -110,18 +112,29 @@ class RequirementIntegrationMixin:
         description: str,
         logs: str = "",
         images: Sequence[tuple[str, bytes]] = (),
+        *,
+        allow_single_repo: bool = False,
+        feedback_id: str | None = None,
+        source: Literal["manual", "integration", "e2e"] = "integration",
+        e2e_run_id: str | None = None,
+        e2e_snapshot: E2eAcceptanceSnapshot | None = None,
     ) -> RequirementStatus:
         clean_desc = description.strip()
         if not clean_desc:
             raise ValueError("请填写联调发现的问题现象。")
         snapshot = self.status(requirement_id)
-        versions, writable, references = self._require_multi_repo_ready(snapshot)
+        versions, writable, references = self._require_multi_repo_ready(
+            snapshot, allow_single_repo=allow_single_repo
+        )
         record = snapshot.requirement
         plan = record.plan
         assert plan is not None
 
-        attachments = self._store_feedback_attachments(images)
-        feedback_id = new_id("ifb")
+        attachments = [
+            EvidenceAttachment.model_validate(item)
+            for item in store_feedback_attachments(self.store.root, list(images))
+        ]
+        feedback_id = (feedback_id or "").strip() or new_id("ifb")
         event_log = self._event_log(requirement_id)
         event_log.append(
             "requirement.integration_triage_started",
@@ -152,6 +165,9 @@ class RequirementIntegrationMixin:
 
         fb_record = IntegrationFeedbackRecord(
             feedback_id=feedback_id,
+            source=source,
+            e2e_run_id=e2e_run_id,
+            e2e_snapshot=e2e_snapshot,
             versions=versions,
             description=clean_desc,
             logs=redact_text(logs.strip())[:16000] if logs.strip() else "",
@@ -164,7 +180,8 @@ class RequirementIntegrationMixin:
         )
 
         def _save(row: RequirementRecord) -> None:
-            row.integration_review.approval = None
+            if source != "e2e":
+                row.integration_review.approval = None
             row.integration_review.feedbacks.insert(0, fb_record)
 
         self.store.update(requirement_id, _save)
@@ -185,36 +202,6 @@ class RequirementIntegrationMixin:
             },
         )
         return self.status(requirement_id)
-
-    def _store_feedback_attachments(
-        self, images: Sequence[tuple[str, bytes]]
-    ) -> list[EvidenceAttachment]:
-        attachments: list[EvidenceAttachment] = []
-        if not images:
-            return attachments
-        raw_dir = self.store.root / "sources"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        for idx, (filename, data) in enumerate(images, start=1):
-            if not data:
-                continue
-            ext = Path(filename or "screenshot.png").suffix.lower()
-            if ext not in IMAGE_MEDIA_TYPES:
-                raise ValueError(
-                    f"不支持的截图格式：{ext or filename}（仅支持 PNG/JPG/WebP 截图）"
-                )
-            digest = sha256(data).hexdigest()
-            target = raw_dir / digest
-            if not target.is_file():
-                target.write_bytes(data)
-            attachments.append(
-                EvidenceAttachment(
-                    attachment_id=new_id("att"),
-                    name=filename or f"integration-{idx}{ext}",
-                    media_type=IMAGE_MEDIA_TYPES[ext],
-                    sha256=digest,
-                )
-            )
-        return attachments
 
     async def _run_integration_triage(
         self,
@@ -368,6 +355,29 @@ class RequirementIntegrationMixin:
         )
         if feedback is None:
             raise KeyError(f"Integration feedback not found: {feedback_id}")
+        if feedback.source == "e2e":
+            status_snap = self.status(requirement_id)
+            fb_snap = feedback.e2e_snapshot
+            if fb_snap is None and feedback.e2e_run_id:
+                try:
+                    run_sum, _ = self.store.get_e2e_run(requirement_id, feedback.e2e_run_id)
+                    fb_snap = run_sum.snapshot
+                except KeyError:
+                    fb_snap = None
+            current_snap = status_snap.e2e_acceptance.current_snapshot
+            if fb_snap is not None:
+                if (
+                    not status_snap.e2e_acceptance.ready
+                    or current_snap is None
+                    or not snapshots_match(fb_snap, current_snap)
+                ):
+                    raise ValueError(
+                        "该 E2E 失败反馈对应历史快照版本，与当前受验快照不一致，禁止派发修复。"
+                    )
+            elif feedback.versions and feedback.versions != status_snap.cross_repo_integration.expected_versions:
+                raise ValueError(
+                    "该 E2E 失败反馈对应历史代码版本，与当前受验版本不一致，禁止派发修复。"
+                )
 
         writable_set = {r.repo_id for r in record.plan.repositories if r.role == "write"}
         plan_by_repo = {
@@ -393,6 +403,7 @@ class RequirementIntegrationMixin:
 
         repositories = self._frozen_repositories(record)
         custom_map = custom_instructions or {}
+        prepared_targets = []
         for repo_id in targets:
             run_id = record.run_ids.get(repo_id)
             if not run_id:
@@ -412,7 +423,15 @@ class RequirementIntegrationMixin:
                 raise ValueError(f"仓库 {repo_id} 的集成工作目录不存在，无法自动修复。")
             if not engine.git.is_clean(integ_dir):
                 raise ValueError(f"仓库 {repo_id} 的集成工作目录存在未提交修改，请先清理后再派发修复。")
+            prepared_targets.append((repo_id, run_id, ctrl, run, engine))
 
+        # Invalidate the current E2E acceptance snapshot before the first repository state mutation.
+        def _bump_e2e_revision(row: RequirementRecord) -> None:
+            row.e2e_snapshot_revision += 1
+
+        self.store.update(requirement_id, _bump_e2e_revision)
+
+        for repo_id, run_id, ctrl, run, engine in prepared_targets:
             saved_images = ctrl._save_feedback_images(run, image_payloads)
             fp = plan_by_repo.get(repo_id)
             repo_instruction = (
@@ -457,7 +476,8 @@ class RequirementIntegrationMixin:
                 ctrl.launch_background(run_id, extra_state=extra, proceed_from_hitl=True)
 
         def _mark_dispatched(row: RequirementRecord) -> None:
-            row.integration_review.approval = None
+            if feedback.source != "e2e":
+                row.integration_review.approval = None
             for fb in row.integration_review.feedbacks:
                 if fb.feedback_id == feedback_id:
                     fb.status = "dispatched"

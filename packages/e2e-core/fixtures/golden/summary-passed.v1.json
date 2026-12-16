@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.0",
+  "e2e_run_id": "e2e-20261216-001",
+  "requirement_id": "REQ-042",
+  "repo_id": "web-app",
+  "scope": "req",
+  "base_url": "http://localhost:3000",
+  "auth_mode": "password",
+  "browser_launched": true,
+  "snapshot": {
+    "versions": {
+      "web-app": "a3fc1bd09f2a11c8"
+    },
+    "plan_hash": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "revision": 1
+  },
+  "started_at": "2026-12-16T06:00:00.000Z",
+  "finished_at": "2026-12-16T06:00:08.500Z",
+  "duration_ms": 8500,
+  "counts": {
+    "total": 2,
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0,
+    "error": 0
+  },
+  "cases": [
+    {
+      "case_id": "ORDER-REFUND-UI",
+      "slug": "ORDER-REFUND-UI",
+      "name": "Order refund full flow with API seed and deterministic backend assert",
+      "ac_ids": [
+        "AC-REFUND-001"
+      ],
+      "tags": [
+        "@P0",
+        "@refund"
+      ],
+      "kind": "web_ui",
+      "sensitive": false,
+      "status": "passed",
+      "duration_ms": 8100,
+      "trace_id": "af-e2e-20261216-001-ORDER-REFUND-UI-a1-1a2b3c",
+      "error_summary": "",
+      "failed_requests": [],
+      "console_errors": [],
+      "video_status": "playable",
+      "video_path": "cases/ORDER-REFUND-UI/recording.webm",
+      "screenshot_path": null,
+      "attempts": [
+        {
+          "attempt": 1,
+          "status": "passed",
+          "duration_ms": 8100,
+          "trace_id": "af-e2e-20261216-001-ORDER-REFUND-UI-a1-1a2b3c",
+          "error_summary": "",
+          "video_status": "playable",
+          "video_path": "cases/ORDER-REFUND-UI/recording.webm",
+          "screenshot_path": null
+        }
+      ]
+    },
+    {
+      "case_id": "ORDER-API-ONLY",
+      "slug": "ORDER-API-ONLY",
+      "name": "Pure API order creation and status check",
+      "ac_ids": [
+        "AC-ORDER-API-001"
+      ],
+      "tags": [
+        "@api"
+      ],
+      "kind": "api_flow",
+      "sensitive": false,
+      "status": "passed",
+      "duration_ms": 400,
+      "trace_id": "af-e2e-20261216-001-ORDER-API-ONLY-a1-4d5e6f",
+      "error_summary": "",
+      "failed_requests": [],
+      "console_errors": [],
+      "video_status": "not_recorded",
+      "video_path": null,
+      "screenshot_path": null,
+      "attempts": [
+        {
+          "attempt": 1,
+          "status": "passed",
+          "duration_ms": 400,
+          "trace_id": "af-e2e-20261216-001-ORDER-API-ONLY-a1-4d5e6f",
+          "error_summary": "",
+          "video_status": "not_recorded",
+          "video_path": null,
+          "screenshot_path": null
+        }
+      ]
+    }
+  ],
+  "execution_status": "completed",
+  "planned_case_count": 2
+}

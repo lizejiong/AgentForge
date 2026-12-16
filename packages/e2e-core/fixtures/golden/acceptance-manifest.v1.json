@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "requirement_id": "REQ-042",
+  "repo_id": "web-app",
+  "snapshot": {
+    "versions": {
+      "web-app": "a3fc1bd09f2a11c8",
+      "order-service": "9c4e12fa8b017d33"
+    },
+    "plan_hash": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "revision": 1
+  },
+  "required_case_ids": [
+    "ORDER-REFUND-UI",
+    "ORDER-API-ONLY"
+  ]
+}

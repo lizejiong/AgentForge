@@ -11,6 +11,7 @@ import typer
 import uvicorn
 import yaml
 
+from agentforge.cli.e2e import app as e2e_app
 from agentforge.cli.interactive import prompt_clarification_questions, prompt_hitl_decision
 from agentforge.cli.requirements import app as requirement_app
 from agentforge.cli.views import (
@@ -32,6 +33,7 @@ from agentforge.server.app import create_app
 
 app = typer.Typer(name="agentforge", help="AgentForge：协议驱动的 AI 原生软件工程平台（外部 Coding Agent + 确定性工程内核）。")
 app.add_typer(requirement_app, name="requirement")
+app.add_typer(e2e_app, name="e2e")
 
 
 def _controller(repo: Path | None = None) -> WorkflowController:

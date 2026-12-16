@@ -38,7 +38,7 @@ af = "agentforge.cli.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentforge"]
-artifacts = ["src/agentforge/ui_dist/**"]
+artifacts = ["src/agentforge/ui_dist/**", "src/agentforge/e2e/templates/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

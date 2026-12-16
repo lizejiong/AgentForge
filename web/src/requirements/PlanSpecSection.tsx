@@ -18,6 +18,7 @@ import {
   extractPastedImages,
 } from "../components/ImageAttachmentBar";
 import { MarkdownContent } from "../components/MarkdownContent";
+import { E2ePlanEditor, validateE2ePlan } from "./E2ePlanEditor";
 
 interface Props {
   record: RequirementRecord;
@@ -181,6 +182,21 @@ function renderPrdPreview(record: RequirementRecord, plan: DeliveryPlan): string
     lines.push("", "## 7. 参考截图", "");
     for (const img of images) {
       lines.push(`- \`${img.source_id}\` · ${img.name}`);
+    }
+  }
+
+  if (plan.e2e_test_plan?.enabled) {
+    lines.push("", "## 8. E2E 端到端验收计划", "");
+    if (plan.e2e_test_plan.target_repo_id) {
+      lines.push(`- **目标仓库**：\`${plan.e2e_test_plan.target_repo_id}\``);
+    }
+    if (plan.e2e_test_plan.cases.length > 0) {
+      lines.push("", "| 用例 ID | 必跑 | 动作 | 类型 | 目标路径 | 摘要 |", "| --- | --- | --- | --- | --- | --- |");
+      for (const c of plan.e2e_test_plan.cases) {
+        lines.push(
+          `| \`${c.case_id}\` | ${c.required ? "必跑" : "可选"} | ${c.action} | ${c.kind} | \`${c.target_path}\` | ${escapeCell(c.summary)} |`,
+        );
+      }
     }
   }
 
@@ -428,6 +444,7 @@ export function PlanSpecSection({
   }
 
   const hasAutoAcceptable = unresolvedClarifications.some(({ item }) => item.recommended?.trim());
+  const e2ePlanError = validateE2ePlan(plan);
 
   return (
     <div className="spec-pane">
@@ -502,14 +519,16 @@ export function PlanSpecSection({
               <button
                 type="button"
                 className={hasTd ? "primary" : "secondary"}
-                disabled={Boolean(pending) || unresolvedClarifications.length > 0}
+                disabled={Boolean(pending) || unresolvedClarifications.length > 0 || Boolean(e2ePlanError)}
                 onClick={onApprove}
                 title={
                   unresolvedClarifications.length > 0
                     ? "请先确认所有待澄清项再批准"
-                    : hasTd
-                      ? "冻结 PRD 与 TD，并准备派发各仓全自动执行"
-                      : "跳过 TD，直接冻结 PRD 并派发执行"
+                    : e2ePlanError
+                      ? e2ePlanError
+                      : hasTd
+                        ? "冻结 PRD 与 TD，并准备派发各仓全自动执行"
+                        : "跳过 TD，直接冻结 PRD 并派发执行"
                 }
               >
                 {pending === "正在审批…"
@@ -610,6 +629,9 @@ export function PlanSpecSection({
           </form>
         )}
       </section>
+
+      {/* 1B. E2E Acceptance Plan Gate Toggle & Editor */}
+      <E2ePlanEditor requirementId={record.requirement_id} plan={plan} editable={editable} onChangePlan={onChangePlan} />
 
       {/* 2. Unified Enterprise Standard PRD Document */}
       <section className="panel prd-document-panel" aria-label="企业标准多仓 PRD">

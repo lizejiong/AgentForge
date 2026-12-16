@@ -23,3 +23,5 @@ web/.vite/
 .DS_Store
 .vscode/
 .idea/
+packages/e2e-core/node_modules/
+packages/e2e-core/dist/

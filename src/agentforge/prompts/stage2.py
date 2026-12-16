@@ -59,6 +59,7 @@ def build_plan_dag_prompt(
         "- 预计修改文件（`expected_files`）存在交集的任务，必须通过 `depends_on` 声明串行依赖，严禁同波次并行修改同一文件。\n"
         "- 任务依赖图必须为有向无环图（DAG），不能存在循环依赖。\n"
         "- 为每个任务声明清晰的目标与行为验收点（`acceptance_criteria`）；任务自检由引擎统一使用仓库配置的测试入口执行，请将 `self_check_cmd` 留空。\n"
+        "- 若规格包含《E2E 测试资产维护清单》，必须将对应 `e2e/specs/*.spec.yaml` 及 `e2e/nodes/index.mjs` 的自动新建或更新纳入任务计划。\n"
         f"- {ac_instr}"
         f"{existing_note}"
     )
@@ -79,7 +80,8 @@ def build_task_coding_prompt(
         "红线约束：\n"
         "- 仅改动与本任务相关的文件，禁止修改 `.agentforge/runs/*/spec/*` 及无关模块。\n"
         "- 严禁遗留 `TODO:`、`FIXME:`、`NotImplementedError`、`todo!()` 等占位符或空实现。\n"
-        "- 严禁在代码中硬编码任何密钥或 Token。"
+        "- 严禁在代码中硬编码任何密钥或 Token。\n"
+        "- 若任务涉及《E2E 测试资产维护清单》，请自动维护 `e2e/specs/*.spec.yaml` 与 `e2e/nodes/index.mjs`（变更节点后保持 `e2e/midscene-node-spec.md` 同步），禁止硬编码测试环境地址或凭证。"
     )
     fb = (
         f"\n\n上一次任务自检未通过，真实日志如下：\n{error_feedback[:4000]}\n请定位根因并彻底修复。"

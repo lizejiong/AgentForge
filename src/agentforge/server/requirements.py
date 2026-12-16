@@ -17,6 +17,7 @@ from agentforge.requirements.models import (
     IntegrationEvidence,
     RequirementRequest,
 )
+from agentforge.server._e2e_routes import register_e2e_routes
 from agentforge.server.sse import stream_run_events
 
 
@@ -52,6 +53,7 @@ class DispatchIntegrationFixRequest(BaseModel):
     repo_ids: list[str] | None = None
     custom_instructions: dict[str, str] | None = None
     sync: bool = False
+
 
 
 @contextmanager
@@ -391,5 +393,7 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
                 base_branch=req_body.base_branch,
                 draft=req_body.draft,
             )
+
+    register_e2e_routes(router, controller, _errors)
 
     return router

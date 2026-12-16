@@ -27,6 +27,11 @@ class RequirementRepoDeliveryMixin:
         res = await ctrl.reverify_run(record.run_ids[repo_id], background=background)
         if not res.ok:
             raise ValueError(res.message)
+
+        def _bump_e2e_revision(row: RequirementRecord) -> None:
+            row.e2e_snapshot_revision += 1
+
+        self.store.update(requirement_id, _bump_e2e_revision)
         return self.status(requirement_id)
 
     def _ready_delivery_target(

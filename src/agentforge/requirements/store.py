@@ -1,4 +1,6 @@
-"""Local SQLite storage for requirement records and business projects."""
+"""Local SQLite storage for requirement records, business projects, and E2E acceptance evidence."""
+
+from __future__ import annotations
 
 import os
 import sqlite3
@@ -6,10 +8,11 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from agentforge.requirements._e2e_store import RequirementE2eStoreMixin
 from agentforge.requirements.models import BusinessProject, RequirementRecord
 
 
-class RequirementStore:
+class RequirementStore(RequirementE2eStoreMixin):
     def __init__(self, root: Path | None = None) -> None:
         self.root = (
             (root or Path(os.environ.get("AGENTFORGE_HUB", Path.home() / ".agentforge" / "hub")))
@@ -19,15 +22,55 @@ class RequirementStore:
         self.db_path = self.root / "requirements.db"
         self.root.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
-            conn.executescript("""
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            """)
+            conn.execute("PRAGMA journal_mode=WAL")
+        with self.connect(write=True) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS e2e_runs (
+                    requirement_id TEXT NOT NULL,
+                    e2e_run_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    detail_json TEXT,
+                    PRIMARY KEY (requirement_id, e2e_run_id),
+                    UNIQUE(requirement_id, sequence)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq ON e2e_runs (requirement_id, sequence)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS e2e_waivers (
+                    waiver_id TEXT PRIMARY KEY,
+                    requirement_id TEXT NOT NULL,
+                    snapshot_digest TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    payload TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_e2e_waivers_req ON e2e_waivers (requirement_id)"
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_e2e_waivers_active_snapshot
+                    ON e2e_waivers (requirement_id, snapshot_digest)
+                    WHERE is_active = 1
+                """
+            )
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.db_path, timeout=5)) as conn, conn:
+        with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -102,3 +145,6 @@ class RequirementStore:
                 (run_id,),
             ).fetchone()
         return (RequirementRecord.model_validate_json(row[0]), row[1]) if row else None
+
+    # --- E2E Acceptance Runs & Waivers ---
+

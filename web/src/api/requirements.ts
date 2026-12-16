@@ -34,12 +34,28 @@ export interface RepoCommandReadiness {
   warning: string | null;
 }
 
+export interface ProjectE2eConfig {
+  base_url: string;
+  backend_url: string;
+  frontend_service_mode: "external" | "managed";
+  dev_server_command: string[];
+  dev_server_ready_url: string;
+  dev_server_env: Record<string, string>;
+  auth_mode: "none" | "cookie" | "password";
+  login_url: string;
+  auth_user: string;
+  openai_base_url: string;
+  midscene_model_name: string;
+  e2e_env: Record<string, string>;
+}
+
 export interface BusinessProject {
   project_id: string;
   name: string;
   repositories: Repository[];
   integration_presets?: IntegrationPreset[];
   agent?: AgentOverrideConfig | null;
+  e2e_config?: ProjectE2eConfig | null;
 }
 
 export interface BusinessProjectRolesResponse {
@@ -152,6 +168,7 @@ export interface DeliveryPlan {
   contracts: { id: string; repo_ids: string[]; content: string }[];
   dependencies: { producer: string; consumer: string }[];
   clarifications: Clarification[];
+  e2e_test_plan?: E2eTestPlan | null;
 }
 
 export interface RepositoryDelivery {
@@ -240,6 +257,9 @@ export interface IntegrationTriagePayload {
 
 export interface IntegrationFeedbackRecord {
   feedback_id: string;
+  source?: "manual" | "integration" | "e2e";
+  e2e_run_id?: string | null;
+  e2e_snapshot?: E2eAcceptanceSnapshot | null;
   versions: Record<string, string>;
   description: string;
   logs: string;
@@ -348,6 +368,216 @@ export interface RequirementAcceptanceOverview {
   repositories: RepoAcceptanceOverview[];
 }
 
+export interface E2eAcceptanceSnapshot {
+  versions: Record<string, string>;
+  plan_hash: string;
+  revision: number;
+}
+
+export interface E2ePlannedCase {
+  case_id: string;
+  ac_ids: string[];
+  action: "create" | "update" | "reuse";
+  target_path: string;
+  summary: string;
+  required: boolean;
+  kind: "api_flow" | "web_ui";
+}
+
+export interface E2eTestPlan {
+  enabled: boolean;
+  target_repo_id: string | null;
+  cases: E2ePlannedCase[];
+  regression_tags: string[];
+  notes: string;
+}
+
+export interface E2eCounts {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  error: number;
+}
+
+export interface E2eFailedRequest {
+  method: string;
+  url: string;
+  status: number | null;
+  trace_id: string;
+  duration_ms: number;
+  headers: Record<string, string>;
+  response_snippet: string;
+}
+
+export interface E2eCaseAttempt {
+  attempt: number;
+  status: "passed" | "failed" | "skipped" | "error";
+  duration_ms: number;
+  trace_id: string;
+  error_summary: string;
+  video_status: "playable" | "expired" | "not_recorded" | "record_failed";
+  video_path: string | null;
+  screenshot_path: string | null;
+}
+
+export interface E2eCaseResult {
+  case_id: string;
+  slug: string;
+  name: string;
+  ac_ids: string[];
+  tags: string[];
+  kind: "api_flow" | "web_ui";
+  sensitive: boolean;
+  status: "passed" | "failed" | "skipped" | "error";
+  duration_ms: number;
+  trace_id: string;
+  error_summary: string;
+  failed_requests: E2eFailedRequest[];
+  console_errors: string[];
+  video_status: "playable" | "expired" | "not_recorded" | "record_failed";
+  video_path: string | null;
+  screenshot_path: string | null;
+  screenshot_attachment_id: string | null;
+  attempts: E2eCaseAttempt[];
+}
+
+export type E2eRunStatus =
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "error"
+  | "canceled"
+  | "timed_out"
+  | "interrupted";
+
+export interface E2eRunSummary {
+  schema_version: string;
+  e2e_run_id: string;
+  sequence: number;
+  requirement_id: string;
+  repo_id: string;
+  purpose: "acceptance" | "diagnostic";
+  origin: "local_run" | "imported";
+  scope: "req" | "p0" | "all";
+  base_url: string;
+  auth_mode: "none" | "cookie" | "password";
+  status: E2eRunStatus;
+  counts: E2eCounts;
+  duration_ms: number;
+  snapshot: E2eAcceptanceSnapshot | null;
+  environment_confirmed: boolean;
+  execution_complete: boolean;
+  planned_case_count: number | null;
+  matched_required_case_ids: string[];
+  missing_required_case_ids: string[];
+  skipped_required_case_ids: string[];
+  required_all_passed: boolean;
+  parent_run_id: string | null;
+  report_dir: string;
+  import_digest: string | null;
+  error_message: string;
+  feedback_id: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface E2eRunDetail {
+  summary: E2eRunSummary;
+  cases: E2eCaseResult[];
+}
+
+export interface E2eWaiverRecord {
+  requirement_id: string;
+  waiver_id: string;
+  reason: string;
+  waived_at: string;
+  snapshot: E2eAcceptanceSnapshot;
+  revoked_at: string | null;
+}
+
+export type E2eAcceptanceStatus =
+  | "not_applicable"
+  | "waiting_repos"
+  | "pending"
+  | "running"
+  | "passed"
+  | "failed"
+  | "error"
+  | "canceled"
+  | "timed_out"
+  | "interrupted"
+  | "waived"
+  | "stale";
+
+export interface E2eAcceptanceSummary {
+  enabled: boolean;
+  ready: boolean;
+  status: E2eAcceptanceStatus;
+  current_snapshot: E2eAcceptanceSnapshot | null;
+  latest_run: E2eRunSummary | null;
+  latest_acceptance_run: E2eRunSummary | null;
+  waiver: E2eWaiverRecord | null;
+  required_case_ids: string[];
+  missing_case_ids: string[];
+  reasons: string[];
+}
+
+export interface E2eArtifactItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  media_type: string;
+}
+
+export interface E2eOverviewResponse {
+  requirement_id: string;
+  acceptance: E2eAcceptanceSummary;
+  runs: E2eRunSummary[];
+  waivers: E2eWaiverRecord[];
+  project_e2e_config?: ProjectE2eConfig | null;
+}
+
+export interface E2eRunDetailResponse {
+  summary: E2eRunSummary;
+  detail: E2eRunDetail | null;
+  artifacts?: E2eArtifactItem[];
+}
+
+export interface RunE2ePayload {
+  base_url?: string;
+  backend_url?: string;
+  purpose?: "acceptance" | "diagnostic";
+  scope?: "req" | "p0" | "all";
+  environment_confirmed?: boolean;
+  frontend_service_mode?: "external" | "managed";
+  dev_server_command?: string[];
+  dev_server_env?: Record<string, string>;
+  dev_server_ready_url?: string;
+  dev_server_ready_timeout_sec?: number;
+  case_ids?: string[];
+  tags?: string[];
+  grep?: string;
+  timeout_sec?: number;
+  env_overrides?: Record<string, string>;
+  auth_mode?: "none" | "cookie" | "password";
+  auth_cookie?: string;
+  login_url?: string;
+  auth_user?: string;
+  auth_pass?: string;
+  openai_api_key?: string;
+  openai_base_url?: string;
+  midscene_model_name?: string;
+  sync?: boolean;
+}
+
+export interface RunE2eResponse {
+  e2e_run_id: string;
+  run: E2eRunSummary | null;
+  status: RequirementStatus;
+}
+
 export interface RequirementStatus {
   requirement: RequirementRecord;
   status: RequirementLifecycleStatus;
@@ -355,6 +585,7 @@ export interface RequirementStatus {
   repositories: RepositoryProgress[];
   integration: IntegrationProgress[];
   cross_repo_integration?: CrossRepoIntegrationSummary;
+  e2e_acceptance?: E2eAcceptanceSummary;
 }
 
 const urlFor = (id: string, path = "") => `/api/requirements/${encodeURIComponent(id)}${path}`;
@@ -470,6 +701,40 @@ export const requirementsApi = {
     repoId: string,
     options?: { title?: string; base_branch?: string; draft?: boolean },
   ) => post(id, `/repos/${encodeURIComponent(repoId)}/pr`, options ?? {}),
+  saveProjectE2eConfig: (projectId: string, config: ProjectE2eConfig) =>
+    apiFetch<BusinessProject>(
+      `/api/business-projects/${encodeURIComponent(projectId)}/e2e-config`,
+      {
+        method: "PUT",
+        body: JSON.stringify(config),
+      },
+    ),
+  e2eOverview: (id: string, signal?: AbortSignal) =>
+    apiFetch<E2eOverviewResponse>(urlFor(id, "/e2e"), { signal }),
+  e2eRunDetail: (id: string, e2eRunId: string, signal?: AbortSignal) =>
+    apiFetch<E2eRunDetailResponse>(urlFor(id, `/e2e/runs/${encodeURIComponent(e2eRunId)}`), { signal }),
+  runE2e: (id: string, payload: RunE2ePayload) =>
+    apiFetch<RunE2eResponse>(urlFor(id, "/e2e/run"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  cancelE2eRun: (id: string, e2eRunId: string) =>
+    post(id, `/e2e/runs/${encodeURIComponent(e2eRunId)}/cancel`),
+  confirmE2eRunEnvironment: (id: string, e2eRunId: string) =>
+    post(id, `/e2e/runs/${encodeURIComponent(e2eRunId)}/confirm-environment`),
+  waiveE2e: (id: string, reason: string) => post(id, "/e2e/waive", { reason }),
+  revokeE2eWaiver: (id: string, waiverId: string) =>
+    post(id, `/e2e/waivers/${encodeURIComponent(waiverId)}/revoke`),
+  submitE2eFeedback: (id: string, e2eRunId: string, note = "") =>
+    post(id, `/e2e/runs/${encodeURIComponent(e2eRunId)}/feedback`, note.trim() ? { note: note.trim() } : {}),
+  e2eArtifactUrl: (id: string, e2eRunId: string, artifactPath: string) => {
+    const encodedPath = artifactPath
+      .replace(/^\/+/, "")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return urlFor(id, `/e2e/runs/${encodeURIComponent(e2eRunId)}/artifacts/${encodedPath}`);
+  },
   subscribeEvents: (
     id: string,
     afterSeq: number,
