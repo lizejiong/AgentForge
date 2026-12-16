@@ -17,6 +17,7 @@ import {
   type NodeDefinition,
 } from './midscene-adapter.js';
 import { runPreflight } from './preflight.js';
+import { createDefaultArtifactHooks } from './reporter.js';
 import {
   buildNormalizedSingleCaseYaml,
   discoverSpecFiles,
@@ -91,6 +92,7 @@ function makeTraceId(runId: string, slug: string, attempt: number): string {
 
 export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSummaryReportV1> {
   const { config, scope, manifest = null } = options;
+  const hooks = options.hooks ?? createDefaultArtifactHooks(config.baseUrl);
   fs.mkdirSync(config.outputDir, { recursive: true });
   fs.mkdirSync(config.cacheDir, { recursive: true });
 
@@ -203,8 +205,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
           }
           page = await browserContext.newPage();
 
-          if (options.hooks?.onPageCreated) {
-            await options.hooks.onPageCreated({ page, traceId, failedRequests, consoleErrors });
+          if (hooks.onPageCreated) {
+            await hooks.onPageCreated({ page, traceId, failedRequests, consoleErrors });
           }
         }
 
@@ -235,8 +237,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
           const collected = adapter.collectDocument(c.filePath, normYamlPath, process.env);
           const execRes = await adapter.runDocument(collected, execContext, {
             onBeforeTeardownFailure: async (errSummary) => {
-              if (options.hooks?.onFailureBeforeTeardown) {
-                const res = await options.hooks.onFailureBeforeTeardown({
+              if (hooks.onFailureBeforeTeardown) {
+                const res = await hooks.onFailureBeforeTeardown({
                   page,
                   attemptDir,
                   outputDir: config.outputDir,
@@ -256,8 +258,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
         } finally {
           await adapter.destroyAgent(execContext);
 
-          if (options.hooks?.onFinalizeVideo) {
-            const vidRes = await options.hooks.onFinalizeVideo({
+          if (hooks.onFinalizeVideo) {
+            const vidRes = await hooks.onFinalizeVideo({
               page,
               browserContext,
               attemptDir,
@@ -351,8 +353,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     cases: caseResults,
   });
 
-  if (options.hooks?.onWriteReport) {
-    await options.hooks.onWriteReport(config.outputDir, summary);
+  if (hooks.onWriteReport) {
+    await hooks.onWriteReport(config.outputDir, summary);
   } else {
     fs.writeFileSync(path.join(config.outputDir, 'summary.json'), JSON.stringify(summary, null, 2), 'utf-8');
   }

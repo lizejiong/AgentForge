@@ -6,5 +6,7 @@ export * from './preflight.js';
 export * from './auth.js';
 export * from './spec-parser.js';
 export * from './midscene-adapter.js';
+export * from './trace.js';
+export * from './reporter.js';
 export * from './runner.js';
 export * from './cli.js';
