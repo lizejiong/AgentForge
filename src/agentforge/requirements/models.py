@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, StringConstraints, field_serializer
 
 from agentforge.config.schema import AgentOverrideConfig
+from agentforge.e2e.models import E2eAcceptanceSummary, E2eTestPlan
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
 RequirementID = Annotated[str, StringConstraints(pattern=r"^REQ-[A-Za-z0-9][A-Za-z0-9._-]*$")]
@@ -136,6 +137,7 @@ class DeliveryPlan(BaseModel):
     contracts: list[Contract] = Field(default_factory=list)
     dependencies: list[RepositoryDependency] = Field(default_factory=list)
     clarifications: list[Clarification] = Field(default_factory=list)
+    e2e_test_plan: E2eTestPlan | None = None
 
 
 class EvidenceAttachment(BaseModel):
@@ -245,6 +247,7 @@ class RequirementRecord(RequirementRequest):
     integration_review: IntegrationReviewState = Field(default_factory=IntegrationReviewState)
     deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
     dispatch_error: str | None = None
+    e2e_snapshot_revision: int = Field(default=1, ge=1)
 
 
 class RepositoryProgress(BaseModel):
@@ -280,6 +283,11 @@ class RequirementStatus(BaseModel):
     cross_repo_integration: CrossRepoIntegrationSummary = Field(
         default_factory=CrossRepoIntegrationSummary
     )
+    e2e_acceptance: E2eAcceptanceSummary = Field(
+        default_factory=lambda: E2eAcceptanceSummary(
+            enabled=False, ready=False, status="not_applicable"
+        )
+    )
 
 
 class RequirementSummary(BaseModel):
@@ -298,3 +306,5 @@ class RequirementSummary(BaseModel):
     repo_ids: list[str] = Field(default_factory=list)
     writable_count: int = 0
     run_ids: dict[str, str] = Field(default_factory=dict)
+    e2e_status: str = "not_applicable"
+    e2e_status: str = "not_applicable"

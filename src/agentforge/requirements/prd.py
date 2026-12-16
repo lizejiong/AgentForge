@@ -157,6 +157,19 @@ def render_enterprise_prd(record: RequirementRecord, plan: DeliveryPlan) -> str:
         for img in images:
             lines.append(f"- `{img.source_id}` · {img.name}")
 
+    if plan.e2e_test_plan is not None and plan.e2e_test_plan.enabled:
+        e2e = plan.e2e_test_plan
+        lines.extend(["", "## 8. E2E 验收计划", ""])
+        lines.append(f"- **目标执行仓库**：`{e2e.target_repo_id}`")
+        if e2e.regression_tags:
+            lines.append("- **回归标签**：" + "、".join(f"`{t}`" for t in e2e.regression_tags))
+        for case in e2e.cases:
+            req_tag = "必跑" if case.required else "可选"
+            ac_tag = ", ".join(case.ac_ids)
+            lines.append(
+                f"- **{case.case_id}** [{req_tag} · {case.kind} · {case.action}] (`{case.target_path}`, {ac_tag})：{case.summary}"
+            )
+
     return "\n".join(lines).rstrip() + "\n"
 
 

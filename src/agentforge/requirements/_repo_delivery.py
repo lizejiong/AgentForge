@@ -35,6 +35,14 @@ class RequirementRepoDeliveryMixin:
         record = self.store.get(requirement_id)
         if not record.approved_at or record.plan is None:
             raise ValueError("请先批准规格并完成仓内验收后再交付。")
+        req_status = self.status(requirement_id)
+        if req_status.e2e_acceptance.enabled and req_status.e2e_acceptance.status not in {
+            "passed",
+            "waived",
+        }:
+            raise ValueError(
+                f"需求 {requirement_id} 的 E2E 验收门禁尚未通过（当前状态：{req_status.e2e_acceptance.status}），暂不可交付。"
+            )
         if repo_id not in record.run_ids:
             raise KeyError(f"Repository {repo_id} does not have a dispatched Run in {requirement_id}.")
         repo = self._frozen_repositories(record)[repo_id]

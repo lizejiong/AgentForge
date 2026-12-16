@@ -41,6 +41,7 @@ def build_requirement_plan_prompt(
             "- `acceptance` 为每条验收提供唯一 `AC-*` 编号并关联 `req_ids` 和 `repo_ids`；当前为单仓库需求，所有验收项必须为仓内验收（scope=repository），至少包含 1 条必选（required=true）验收，禁止生成 scope=integration 验收项，command 留空。\n"
             "- `clarifications` 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（`recommended`），`decision` 留空待人工确认；若已有确认结论请保留。\n"
             "- `dependencies` 必须为空列表 `[]`。\n"
+            "- 若项目涉及前端页面或端到端业务闭环，可按需填写 `e2e_test_plan`（指定 `target_repo_id` 与结构化 `cases`，`enabled=true`）；无需 E2E 时置为 `null` 或 `enabled=false`。\n"
             "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
         )
     else:
@@ -55,6 +56,7 @@ def build_requirement_plan_prompt(
             "- `acceptance` 为每条验收提供唯一 `AC-*` 编号并关联 `req_ids` 和 `repo_ids`；每个改动仓至少有 1 条必选（`required=true`）仓内验收（`scope=repository`），所有验收项均使用 `scope=repository` 且 `command` 留空（跨仓联调在 Stage 3 统一由人工或外部 E2E 环境验证并反馈）。\n"
             "- `clarifications` 列出真正影响实现且未明确的歧义问题，尽量为每题给出推荐方案（`recommended`），`decision` 留空待人工确认；若已有确认结论请保留。\n"
             f"- {dependency_rules}\n"
+            "- 若项目涉及前端页面或端到端业务闭环，可按需填写 `e2e_test_plan`（指定 `target_repo_id` 与结构化 `cases`，`enabled=true`）；无需 E2E 时置为 `null` 或 `enabled=false`。\n"
             "仅返回符合给定 JSON Schema 的结构化 PRD 数据。"
         )
     payload_parts = [f"需求标题：{title}"]

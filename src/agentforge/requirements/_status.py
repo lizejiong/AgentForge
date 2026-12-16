@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from agentforge.control.resolver import make_project_id
+from agentforge.e2e.acceptance import evaluate_e2e_acceptance
 from agentforge.requirements.models import (
     CrossRepoIntegrationSummary,
     DeliveryPlan,
@@ -188,6 +189,31 @@ class RequirementStatusMixin:
             feedbacks=list(review_state.feedbacks),
         )
 
+        e2e_snapshot, e2e_repos_ready = self._resolve_e2e_snapshot(record, repos)
+        e2e_runs = self.store.list_e2e_runs(record.requirement_id)
+        e2e_waivers = self.store.list_e2e_waivers(record.requirement_id)
+        e2e_acceptance = evaluate_e2e_acceptance(
+            record.plan.e2e_test_plan,
+            e2e_snapshot,
+            e2e_runs,
+            e2e_waivers,
+            repos_ready=e2e_repos_ready,
+            requirement_id=record.requirement_id,
+        )
+        e2e_blocked = e2e_acceptance.enabled and e2e_acceptance.status in {
+            "failed",
+            "error",
+            "canceled",
+            "timed_out",
+            "interrupted",
+        }
+        e2e_stale = e2e_acceptance.enabled and e2e_acceptance.status == "stale"
+        e2e_pending = e2e_acceptance.enabled and e2e_acceptance.status in {
+            "waiting_repos",
+            "pending",
+            "running",
+        }
+
         if (
             record.dispatch_error
             or repo_states
@@ -201,6 +227,7 @@ class RequirementStatusMixin:
             }
             or "failed" in check_states
             or cross_status == "issue_open"
+            or e2e_blocked
         ):
             state = "blocked"
         elif "PAUSED_HITL" in repo_states:
@@ -209,9 +236,9 @@ class RequirementStatusMixin:
             state = "ready"
         elif repo_states != {"COMPLETED"}:
             state = "running"
-        elif cross_status == "stale" or "stale" in check_states:
+        elif cross_status == "stale" or "stale" in check_states or e2e_stale:
             state = "retest"
-        elif cross_status == "pending" or (check_states - {"passed"}):
+        elif cross_status == "pending" or (check_states - {"passed"}) or e2e_pending:
             state = "integration"
         else:
             state = "accepted"
@@ -222,6 +249,7 @@ class RequirementStatusMixin:
             repositories=repos,
             integration=integration,
             cross_repo_integration=cross_repo_integration,
+            e2e_acceptance=e2e_acceptance,
         )
 
     def list_summaries(self) -> list[RequirementSummary]:
@@ -289,6 +317,11 @@ class RequirementStatusMixin:
             elif (
                 any(c.status == "failed" for c in snap.integration)
                 or snap.cross_repo_integration.status == "issue_open"
+                or (
+                    snap.e2e_acceptance.enabled
+                    and snap.e2e_acceptance.status
+                    in {"failed", "error", "canceled", "timed_out", "interrupted"}
+                )
             ):
                 s3_state = "FAILED"
             s1_state = "COMPLETED" if record.entry_mode == "standard" else "SKIPPED"
@@ -326,10 +359,27 @@ class RequirementStatusMixin:
             elif snap.status == "running":
                 running_repos = [r.repo_id for r in writable if r.status in ("RUNNING", "MERGING", "INIT")]
                 next_action = f"{', '.join(running_repos[:2])} 执行中" if running_repos else "各仓执行中"
+            elif snap.e2e_acceptance.enabled and snap.e2e_acceptance.status in {
+                "failed",
+                "error",
+                "canceled",
+                "timed_out",
+                "interrupted",
+            }:
+                next_action = "E2E 验收未通过"
             elif snap.status == "retest":
-                next_action = "跨仓联调待复验"
+                next_action = (
+                    "E2E 验收过期待复验"
+                    if snap.e2e_acceptance.enabled and snap.e2e_acceptance.status == "stale"
+                    else "跨仓联调待复验"
+                )
             elif snap.status == "integration":
-                next_action = "待跨仓联调验收"
+                if snap.e2e_acceptance.enabled and snap.e2e_acceptance.status == "running":
+                    next_action = "E2E 验收执行中"
+                elif snap.e2e_acceptance.enabled and snap.e2e_acceptance.status == "pending":
+                    next_action = "待完成 E2E 验收"
+                else:
+                    next_action = "待跨仓联调验收"
             else:
                 next_action = "已完成验收"
 
@@ -349,4 +399,5 @@ class RequirementStatusMixin:
             repo_ids=repo_ids,
             writable_count=len(writable) if writable else len(record.candidates),
             run_ids=record.run_ids,
+            e2e_status=snap.e2e_acceptance.status,
         )

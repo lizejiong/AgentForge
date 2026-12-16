@@ -16,6 +16,7 @@ from agentforge.requirements._analysis import (
 )
 from agentforge.requirements._catalog import RequirementCatalogMixin
 from agentforge.requirements._dispatch import RequirementDispatchMixin
+from agentforge.requirements._e2e import RequirementE2eMixin
 from agentforge.requirements._integration import RequirementIntegrationMixin
 from agentforge.requirements._repo_delivery import RequirementRepoDeliveryMixin
 from agentforge.requirements._spec_lifecycle import RequirementSpecLifecycleMixin
@@ -41,6 +42,7 @@ class RequirementController(
     RequirementRepoDeliveryMixin,
     RequirementAcceptanceMixin,
     RequirementIntegrationMixin,
+    RequirementE2eMixin,
 ):
     def __init__(self, workflow: WorkflowController, store: RequirementStore | None = None) -> None:
         self.workflow = workflow

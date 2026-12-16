@@ -74,6 +74,17 @@ def verify_plan_structure(record: RequirementRecord, plan: DeliveryPlan) -> None
     if any(not set(contract.repo_ids) <= roles.keys() for contract in plan.contracts):
         raise ValueError("A shared contract references a repository outside the plan.")
     verify_repository_dependencies(plan)
+    if plan.e2e_test_plan is not None and plan.e2e_test_plan.enabled:
+        if plan.e2e_test_plan.target_repo_id not in writable:
+            raise ValueError(
+                f"E2E target_repo_id {plan.e2e_test_plan.target_repo_id!r} must be a writable repository in the plan."
+            )
+        ac_id_set = {ac.id for ac in plan.acceptance}
+        for case in plan.e2e_test_plan.cases:
+            if not set(case.ac_ids) <= ac_id_set:
+                raise ValueError(
+                    f"E2E case {case.case_id} references unknown acceptance criteria: {sorted(set(case.ac_ids) - ac_id_set)}"
+                )
 
 
 def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:

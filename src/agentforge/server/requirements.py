@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from agentforge.config.loader import build_role_resolver
 from agentforge.control.controller import diagnose_roles
+from agentforge.e2e.models import E2eAcceptanceSnapshot, E2eReportSummaryV1
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     BusinessProject,
@@ -52,6 +53,21 @@ class DispatchIntegrationFixRequest(BaseModel):
     repo_ids: list[str] | None = None
     custom_instructions: dict[str, str] | None = None
     sync: bool = False
+
+
+class ImportE2eReportRequest(BaseModel):
+    report: E2eReportSummaryV1
+    repo_id: str | None = None
+    purpose: Literal["acceptance", "diagnostic"] = "acceptance"
+    origin: Literal["local_run", "imported"] = "imported"
+    environment_confirmed: bool = True
+    snapshot: E2eAcceptanceSnapshot | None = None
+    scope: str = "req"
+    base_url: str = ""
+
+
+class WaiveE2eRequest(BaseModel):
+    reason: str
 
 
 @contextmanager
@@ -391,5 +407,45 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
                 base_branch=req_body.base_branch,
                 draft=req_body.draft,
             )
+
+    @router.get("/requirements/{requirement_id}/e2e")
+    def e2e_overview(requirement_id: str):
+        with _errors():
+            return controller.e2e_overview(requirement_id)
+
+    @router.get("/requirements/{requirement_id}/e2e/runs/{e2e_run_id}")
+    def e2e_run_detail(requirement_id: str, e2e_run_id: str):
+        with _errors():
+            return controller.get_e2e_run_detail(requirement_id, e2e_run_id)
+
+    @router.post("/requirements/{requirement_id}/e2e/import")
+    def import_e2e_report(requirement_id: str, body: ImportE2eReportRequest):
+        with _errors():
+            return controller.import_e2e_report(
+                requirement_id,
+                body.report,
+                repo_id=body.repo_id,
+                purpose=body.purpose,
+                origin=body.origin,
+                environment_confirmed=body.environment_confirmed,
+                snapshot=body.snapshot,
+                scope=body.scope,
+                base_url=body.base_url,
+            )
+
+    @router.post("/requirements/{requirement_id}/e2e/waive")
+    def waive_e2e(requirement_id: str, body: WaiveE2eRequest):
+        with _errors():
+            return controller.waive_e2e(requirement_id, body.reason)
+
+    @router.post("/requirements/{requirement_id}/e2e/waivers/{waiver_id}/revoke")
+    def revoke_e2e_waiver(requirement_id: str, waiver_id: str):
+        with _errors():
+            return controller.revoke_e2e_waiver(requirement_id, waiver_id)
+
+    @router.post("/requirements/{requirement_id}/e2e/snapshot/bump")
+    def bump_e2e_snapshot(requirement_id: str):
+        with _errors():
+            return controller.bump_e2e_snapshot_revision(requirement_id)
 
     return router
