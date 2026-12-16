@@ -1,9 +1,13 @@
 #!/usr/bin/env node
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { E2eScope, E2eScopeSchema } from './types.js';
 import { parseE2eEnv } from './env.js';
 import { loadAcceptanceManifest } from './manifest.js';
 import { runPreflight } from './preflight.js';
+import { runE2eSuite } from './runner.js';
+import type { NodeDefinition } from './midscene-adapter.js';
 
 export interface ParsedCliArgs {
   command: 'run' | 'preflight' | 'help';
@@ -64,6 +68,19 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   };
 }
 
+async function loadCustomNodes(nodesModule?: string): Promise<NodeDefinition<any, any, any>[]> {
+  if (!nodesModule) return [];
+  const modUrl = pathToFileURL(path.resolve(nodesModule)).href;
+  const mod = await import(modUrl);
+  if (typeof mod.createNodes === 'function') {
+    return await mod.createNodes();
+  }
+  if (Array.isArray(mod.default)) {
+    return mod.default;
+  }
+  throw new Error(`Nodes module "${nodesModule}" must export createNodes() or a default Node array`);
+}
+
 function printHelp(): void {
   console.log(`Usage: af-e2e <command> [options]
 
@@ -112,8 +129,30 @@ export async function runCli(argv: string[]): Promise<number> {
     return report.ok ? 0 : 1;
   }
 
-  console.error('Execution engine will be wired in Batch 1B/1C.');
-  return 2;
+  const customNodes = await loadCustomNodes(parsed.nodesModule);
+  const summary = await runE2eSuite({
+    config,
+    scope: parsed.scope,
+    specDir: parsed.specDir,
+    manifest,
+    caseIds: parsed.caseIds,
+    tags: parsed.tags,
+    grep: parsed.grep,
+    customNodes,
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        e2e_run_id: summary.e2e_run_id,
+        counts: summary.counts,
+        output_dir: config.outputDir,
+      },
+      null,
+      2,
+    ),
+  );
+  return summary.counts.failed === 0 && summary.counts.error === 0 ? 0 : 1;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
