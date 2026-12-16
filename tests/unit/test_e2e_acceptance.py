@@ -1,0 +1,443 @@
+"""Parameterized unit tests for Batch 2A pure-function evaluate_e2e_acceptance()."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+
+from agentforge.e2e.acceptance import evaluate_e2e_acceptance, select_latest_run
+from agentforge.e2e.models import (
+    E2eAcceptanceSnapshot,
+    E2eCounts,
+    E2ePlannedCase,
+    E2eRunSummary,
+    E2eTestPlan,
+    E2eWaiverRecord,
+)
+from agentforge.e2e.snapshot import build_acceptance_snapshot
+
+T0 = datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
+
+
+def _plan(*, enabled: bool = True, repo_id: str = "web-app") -> E2eTestPlan:
+    if not enabled:
+        return E2eTestPlan(enabled=False)
+    return E2eTestPlan(
+        enabled=True,
+        target_repo_id=repo_id,
+        cases=[
+            E2ePlannedCase(
+                case_id="REQ-1-UI",
+                ac_ids=["AC-1"],
+                action="create",
+                target_path="e2e/specs/req1-ui.spec.yaml",
+                summary="Required UI flow",
+                required=True,
+                kind="web_ui",
+            ),
+            E2ePlannedCase(
+                case_id="REQ-1-API",
+                ac_ids=["AC-2"],
+                action="reuse",
+                target_path="e2e/specs/req1-api.spec.yaml",
+                summary="Required API flow",
+                required=True,
+                kind="api_flow",
+            ),
+        ],
+    )
+
+
+def _snap(plan: E2eTestPlan, *, revision: int = 1, versions: dict[str, str] | None = None) -> E2eAcceptanceSnapshot:
+    return build_acceptance_snapshot(
+        versions or {"web-app": "sha-v1"},
+        plan,
+        revision=revision,
+    )
+
+
+def _run(
+    *,
+    run_id: str = "run-1",
+    sequence: int = 1,
+    purpose: str = "acceptance",
+    status: str = "passed",
+    snapshot: E2eAcceptanceSnapshot | None = None,
+    environment_confirmed: bool = True,
+    execution_complete: bool = True,
+    planned_case_count: int | None = 2,
+    total: int = 2,
+    passed: int = 2,
+    failed: int = 0,
+    skipped: int = 0,
+    error: int = 0,
+    matched_required: list[str] | None = None,
+    missing_required: list[str] | None = None,
+    skipped_required: list[str] | None = None,
+    required_all_passed: bool = True,
+    finished_offset_min: int = 1,
+) -> E2eRunSummary:
+    return E2eRunSummary(
+        e2e_run_id=run_id,
+        sequence=sequence,
+        requirement_id="REQ-1",
+        repo_id="web-app",
+        purpose=purpose,  # type: ignore[arg-type]
+        origin="local_run",
+        scope="req",
+        base_url="http://localhost:3000",
+        status=status,  # type: ignore[arg-type]
+        counts=E2eCounts(total=total, passed=passed, failed=failed, skipped=skipped, error=error),
+        snapshot=snapshot,
+        environment_confirmed=environment_confirmed,
+        execution_complete=execution_complete,
+        planned_case_count=planned_case_count,
+        matched_required_case_ids=["REQ-1-UI", "REQ-1-API"] if matched_required is None else matched_required,
+        missing_required_case_ids=[] if missing_required is None else missing_required,
+        skipped_required_case_ids=[] if skipped_required is None else skipped_required,
+        required_all_passed=required_all_passed,
+        started_at=T0,
+        finished_at=T0 + timedelta(minutes=finished_offset_min),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "build_inputs", "expected_status"),
+    [
+        (
+            "disabled_plan",
+            lambda p, s: (_plan(enabled=False), s, [], [], True),
+            "not_applicable",
+        ),
+        (
+            "none_plan",
+            lambda p, s: (None, s, [], [], True),
+            "not_applicable",
+        ),
+        (
+            "waiting_repos_flag_false",
+            lambda p, s: (p, s, [], [], False),
+            "waiting_repos",
+        ),
+        (
+            "waiting_repos_snapshot_none",
+            lambda p, s: (p, None, [], [], True),
+            "waiting_repos",
+        ),
+        (
+            "pending_no_runs",
+            lambda p, s: (p, s, [], [], True),
+            "pending",
+        ),
+        (
+            "running_acceptance",
+            lambda p, s: (p, s, [_run(status="running", snapshot=s, total=0, passed=0)], [], True),
+            "running",
+        ),
+        (
+            "passed_full_coverage",
+            lambda p, s: (p, s, [_run(status="passed", snapshot=s)], [], True),
+            "passed",
+        ),
+        (
+            "passed_multi_repo_snapshot_same_logic",
+            lambda p, s: (
+                p,
+                _snap(p, versions={"web-app": "sha1", "api-svc": "sha2", "worker": "sha3"}),
+                [
+                    _run(
+                        status="passed",
+                        snapshot=_snap(p, versions={"worker": "sha3", "web-app": "sha1", "api-svc": "sha2"}),
+                    )
+                ],
+                [],
+                True,
+            ),
+            "passed",
+        ),
+        (
+            "failed_run_status",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="failed", snapshot=s, passed=1, failed=1, required_all_passed=False)],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "error_run_status",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="error", snapshot=s, passed=1, error=1, required_all_passed=False)],
+                [],
+                True,
+            ),
+            "error",
+        ),
+        (
+            "canceled_run_status",
+            lambda p, s: (p, s, [_run(status="canceled", snapshot=s, total=0, passed=0)], [], True),
+            "canceled",
+        ),
+        (
+            "timed_out_run_status",
+            lambda p, s: (p, s, [_run(status="timed_out", snapshot=s, total=0, passed=0)], [], True),
+            "timed_out",
+        ),
+        (
+            "interrupted_run_status",
+            lambda p, s: (p, s, [_run(status="interrupted", snapshot=s, total=1, passed=1)], [], True),
+            "interrupted",
+        ),
+        (
+            "waived_active_matching_snapshot",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="failed", snapshot=s, passed=1, failed=1, required_all_passed=False)],
+                [E2eWaiverRecord(reason="Known staging env issue", waived_at=T0, snapshot=s)],
+                True,
+            ),
+            "waived",
+        ),
+        (
+            "stale_after_snapshot_revision_bump",
+            lambda p, s: (
+                p,
+                _snap(p, revision=2),
+                [_run(status="passed", snapshot=_snap(p, revision=1))],
+                [],
+                True,
+            ),
+            "stale",
+        ),
+        (
+            "stale_waiver_invalidated_by_snapshot_change",
+            lambda p, s: (
+                p,
+                _snap(p, revision=2),
+                [],
+                [E2eWaiverRecord(reason="Old waiver", waived_at=T0, snapshot=_snap(p, revision=1))],
+                True,
+            ),
+            "stale",
+        ),
+        (
+            "waiver_revoked_falls_back_to_failed_run",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="failed", snapshot=s, passed=1, failed=1, required_all_passed=False)],
+                [
+                    E2eWaiverRecord(
+                        reason="Temporary waiver",
+                        waived_at=T0,
+                        snapshot=s,
+                        revoked_at=T0 + timedelta(minutes=5),
+                    )
+                ],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "waiver_revoked_falls_back_to_passed_run",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="passed", snapshot=s)],
+                [
+                    E2eWaiverRecord(
+                        reason="Temporary waiver",
+                        waived_at=T0,
+                        snapshot=s,
+                        revoked_at=T0 + timedelta(minutes=5),
+                    )
+                ],
+                True,
+            ),
+            "passed",
+        ),
+        (
+            "unconfirmed_environment_cannot_pass",
+            lambda p, s: (p, s, [_run(status="passed", snapshot=s, environment_confirmed=False)], [], True),
+            "failed",
+        ),
+        (
+            "incomplete_execution_cannot_pass",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="passed", snapshot=s, execution_complete=False, total=1, passed=1, planned_case_count=2)],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "partial_count_less_than_planned_cannot_pass",
+            lambda p, s: (
+                p,
+                s,
+                [_run(status="passed", snapshot=s, execution_complete=True, total=1, passed=1, planned_case_count=2)],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "missing_required_case_cannot_pass",
+            lambda p, s: (
+                p,
+                s,
+                [
+                    _run(
+                        status="passed",
+                        snapshot=s,
+                        matched_required=["REQ-1-UI"],
+                        missing_required=["REQ-1-API"],
+                    )
+                ],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "skipped_required_case_cannot_pass",
+            lambda p, s: (
+                p,
+                s,
+                [
+                    _run(
+                        status="passed",
+                        snapshot=s,
+                        passed=1,
+                        skipped=1,
+                        skipped_required=["REQ-1-API"],
+                        required_all_passed=False,
+                    )
+                ],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+        (
+            "non_required_case_failed_in_formal_scope_fails_gate",
+            lambda p, s: (
+                p,
+                s,
+                [
+                    _run(
+                        status="passed",
+                        snapshot=s,
+                        total=3,
+                        passed=2,
+                        failed=1,
+                        required_all_passed=True,
+                    )
+                ],
+                [],
+                True,
+            ),
+            "failed",
+        ),
+    ],
+)
+def test_evaluate_e2e_acceptance_truth_table(
+    scenario: str,
+    build_inputs: Any,
+    expected_status: str,
+) -> None:
+    base_plan = _plan()
+    base_snap = _snap(base_plan)
+    plan, snap, runs, waivers, ready = build_inputs(base_plan, base_snap)
+    res = evaluate_e2e_acceptance(plan, snap, runs, waivers, repos_ready=ready)
+    assert res.status == expected_status, f"scenario={scenario}, reasons={res.reasons}"
+
+
+def test_diagnostic_runs_never_affect_formal_acceptance_state() -> None:
+    plan = _plan()
+    snap = _snap(plan)
+
+    # 1. Pending stays pending even if diagnostic grep run failed or passed
+    diag_fail = _run(
+        run_id="diag-1",
+        sequence=10,
+        purpose="diagnostic",
+        status="failed",
+        snapshot=snap,
+        total=1,
+        passed=0,
+        failed=1,
+        required_all_passed=False,
+    )
+    res_pending = evaluate_e2e_acceptance(plan, snap, [diag_fail], [])
+    assert res_pending.status == "pending"
+    assert res_pending.latest_run is not None and res_pending.latest_run.e2e_run_id == "diag-1"
+    assert res_pending.latest_acceptance_run is None
+
+    # 2. Passed stays passed even after a failing partial diagnostic grep run with higher sequence
+    formal_pass = _run(run_id="acc-1", sequence=1, purpose="acceptance", status="passed", snapshot=snap)
+    res_passed = evaluate_e2e_acceptance(plan, snap, [formal_pass, diag_fail], [])
+    assert res_passed.status == "passed"
+    assert res_passed.latest_acceptance_run is not None
+    assert res_passed.latest_acceptance_run.e2e_run_id == "acc-1"
+
+
+def test_monotonic_sequence_prevents_late_old_report_overwrite_and_detects_retest_failure() -> None:
+    plan = _plan()
+    snap = _snap(plan)
+
+    # Late-arriving sequence=1 (passed, finished_at later) vs sequence=2 (failed, finished_at earlier)
+    old_pass_late_arrival = _run(
+        run_id="acc-seq-1",
+        sequence=1,
+        status="passed",
+        snapshot=snap,
+        finished_offset_min=30,
+    )
+    new_fail_earlier_finish = _run(
+        run_id="acc-seq-2",
+        sequence=2,
+        status="failed",
+        snapshot=snap,
+        passed=1,
+        failed=1,
+        required_all_passed=False,
+        finished_offset_min=5,
+    )
+
+    # Regardless of list order, sequence=2 must win over sequence=1
+    res1 = evaluate_e2e_acceptance(plan, snap, [old_pass_late_arrival, new_fail_earlier_finish], [])
+    res2 = evaluate_e2e_acceptance(plan, snap, [new_fail_earlier_finish, old_pass_late_arrival], [])
+    assert res1.status == "failed"
+    assert res2.status == "failed"
+    assert select_latest_run([old_pass_late_arrival, new_fail_earlier_finish], purpose="acceptance").e2e_run_id == "acc-seq-2"  # type: ignore[union-attr]
+
+    # Conversely, if sequence=1 failed (arriving late) and sequence=2 passed, passed wins!
+    old_fail_late = _run(
+        run_id="acc-seq-1",
+        sequence=1,
+        status="failed",
+        snapshot=snap,
+        passed=1,
+        failed=1,
+        required_all_passed=False,
+        finished_offset_min=99,
+    )
+    new_pass = _run(
+        run_id="acc-seq-2",
+        sequence=2,
+        status="passed",
+        snapshot=snap,
+        finished_offset_min=2,
+    )
+    res_pass = evaluate_e2e_acceptance(plan, snap, [new_pass, old_fail_late], [])
+    assert res_pass.status == "passed"

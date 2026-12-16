@@ -24,7 +24,9 @@
       "slug": "FLAKY-RETRY",
       "name": "Flaky case passes on attempt 2",
       "ac_ids": [],
-      "tags": ["@retry"],
+      "tags": [
+        "@retry"
+      ],
       "kind": "web_ui",
       "sensitive": false,
       "status": "passed",
@@ -63,8 +65,12 @@
       "case_id": "BROKEN-EVIDENCE",
       "slug": "BROKEN-EVIDENCE",
       "name": "Broken checkout page fails with HTTP 500",
-      "ac_ids": ["AC-REFUND-002"],
-      "tags": ["@P0"],
+      "ac_ids": [
+        "AC-REFUND-002"
+      ],
+      "tags": [
+        "@P0"
+      ],
       "kind": "web_ui",
       "sensitive": false,
       "status": "failed",
@@ -85,7 +91,9 @@
           "response_snippet": "{\"error\":\"Simulated backend crash\"}"
         }
       ],
-      "console_errors": ["UI_FATAL: failed to load checkout summary"],
+      "console_errors": [
+        "UI_FATAL: failed to load checkout summary"
+      ],
       "video_status": "playable",
       "video_path": "cases/BROKEN-EVIDENCE/recording.webm",
       "screenshot_path": "cases/BROKEN-EVIDENCE/failure.png",
@@ -102,5 +110,7 @@
         }
       ]
     }
-  ]
+  ],
+  "execution_status": "completed",
+  "planned_case_count": 2
 }

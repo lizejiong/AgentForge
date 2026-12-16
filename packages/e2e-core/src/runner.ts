@@ -32,6 +32,7 @@ import {
   E2eCaseResult,
   E2eCookie,
   E2eCounts,
+  E2eExecutionStatus,
   E2eScope,
   E2eSummaryReportV1,
   E2eSummaryReportV1Schema,
@@ -198,11 +199,24 @@ function buildSummaryReport(args: {
   manifest: AcceptanceManifestV1 | null;
   scope: E2eScope;
   needsBrowser: boolean;
+  executionStatus: E2eExecutionStatus;
+  plannedCaseCount: number;
   startedAt: string;
   suiteStart: number;
   caseResults: E2eCaseResult[];
 }): E2eSummaryReportV1 {
-  const { config, effectiveRequirementId, manifest, scope, needsBrowser, startedAt, suiteStart, caseResults } = args;
+  const {
+    config,
+    effectiveRequirementId,
+    manifest,
+    scope,
+    needsBrowser,
+    executionStatus,
+    plannedCaseCount,
+    startedAt,
+    suiteStart,
+    caseResults,
+  } = args;
   const counts: E2eCounts = {
     total: caseResults.length,
     passed: caseResults.filter((r) => r.status === 'passed').length,
@@ -221,6 +235,8 @@ function buildSummaryReport(args: {
     auth_mode: config.authMode,
     browser_launched: needsBrowser,
     snapshot: manifest?.snapshot ?? null,
+    execution_status: executionStatus,
+    planned_case_count: plannedCaseCount,
     started_at: startedAt,
     finished_at: new Date().toISOString(),
     duration_ms: Date.now() - suiteStart,
@@ -291,6 +307,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
       manifest,
       scope,
       needsBrowser: false,
+      executionStatus: 'completed',
+      plannedCaseCount: 0,
       startedAt,
       suiteStart,
       caseResults: [],
@@ -552,6 +570,8 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     manifest,
     scope,
     needsBrowser,
+    executionStatus: suiteError ? 'interrupted' : 'completed',
+    plannedCaseCount: selectedCases.length,
     startedAt,
     suiteStart,
     caseResults,

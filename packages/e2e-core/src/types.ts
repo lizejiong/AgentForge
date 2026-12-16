@@ -3,6 +3,9 @@ import { z } from 'zod';
 export const REPORT_SCHEMA_VERSION = '1.0' as const;
 export const SLUG_REGEX = /^[A-Za-z0-9._-]+$/;
 
+export const E2eExecutionStatusSchema = z.enum(['completed', 'interrupted']);
+export type E2eExecutionStatus = z.infer<typeof E2eExecutionStatusSchema>;
+
 export const E2eScopeSchema = z.enum(['req', 'p0', 'all']);
 export type E2eScope = z.infer<typeof E2eScopeSchema>;
 
@@ -113,6 +116,8 @@ export const E2eSummaryReportV1Schema = z.object({
   auth_mode: E2eAuthModeSchema.optional(),
   browser_launched: z.boolean().optional(),
   snapshot: E2eAcceptanceSnapshotSchema.nullable().optional(),
+  execution_status: E2eExecutionStatusSchema.optional(),
+  planned_case_count: z.number().int().min(0).optional(),
   started_at: z.string().datetime({ offset: true }),
   finished_at: z.string().datetime({ offset: true }),
   duration_ms: z.number().int().min(0),

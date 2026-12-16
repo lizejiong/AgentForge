@@ -15,63 +15,179 @@
     "cases"
   ],
   "properties": {
-    "schema_version": { "const": "1.0" },
-    "e2e_run_id": { "type": "string", "minLength": 1 },
-    "requirement_id": { "type": "string" },
-    "repo_id": { "type": ["string", "null"] },
-    "scope": { "type": "string", "enum": ["req", "p0", "all"] },
-    "base_url": { "type": "string" },
-    "auth_mode": { "type": "string", "enum": ["none", "cookie", "password"] },
-    "browser_launched": { "type": "boolean" },
+    "schema_version": {
+      "const": "1.0"
+    },
+    "e2e_run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requirement_id": {
+      "type": "string"
+    },
+    "repo_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "req",
+        "p0",
+        "all"
+      ]
+    },
+    "base_url": {
+      "type": "string"
+    },
+    "auth_mode": {
+      "type": "string",
+      "enum": [
+        "none",
+        "cookie",
+        "password"
+      ]
+    },
+    "browser_launched": {
+      "type": "boolean"
+    },
     "snapshot": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["versions", "plan_hash", "revision"],
+      "required": [
+        "versions",
+        "plan_hash",
+        "revision"
+      ],
       "properties": {
         "versions": {
           "type": "object",
-          "additionalProperties": { "type": "string", "minLength": 1 }
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
         },
-        "plan_hash": { "type": "string", "minLength": 1 },
-        "revision": { "type": "integer", "minimum": 1 }
+        "plan_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
-    "started_at": { "type": "string", "format": "date-time" },
-    "finished_at": { "type": "string", "format": "date-time" },
-    "duration_ms": { "type": "integer", "minimum": 0 },
+    "execution_status": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "interrupted"
+      ]
+    },
+    "planned_case_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
     "counts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["total", "passed", "failed", "skipped", "error"],
+      "required": [
+        "total",
+        "passed",
+        "failed",
+        "skipped",
+        "error"
+      ],
       "properties": {
-        "total": { "type": "integer", "minimum": 0 },
-        "passed": { "type": "integer", "minimum": 0 },
-        "failed": { "type": "integer", "minimum": 0 },
-        "skipped": { "type": "integer", "minimum": 0 },
-        "error": { "type": "integer", "minimum": 0 }
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "cases": {
       "type": "array",
-      "items": { "$ref": "#/$defs/caseResult" }
+      "items": {
+        "$ref": "#/$defs/caseResult"
+      }
     }
   },
   "$defs": {
     "failedRequest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["method", "url", "status", "trace_id", "duration_ms", "response_snippet"],
+      "required": [
+        "method",
+        "url",
+        "status",
+        "trace_id",
+        "duration_ms",
+        "response_snippet"
+      ],
       "properties": {
-        "method": { "type": "string", "minLength": 1 },
-        "url": { "type": "string", "minLength": 1 },
-        "status": { "type": ["integer", "null"] },
-        "trace_id": { "type": "string" },
-        "duration_ms": { "type": "integer", "minimum": 0 },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trace_id": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
         "headers": {
           "type": "object",
-          "additionalProperties": { "type": "string" }
+          "additionalProperties": {
+            "type": "string"
+          }
         },
-        "response_snippet": { "type": "string" }
+        "response_snippet": {
+          "type": "string"
+        }
       }
     },
     "caseAttempt": {
@@ -88,17 +204,50 @@
         "screenshot_path"
       ],
       "properties": {
-        "attempt": { "type": "integer", "minimum": 1 },
-        "status": { "type": "string", "enum": ["passed", "failed", "skipped", "error"] },
-        "duration_ms": { "type": "integer", "minimum": 0 },
-        "trace_id": { "type": "string" },
-        "error_summary": { "type": "string" },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "skipped",
+            "error"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trace_id": {
+          "type": "string"
+        },
+        "error_summary": {
+          "type": "string"
+        },
         "video_status": {
           "type": "string",
-          "enum": ["playable", "expired", "not_recorded", "record_failed"]
+          "enum": [
+            "playable",
+            "expired",
+            "not_recorded",
+            "record_failed"
+          ]
         },
-        "video_path": { "type": ["string", "null"] },
-        "screenshot_path": { "type": ["string", "null"] }
+        "video_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screenshot_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "caseResult": {
@@ -124,31 +273,97 @@
         "attempts"
       ],
       "properties": {
-        "case_id": { "type": "string", "minLength": 1 },
-        "slug": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
-        "name": { "type": "string", "minLength": 1 },
-        "ac_ids": { "type": "array", "items": { "type": "string" } },
-        "tags": { "type": "array", "items": { "type": "string" } },
-        "kind": { "type": "string", "enum": ["api_flow", "web_ui"] },
-        "sensitive": { "type": "boolean" },
-        "status": { "type": "string", "enum": ["passed", "failed", "skipped", "error"] },
-        "duration_ms": { "type": "integer", "minimum": 0 },
-        "trace_id": { "type": "string" },
-        "error_summary": { "type": "string" },
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "slug": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ac_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "api_flow",
+            "web_ui"
+          ]
+        },
+        "sensitive": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "skipped",
+            "error"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trace_id": {
+          "type": "string"
+        },
+        "error_summary": {
+          "type": "string"
+        },
         "failed_requests": {
           "type": "array",
-          "items": { "$ref": "#/$defs/failedRequest" }
+          "items": {
+            "$ref": "#/$defs/failedRequest"
+          }
         },
-        "console_errors": { "type": "array", "items": { "type": "string" } },
+        "console_errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "video_status": {
           "type": "string",
-          "enum": ["playable", "expired", "not_recorded", "record_failed"]
+          "enum": [
+            "playable",
+            "expired",
+            "not_recorded",
+            "record_failed"
+          ]
         },
-        "video_path": { "type": ["string", "null"] },
-        "screenshot_path": { "type": ["string", "null"] },
+        "video_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screenshot_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "attempts": {
           "type": "array",
-          "items": { "$ref": "#/$defs/caseAttempt" }
+          "items": {
+            "$ref": "#/$defs/caseAttempt"
+          }
         }
       }
     }

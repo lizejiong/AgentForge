@@ -29,8 +29,13 @@
       "case_id": "ORDER-REFUND-UI",
       "slug": "ORDER-REFUND-UI",
       "name": "Order refund full flow with API seed and deterministic backend assert",
-      "ac_ids": ["AC-REFUND-001"],
-      "tags": ["@P0", "@refund"],
+      "ac_ids": [
+        "AC-REFUND-001"
+      ],
+      "tags": [
+        "@P0",
+        "@refund"
+      ],
       "kind": "web_ui",
       "sensitive": false,
       "status": "passed",
@@ -59,8 +64,12 @@
       "case_id": "ORDER-API-ONLY",
       "slug": "ORDER-API-ONLY",
       "name": "Pure API order creation and status check",
-      "ac_ids": ["AC-ORDER-API-001"],
-      "tags": ["@api"],
+      "ac_ids": [
+        "AC-ORDER-API-001"
+      ],
+      "tags": [
+        "@api"
+      ],
       "kind": "api_flow",
       "sensitive": false,
       "status": "passed",
@@ -85,5 +94,7 @@
         }
       ]
     }
-  ]
+  ],
+  "execution_status": "completed",
+  "planned_case_count": 2
 }
