@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -495,13 +494,13 @@ def test_b05_b06_idempotent_import_and_replay_conflict(tmp_path: Path) -> None:
     assert controller.status("req_e2e_1").e2e_acceptance.status == "failed"
 
 
-def test_b07_b08_cross_requirement_isolation_and_legacy_sqlite_migration(tmp_path: Path) -> None:
-    """B07-B08: Composite PK isolates e2e_run_id across requirements and migrates legacy single-PK tables."""
-    hub_dir = tmp_path / "hub"
-    hub_dir.mkdir(parents=True, exist_ok=True)
-    db_path = hub_dir / "requirements.db"
+def test_b07_cross_requirement_isolation(tmp_path: Path) -> None:
+    """B07: Composite PK isolates e2e_run_id across requirements without cross-requirement pollution."""
+    store = RequirementStore(tmp_path / "hub")
+    plan = _sample_plan(e2e_enabled=True)
+    assert plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": "a" * 40}, plan.e2e_test_plan, revision=1)
 
-    # Create a legacy Batch 2B SQLite database with global e2e_run_id PK and no waiver unique index
     rec_a = RequirementRecord(
         requirement_id="req_a",
         project_id="proj",
@@ -510,73 +509,18 @@ def test_b07_b08_cross_requirement_isolation_and_legacy_sqlite_migration(tmp_pat
         approved_at="2026-12-16T10:01:00+00:00",
         candidates=[],
         sources=[],
-        plan=_sample_plan(e2e_enabled=True),
+        plan=plan,
     )
     rec_b = rec_a.model_copy(update={"requirement_id": "req_b", "title": "Req B"})
-    snap = build_acceptance_snapshot(
-        {"web-app": "a" * 40}, rec_a.plan.e2e_test_plan, revision=1  # type: ignore[arg-type]
-    )
-    legacy_run = E2eRunSummary(
-        e2e_run_id="shared-run-id",
-        sequence=1,
-        requirement_id="req_a",
-        repo_id="web-app",
-        status="passed",
-        counts=E2eCounts(total=1, passed=1),
-        snapshot=snap,
-        environment_confirmed=True,
-        execution_complete=True,
-        planned_case_count=1,
-        matched_required_case_ids=["REQ-1-UI"],
-        required_all_passed=True,
-        started_at=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
-        finished_at=datetime(2026, 12, 16, 10, 1, 0, tzinfo=timezone.utc),
-    )
-    legacy_waiver = E2eWaiverRecord(
-        requirement_id="req_a",
-        waiver_id="wvr_legacy",
-        reason="legacy",
-        waived_at=datetime(2026, 12, 16, 10, 2, 0, tzinfo=timezone.utc),
-        snapshot=snap,
-    )
-    with sqlite3.connect(db_path) as conn:
-        conn.executescript("""
-            CREATE TABLE business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE e2e_runs (
-                e2e_run_id TEXT PRIMARY KEY,
-                requirement_id TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                summary_json TEXT NOT NULL,
-                detail_json TEXT,
-                UNIQUE(requirement_id, sequence)
-            );
-            CREATE TABLE e2e_waivers (
-                waiver_id TEXT PRIMARY KEY,
-                requirement_id TEXT NOT NULL,
-                payload TEXT NOT NULL
-            );
-        """)
-        conn.execute("INSERT INTO requirements VALUES (?, ?)", ("req_a", rec_a.model_dump_json()))
-        conn.execute("INSERT INTO requirements VALUES (?, ?)", ("req_b", rec_b.model_dump_json()))
-        conn.execute(
-            "INSERT INTO e2e_runs VALUES (?, ?, ?, ?, ?)",
-            ("shared-run-id", "req_a", 1, legacy_run.model_dump_json(), None),
-        )
-        conn.execute(
-            "INSERT INTO e2e_waivers VALUES (?, ?, ?)",
-            ("wvr_legacy", "req_a", legacy_waiver.model_dump_json()),
-        )
+    store.create(rec_a)
+    store.create(rec_b)
 
-    # B08: Opening RequirementStore migrates tables losslessly
-    store = RequirementStore(hub_dir)
-    assert len(store.list_e2e_runs("req_a")) == 1
-    assert len(store.list_e2e_waivers("req_a")) == 1
-
-    # B07: Saving a run with the same e2e_run_id under req_b does NOT overwrite req_a
     ctrl = RequirementController(_FakeWorkflow(), store=store)  # type: ignore[arg-type]
+    rep_a = _sample_report(run_id="shared-run-id", requirement_id="req_a", snapshot=snap, passed=True)
     rep_b = _sample_report(run_id="shared-run-id", requirement_id="req_b", snapshot=snap, passed=False)
+    ctrl.import_e2e_report("req_a", rep_a, purpose="acceptance", environment_confirmed=True)
     ctrl.import_e2e_report("req_b", rep_b, purpose="acceptance", environment_confirmed=True)
+
     assert store.list_e2e_runs("req_a")[0].status == "passed"
     assert store.list_e2e_runs("req_b")[0].status == "failed"
 
@@ -726,29 +670,29 @@ async def test_b13_b17_lifecycle_revision_bumps_and_unapproved_guard(tmp_path: P
         )
 
 
-def test_b18_b20_b26_legacy_untrusted_report_migration_and_atomic_rollback(tmp_path: Path) -> None:
-    """B18, B19, B20, B26: Legacy untrusted imported reports lose formal qualification; duplicate active waivers roll back migration atomically."""
-    hub_dir = tmp_path / "hub"
-    hub_dir.mkdir(parents=True, exist_ok=True)
-    db_path = hub_dir / "requirements.db"
+def test_b18_unverified_imported_report_cannot_pass_or_confirm(tmp_path: Path) -> None:
+    """B18: An imported run without import_digest cannot pass formal gate or be confirmed."""
+    from agentforge.e2e.acceptance import check_run_acceptance_qualification
 
+    store = RequirementStore(tmp_path / "hub")
     plan = _sample_plan(e2e_enabled=True)
     assert plan.e2e_test_plan is not None
     snap = build_acceptance_snapshot({"web-app": "a" * 40}, plan.e2e_test_plan, revision=1)
     rec = RequirementRecord(
-        requirement_id="req_legacy",
+        requirement_id="req_unverified",
         project_id="proj",
-        title="Legacy Req",
+        title="Unverified",
         created_at="2026-12-16T10:00:00+00:00",
         approved_at="2026-12-16T10:01:00+00:00",
         candidates=[],
         sources=[],
         plan=plan,
     )
-    untrusted_summary = E2eRunSummary(
-        e2e_run_id="legacy-untrusted-1",
+    store.create(rec)
+    unverified_run = E2eRunSummary(
+        e2e_run_id="unverified-1",
         sequence=1,
-        requirement_id="req_legacy",
+        requirement_id="req_unverified",
         repo_id="web-app",
         purpose="acceptance",
         origin="imported",
@@ -764,92 +708,17 @@ def test_b18_b20_b26_legacy_untrusted_report_migration_and_atomic_rollback(tmp_p
         started_at=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
         finished_at=datetime(2026, 12, 16, 10, 1, 0, tzinfo=timezone.utc),
     )
-    from agentforge.e2e.models import E2eRunDetail
-
-    untrusted_detail = E2eRunDetail(
-        summary=untrusted_summary,
-        cases=_sample_report(run_id="legacy-untrusted-1", requirement_id="req_legacy", snapshot=snap).cases,
-    )
-    w1 = E2eWaiverRecord(
-        requirement_id="req_legacy",
-        waiver_id="wvr_dup_1",
-        reason="dup 1",
-        waived_at=datetime(2026, 12, 16, 10, 2, 0, tzinfo=timezone.utc),
-        snapshot=snap,
-    )
-    w2 = E2eWaiverRecord(
-        requirement_id="req_legacy",
-        waiver_id="wvr_dup_2",
-        reason="dup 2",
-        waived_at=datetime(2026, 12, 16, 10, 3, 0, tzinfo=timezone.utc),
-        snapshot=snap,
-    )
-
-    with sqlite3.connect(db_path) as conn:
-        conn.executescript("""
-            CREATE TABLE business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE e2e_runs (
-                e2e_run_id TEXT PRIMARY KEY,
-                requirement_id TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                summary_json TEXT NOT NULL,
-                detail_json TEXT,
-                UNIQUE(requirement_id, sequence)
-            );
-            CREATE TABLE e2e_waivers (
-                waiver_id TEXT PRIMARY KEY,
-                requirement_id TEXT NOT NULL,
-                payload TEXT NOT NULL
-            );
-        """)
-        conn.execute("INSERT INTO requirements VALUES (?, ?)", ("req_legacy", rec.model_dump_json()))
-        conn.execute(
-            "INSERT INTO e2e_runs VALUES (?, ?, ?, ?, ?)",
-            ("legacy-untrusted-1", "req_legacy", 1, untrusted_summary.model_dump_json(), untrusted_detail.model_dump_json()),
-        )
-        conn.execute("INSERT INTO e2e_waivers VALUES (?, ?, ?)", ("wvr_dup_1", "req_legacy", w1.model_dump_json()))
-        conn.execute("INSERT INTO e2e_waivers VALUES (?, ?, ?)", ("wvr_dup_2", "req_legacy", w2.model_dump_json()))
-
-    # B19: Duplicate active waivers fail unique index and roll back the ENTIRE migration atomically
-    with pytest.raises(sqlite3.IntegrityError):
-        RequirementStore(hub_dir)
-
-    with sqlite3.connect(db_path) as conn:
-        waiver_cols = {row[1] for row in conn.execute("PRAGMA table_info(e2e_waivers)").fetchall()}
-        assert "snapshot_digest" not in waiver_cols
-        assert "is_active" not in waiver_cols
-        # Deduplicate legacy active waiver and retry
-        conn.execute("DELETE FROM e2e_waivers WHERE waiver_id = ?", ("wvr_dup_2",))
-
-    # B20: Retry succeeds, backfills snapshot_digest with zero NULLs, and repeated init is idempotent
-    store = RequirementStore(hub_dir)
-    RequirementStore(hub_dir)
-    with sqlite3.connect(db_path) as conn:
-        null_cnt = conn.execute("SELECT COUNT(*) FROM e2e_waivers WHERE snapshot_digest IS NULL").fetchone()[0]
-        assert null_cnt == 0
-
-    # B18 & B26: Historical run evidence preserved, formal qualification cancelled, detail in sync
-    runs = store.list_e2e_runs("req_legacy")
-    assert len(runs) == 1
-    assert runs[0].status == "passed"
-    assert runs[0].environment_confirmed is False
-    _, detail = store.get_e2e_run("req_legacy", "legacy-untrusted-1")
-    assert detail is not None
-    assert detail.summary.environment_confirmed is False
-
-    from agentforge.e2e.acceptance import check_run_acceptance_qualification
+    store.save_e2e_run(unverified_run)
 
     ok, _, reasons = check_run_acceptance_qualification(
-        runs[0], plan.e2e_test_plan, snap, requirement_id="req_legacy"
+        unverified_run, plan.e2e_test_plan, snap, requirement_id="req_unverified"
     )
     assert ok is False
     assert "unverified_imported_report" in reasons
-    assert "environment_not_confirmed" in reasons
 
     ctrl = RequirementController(_FakeWorkflow(), store=store)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="历史不可信导入报告"):
-        ctrl.confirm_e2e_run_environment("req_legacy", "legacy-untrusted-1")
+    with pytest.raises(ValueError, match="未携带有效摘要"):
+        ctrl.confirm_e2e_run_environment("req_unverified", "unverified-1")
 
 
 @pytest.mark.asyncio
