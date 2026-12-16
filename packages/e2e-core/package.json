@@ -1,0 +1,40 @@
+{
+  "name": "@company/e2e-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentForge post-delivery E2E core runner, schemas, and Midscene/Playwright adapter",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./schemas/*": "./schemas/*"
+  },
+  "bin": {
+    "af-e2e": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/unit/*.test.js",
+    "test:integration": "npm run build && node --test dist/tests/integration/*.test.js"
+  },
+  "dependencies": {
+    "@midscene/test": "1.20.1",
+    "@midscene/web": "1.20.1",
+    "js-yaml": "4.1.0",
+    "playwright-core": "1.50.1",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "4.0.9",
+    "@types/node": "22.14.0",
+    "typescript": "5.8.3"
+  }
+}

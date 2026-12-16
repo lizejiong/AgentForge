@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "e2e_run_id": "e2e-20261216-002",
+  "requirement_id": "REQ-042",
+  "repo_id": "web-app",
+  "scope": "req",
+  "base_url": "http://localhost:3000",
+  "auth_mode": "cookie",
+  "browser_launched": true,
+  "snapshot": null,
+  "started_at": "2026-12-16T06:10:00.000Z",
+  "finished_at": "2026-12-16T06:10:12.000Z",
+  "duration_ms": 12000,
+  "counts": {
+    "total": 2,
+    "passed": 1,
+    "failed": 1,
+    "skipped": 0,
+    "error": 0
+  },
+  "cases": [
+    {
+      "case_id": "FLAKY-RETRY",
+      "slug": "FLAKY-RETRY",
+      "name": "Flaky case passes on attempt 2",
+      "ac_ids": [],
+      "tags": ["@retry"],
+      "kind": "web_ui",
+      "sensitive": false,
+      "status": "passed",
+      "duration_ms": 7000,
+      "trace_id": "af-e2e-20261216-002-FLAKY-RETRY-a2-bb22cc",
+      "error_summary": "",
+      "failed_requests": [],
+      "console_errors": [],
+      "video_status": "playable",
+      "video_path": "cases/FLAKY-RETRY/attempts/attempt-2/recording.webm",
+      "screenshot_path": null,
+      "attempts": [
+        {
+          "attempt": 1,
+          "status": "failed",
+          "duration_ms": 3500,
+          "trace_id": "af-e2e-20261216-002-FLAKY-RETRY-a1-aa11bb",
+          "error_summary": "Flaky endpoint returned 503",
+          "video_status": "playable",
+          "video_path": "cases/FLAKY-RETRY/attempts/attempt-1/recording.webm",
+          "screenshot_path": "cases/FLAKY-RETRY/attempts/attempt-1/failure.png"
+        },
+        {
+          "attempt": 2,
+          "status": "passed",
+          "duration_ms": 3500,
+          "trace_id": "af-e2e-20261216-002-FLAKY-RETRY-a2-bb22cc",
+          "error_summary": "",
+          "video_status": "playable",
+          "video_path": "cases/FLAKY-RETRY/attempts/attempt-2/recording.webm",
+          "screenshot_path": null
+        }
+      ]
+    },
+    {
+      "case_id": "BROKEN-EVIDENCE",
+      "slug": "BROKEN-EVIDENCE",
+      "name": "Broken checkout page fails with HTTP 500",
+      "ac_ids": ["AC-REFUND-002"],
+      "tags": ["@P0"],
+      "kind": "web_ui",
+      "sensitive": false,
+      "status": "failed",
+      "duration_ms": 5000,
+      "trace_id": "af-e2e-20261216-002-BROKEN-EVIDENCE-a1-cc33dd",
+      "error_summary": "HTTP 500 on /api/fail-test",
+      "failed_requests": [
+        {
+          "method": "GET",
+          "url": "http://localhost:3000/api/fail-test",
+          "status": 500,
+          "trace_id": "af-e2e-20261216-002-BROKEN-EVIDENCE-a1-cc33dd",
+          "duration_ms": 42,
+          "headers": {
+            "content-type": "application/json; charset=utf-8",
+            "x-trace-id": "af-e2e-20261216-002-BROKEN-EVIDENCE-a1-cc33dd"
+          },
+          "response_snippet": "{\"error\":\"Simulated backend crash\"}"
+        }
+      ],
+      "console_errors": ["UI_FATAL: failed to load checkout summary"],
+      "video_status": "playable",
+      "video_path": "cases/BROKEN-EVIDENCE/recording.webm",
+      "screenshot_path": "cases/BROKEN-EVIDENCE/failure.png",
+      "attempts": [
+        {
+          "attempt": 1,
+          "status": "failed",
+          "duration_ms": 5000,
+          "trace_id": "af-e2e-20261216-002-BROKEN-EVIDENCE-a1-cc33dd",
+          "error_summary": "HTTP 500 on /api/fail-test",
+          "video_status": "playable",
+          "video_path": "cases/BROKEN-EVIDENCE/recording.webm",
+          "screenshot_path": "cases/BROKEN-EVIDENCE/failure.png"
+        }
+      ]
+    }
+  ]
+}
