@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
@@ -19,6 +20,24 @@ class FeedbackSource(StrEnum):
     E2E = "e2e"
 
 
+def normalize_versions(versions: Mapping[str, str]) -> dict[str, str]:
+    """Normalize repo -> commit SHA mapping with sorted keys and stripped values."""
+    if not versions:
+        raise ValueError("versions cannot be empty")
+    normalized: dict[str, str] = {}
+    for raw_repo in versions:
+        clean_repo = raw_repo.strip()
+        clean_sha = versions[raw_repo].strip()
+        if not clean_repo:
+            raise ValueError("versions cannot contain a blank repo_id")
+        if not clean_sha:
+            raise ValueError(f"versions[{clean_repo!r}] cannot be blank")
+        if clean_repo in normalized:
+            raise ValueError(f"duplicate repo_id in versions after normalization: {clean_repo!r}")
+        normalized[clean_repo] = clean_sha
+    return {k: normalized[k] for k in sorted(normalized.keys())}
+
+
 class E2eAcceptanceSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -29,20 +48,7 @@ class E2eAcceptanceSnapshot(BaseModel):
     @field_validator("versions")
     @classmethod
     def _normalize_versions(cls, v: dict[str, str]) -> dict[str, str]:
-        if not v:
-            raise ValueError("snapshot.versions cannot be empty")
-        normalized: dict[str, str] = {}
-        for raw_repo in v:
-            clean_repo = raw_repo.strip()
-            clean_sha = v[raw_repo].strip()
-            if not clean_repo:
-                raise ValueError("snapshot.versions keys cannot be blank")
-            if not clean_sha:
-                raise ValueError(f"snapshot.versions[{clean_repo!r}] cannot be blank")
-            if clean_repo in normalized:
-                raise ValueError(f"duplicate repo_id in snapshot.versions after normalization: {clean_repo!r}")
-            normalized[clean_repo] = clean_sha
-        return {k: normalized[k] for k in sorted(normalized.keys())}
+        return normalize_versions(v)
 
 
 class E2ePlannedCase(BaseModel):
@@ -223,6 +229,8 @@ class E2eReportSummaryV1(BaseModel):
     def _validate_unique_cases_and_counts(self) -> E2eReportSummaryV1:
         seen_ids: set[str] = set()
         seen_slugs: set[str] = set()
+        if self.finished_at < self.started_at:
+            raise ValueError("finished_at cannot be earlier than started_at")
         recomputed = {"passed": 0, "failed": 0, "skipped": 0, "error": 0}
         for c in self.cases:
             if c.case_id in seen_ids:
@@ -323,7 +331,9 @@ class E2eRunSummary(BaseModel):
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None
 
-    @field_validator("matched_required_case_ids", "missing_required_case_ids", "skipped_required_case_ids")
+    @field_validator(
+        "matched_required_case_ids", "missing_required_case_ids", "skipped_required_case_ids"
+    )
     @classmethod
     def _validate_id_lists(cls, v: list[str], info: object) -> list[str]:
         field_name = getattr(info, "field_name", "case_ids")
@@ -336,12 +346,16 @@ class E2eRunSummary(BaseModel):
             if self.finished_at is not None:
                 raise ValueError(f"Non-terminal status {self.status!r} cannot have finished_at")
             if self.execution_complete:
-                raise ValueError(f"Non-terminal status {self.status!r} cannot have execution_complete=True")
+                raise ValueError(
+                    f"Non-terminal status {self.status!r} cannot have execution_complete=True"
+                )
         elif self.status in {"canceled", "timed_out", "interrupted"}:
             if self.finished_at is None:
                 raise ValueError(f"Terminal aborted status {self.status!r} must have finished_at")
             if self.execution_complete:
-                raise ValueError(f"Aborted status {self.status!r} cannot have execution_complete=True")
+                raise ValueError(
+                    f"Aborted status {self.status!r} cannot have execution_complete=True"
+                )
         else:
             # passed / failed / error
             if self.finished_at is None:
@@ -356,9 +370,17 @@ class E2eRunSummary(BaseModel):
         skipped_set = set(self.skipped_required_case_ids)
 
         if matched_set & missing_set:
-            raise ValueError("matched_required_case_ids and missing_required_case_ids must be disjoint")
+            raise ValueError(
+                "matched_required_case_ids and missing_required_case_ids must be disjoint"
+            )
         if skipped_set & missing_set:
-            raise ValueError("skipped_required_case_ids and missing_required_case_ids must be disjoint")
+            raise ValueError(
+                "skipped_required_case_ids and missing_required_case_ids must be disjoint"
+            )
+        if not skipped_set <= matched_set:
+            raise ValueError(
+                "skipped_required_case_ids must be a subset of matched_required_case_ids"
+            )
         if len(matched_set) > self.counts.total:
             raise ValueError("matched_required_case_ids count cannot exceed counts.total")
         if len(skipped_set) > self.counts.skipped:
@@ -366,12 +388,24 @@ class E2eRunSummary(BaseModel):
 
         if self.required_all_passed:
             if not matched_set:
-                raise ValueError("required_all_passed=True requires non-empty matched_required_case_ids")
+                raise ValueError(
+                    "required_all_passed=True requires non-empty matched_required_case_ids"
+                )
             if missing_set or skipped_set:
-                raise ValueError("required_all_passed=True contradicts missing or skipped required cases")
+                raise ValueError(
+                    "required_all_passed=True contradicts missing or skipped required cases"
+                )
             if len(matched_set) > self.counts.passed:
-                raise ValueError("required_all_passed=True requires counts.passed >= len(matched_required_case_ids)")
+                raise ValueError(
+                    "required_all_passed=True requires counts.passed >= len(matched_required_case_ids)"
+                )
 
+        if self.status == "passed" and (self.counts.error or self.counts.failed):
+            raise ValueError("passed status contradicts failed or error counts")
+        if self.execution_complete and self.planned_case_count != self.counts.total:
+            raise ValueError("complete execution requires planned_case_count equal to counts.total")
+        if len(matched_set - skipped_set) > self.counts.total - self.counts.skipped:
+            raise ValueError("non-skipped required cases exceed non-skipped total")
         return self
 
 
@@ -396,6 +430,7 @@ class E2eRunDetail(BaseModel):
 
 
 class E2eWaiverRecord(BaseModel):
+    requirement_id: str = Field(min_length=1)
     waiver_id: str = Field(min_length=1)
     reason: str
     waived_at: AwareDatetime

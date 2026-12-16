@@ -13,7 +13,7 @@ from agentforge.e2e.models import (
     E2eTestPlan,
     E2eWaiverRecord,
 )
-from agentforge.e2e.snapshot import compute_plan_hash, snapshots_match
+from agentforge.e2e.snapshot import compute_plan_hash, compute_snapshot_digest, snapshots_match
 
 
 def is_report_execution_complete(report: E2eReportSummaryV1) -> bool:
@@ -47,7 +47,7 @@ def is_run_execution_complete(run: E2eRunSummary) -> bool:
         return False
     if run.finished_at is None:
         return False
-    if run.planned_case_count is not None and run.counts.total != run.planned_case_count:
+    if run.planned_case_count is None or run.counts.total != run.planned_case_count:
         return False
     return True
 
@@ -58,25 +58,6 @@ def _validate_unique_sequences(runs: Sequence[E2eRunSummary]) -> None:
         if run.sequence in seen_sequences:
             raise ValueError(f"Duplicate run sequence detected: {run.sequence}")
         seen_sequences.add(run.sequence)
-
-
-def _validate_run_requirement_ownership(
-    runs: Sequence[E2eRunSummary],
-    requirement_id: str | None,
-) -> None:
-    if requirement_id is not None:
-        clean_req = requirement_id.strip()
-        if not clean_req:
-            raise ValueError("requirement_id cannot be blank")
-        for run in runs:
-            if run.requirement_id != clean_req:
-                raise ValueError(
-                    f"Run {run.e2e_run_id!r} belongs to requirement {run.requirement_id!r}, expected {clean_req!r}"
-                )
-    elif runs:
-        req_ids = {r.requirement_id for r in runs}
-        if len(req_ids) > 1:
-            raise ValueError(f"Runs belong to multiple requirements: {sorted(req_ids)}")
 
 
 def select_latest_run(
@@ -105,14 +86,18 @@ def find_active_waiver(
     Rejects duplicate `waiver_id`s or multiple active waivers for the same snapshot.
     """
     seen_ids: set[str] = set()
+    active_snapshots: set[str] = set()
     for w in waivers:
         if w.waiver_id in seen_ids:
             raise ValueError(f"Duplicate waiver_id detected: {w.waiver_id!r}")
         seen_ids.add(w.waiver_id)
+        if w.is_active:
+            digest = compute_snapshot_digest(w.snapshot)
+            if digest in active_snapshots:
+                raise ValueError("Multiple active waivers found for the same snapshot")
+            active_snapshots.add(digest)
 
     active = [w for w in waivers if w.is_active and snapshots_match(w.snapshot, snapshot)]
-    if len(active) > 1:
-        raise ValueError("Multiple active waivers found for the same snapshot")
     return active[0] if active else None
 
 
@@ -121,7 +106,7 @@ def check_run_acceptance_qualification(
     plan: E2eTestPlan,
     snapshot: E2eAcceptanceSnapshot,
     *,
-    requirement_id: str | None = None,
+    requirement_id: str,
 ) -> tuple[bool, list[str], list[str]]:
     """Validate whether a formal acceptance run satisfies every gate condition.
 
@@ -133,11 +118,16 @@ def check_run_acceptance_qualification(
     if not required_ids:
         return False, [], ["empty_required_case_ids"]
 
-    if requirement_id is not None and run.requirement_id != requirement_id:
+    if not requirement_id.strip() or run.requirement_id != requirement_id:
         reasons.append("requirement_id_mismatch")
 
     if plan.target_repo_id and run.repo_id != plan.target_repo_id:
         reasons.append("repo_id_mismatch")
+
+    if plan.target_repo_id not in snapshot.versions or snapshot.plan_hash != compute_plan_hash(
+        plan
+    ):
+        reasons.append("invalid_current_snapshot")
 
     if run.purpose != "acceptance":
         reasons.append("diagnostic_run_cannot_satisfy_acceptance")
@@ -165,6 +155,10 @@ def check_run_acceptance_qualification(
 
     matched_set = set(run.matched_required_case_ids)
     skipped_set = set(run.skipped_required_case_ids)
+    if matched_set | set(run.missing_required_case_ids) != set(required_ids):
+        reasons.append("inconsistent_required_case_ids")
+    if not skipped_set <= matched_set or len(matched_set) > run.counts.total:
+        reasons.append("invalid_required_coverage")
     missing_ids = [
         cid
         for cid in required_ids
@@ -189,7 +183,7 @@ def evaluate_e2e_acceptance(
     waivers: Sequence[E2eWaiverRecord],
     *,
     repos_ready: bool = True,
-    requirement_id: str | None = None,
+    requirement_id: str,
 ) -> E2eAcceptanceSummary:
     """Pure-function E2E acceptance gate evaluator.
 
@@ -199,9 +193,6 @@ def evaluate_e2e_acceptance(
     - Diagnostic runs never alter formal acceptance state.
     - Latest formal run is selected by monotonic `sequence`, never timestamps.
     """
-    _validate_run_requirement_ownership(runs, requirement_id)
-    _validate_unique_sequences(runs)
-
     if plan is None or not plan.enabled:
         return E2eAcceptanceSummary(
             enabled=False,
@@ -210,6 +201,14 @@ def evaluate_e2e_acceptance(
             current_snapshot=snapshot,
         )
 
+    # Identity must come from the owning requirement, never from an imported report.
+    if not requirement_id.strip():
+        raise ValueError("requirement_id cannot be blank")
+    for record in (*runs, *waivers):
+        if record.requirement_id != requirement_id:
+            raise ValueError(
+                f"Evidence belongs to requirement {record.requirement_id!r}, expected {requirement_id!r}"
+            )
     required_ids = plan.required_case_ids
     latest_run = select_latest_run(runs)
     latest_acceptance_run = select_latest_run(runs, purpose="acceptance")
@@ -241,7 +240,7 @@ def evaluate_e2e_acceptance(
         )
 
     # P0-4: Validate current snapshot integrity (non-empty versions + plan_hash match) BEFORE waiver lookup
-    if not snapshot.versions:
+    if plan.target_repo_id not in snapshot.versions:
         return E2eAcceptanceSummary(
             enabled=True,
             ready=True,
@@ -251,7 +250,7 @@ def evaluate_e2e_acceptance(
             latest_acceptance_run=latest_acceptance_run,
             required_case_ids=required_ids,
             missing_case_ids=list(required_ids),
-            reasons=["empty_snapshot_versions"],
+            reasons=["missing_target_version"],
         )
 
     expected_plan_hash = compute_plan_hash(plan)
@@ -291,12 +290,8 @@ def evaluate_e2e_acceptance(
     # No qualifying acceptance run under current snapshot yet
     if current_acceptance_run is None:
         has_prior_acceptance_or_waiver = any(
-            r.purpose == "acceptance" and not snapshots_match(r.snapshot, snapshot)
-            for r in runs
-        ) or any(
-            w.is_active and not snapshots_match(w.snapshot, snapshot)
-            for w in waivers
-        )
+            r.purpose == "acceptance" and not snapshots_match(r.snapshot, snapshot) for r in runs
+        ) or any(w.is_active and not snapshots_match(w.snapshot, snapshot) for w in waivers)
         return E2eAcceptanceSummary(
             enabled=True,
             ready=True,

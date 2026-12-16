@@ -61,7 +61,9 @@ def _sample_plan(*, reverse_cases: bool = False) -> E2eTestPlan:
 
 
 def test_golden_fixtures_parse_cleanly_in_python_models() -> None:
-    manifest_raw = json.loads((GOLDEN_DIR / "acceptance-manifest.v1.json").read_text(encoding="utf-8"))
+    manifest_raw = json.loads(
+        (GOLDEN_DIR / "acceptance-manifest.v1.json").read_text(encoding="utf-8")
+    )
     manifest = E2eAcceptanceManifestV1.model_validate(manifest_raw)
     assert manifest.requirement_id == "REQ-042"
     assert manifest.snapshot.revision == 1
@@ -131,6 +133,7 @@ def test_model_validation_constraints() -> None:
     snap = build_acceptance_snapshot({"web-app": "abc123"}, _sample_plan(), revision=1)
     with pytest.raises(ValidationError):
         E2eWaiverRecord(
+            requirement_id="REQ-1",
             waiver_id="w-1",
             reason="Verified manually",
             waived_at=datetime(2026, 12, 16, 10, 0, 0),  # naive
@@ -140,6 +143,7 @@ def test_model_validation_constraints() -> None:
     # Blank waiver reason rejected
     with pytest.raises(ValidationError, match="blank"):
         E2eWaiverRecord(
+            requirement_id="REQ-1",
             waiver_id="w-2",
             reason="   ",
             waived_at=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
@@ -212,3 +216,24 @@ def test_p1_6_case_result_enforces_attempt_sequence_and_last_status_consistency(
     bad_trace["cases"][0]["attempts"][1]["trace_id"] = "af-wrong-trace"
     with pytest.raises(ValidationError, match="last attempt trace_id"):
         E2eReportSummaryV1.model_validate(bad_trace)
+
+
+@pytest.mark.parametrize("field", ["execution_status", "planned_case_count"])
+def test_legacy_report_missing_either_proof_is_diagnostic_only(field: str) -> None:
+    raw = json.loads((GOLDEN_DIR / "summary-passed.v1.json").read_text(encoding="utf-8"))
+    del raw[field]
+    assert not is_report_execution_complete(E2eReportSummaryV1.model_validate(raw))
+
+
+def test_duplicate_attempt_number_is_invalid() -> None:
+    raw = json.loads((GOLDEN_DIR / "summary-failed-retry.v1.json").read_text(encoding="utf-8"))
+    raw["cases"][0]["attempts"][1]["attempt"] = 1
+    with pytest.raises(ValidationError, match="sequentially"):
+        E2eReportSummaryV1.model_validate(raw)
+
+
+def test_failed_case_cannot_be_hidden_in_passed_counts() -> None:
+    raw = json.loads((GOLDEN_DIR / "summary-failed-retry.v1.json").read_text(encoding="utf-8"))
+    raw["counts"] = dict(total=2, passed=2, failed=0, skipped=0, error=0)
+    with pytest.raises(ValidationError, match="recomputed"):
+        E2eReportSummaryV1.model_validate(raw)
