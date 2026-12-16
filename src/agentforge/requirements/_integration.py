@@ -393,6 +393,7 @@ class RequirementIntegrationMixin:
 
         repositories = self._frozen_repositories(record)
         custom_map = custom_instructions or {}
+        prepared_targets = []
         for repo_id in targets:
             run_id = record.run_ids.get(repo_id)
             if not run_id:
@@ -412,7 +413,15 @@ class RequirementIntegrationMixin:
                 raise ValueError(f"仓库 {repo_id} 的集成工作目录不存在，无法自动修复。")
             if not engine.git.is_clean(integ_dir):
                 raise ValueError(f"仓库 {repo_id} 的集成工作目录存在未提交修改，请先清理后再派发修复。")
+            prepared_targets.append((repo_id, run_id, ctrl, run, engine))
 
+        # Invalidate the current E2E acceptance snapshot before the first repository state mutation.
+        def _bump_e2e_revision(row: RequirementRecord) -> None:
+            row.e2e_snapshot_revision += 1
+
+        self.store.update(requirement_id, _bump_e2e_revision)
+
+        for repo_id, run_id, ctrl, run, engine in prepared_targets:
             saved_images = ctrl._save_feedback_images(run, image_payloads)
             fp = plan_by_repo.get(repo_id)
             repo_instruction = (
@@ -458,7 +467,6 @@ class RequirementIntegrationMixin:
 
         def _mark_dispatched(row: RequirementRecord) -> None:
             row.integration_review.approval = None
-            row.e2e_snapshot_revision += 1
             for fb in row.integration_review.feedbacks:
                 if fb.feedback_id == feedback_id:
                     fb.status = "dispatched"

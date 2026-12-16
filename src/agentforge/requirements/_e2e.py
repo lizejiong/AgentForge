@@ -29,13 +29,11 @@ def compute_import_digest(
     report: E2eReportSummaryV1,
     *,
     purpose: Literal["acceptance", "diagnostic"],
-    environment_confirmed: bool,
 ) -> str:
-    """Compute a deterministic SHA-256 digest of an imported E2E report and import parameters."""
+    """Compute a deterministic SHA-256 digest of an imported E2E report and purpose."""
     payload = {
         "report": report.model_dump(mode="json"),
         "purpose": purpose,
-        "environment_confirmed": environment_confirmed,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -153,7 +151,6 @@ class RequirementE2eMixin:
         import_digest = compute_import_digest(
             report,
             purpose=purpose,
-            environment_confirmed=environment_confirmed,
         )
 
         summary = E2eRunSummary(
@@ -194,6 +191,21 @@ class RequirementE2eMixin:
                     "status": saved_summary.status,
                     "execution_complete": saved_summary.execution_complete,
                     "message": f"已记录 E2E 运行 {saved_summary.e2e_run_id}（#{saved_summary.sequence}，{saved_summary.status}）",
+                },
+            )
+        return self.status(requirement_id)
+
+    def confirm_e2e_run_environment(self, requirement_id: str, e2e_run_id: str) -> RequirementStatus:
+        updated, changed = self.store.confirm_e2e_run_environment(requirement_id, e2e_run_id)
+        if changed:
+            self._event_log(requirement_id).append(
+                "requirement.e2e_environment_confirmed",
+                step_key=f"R-E2EEnv:{updated.e2e_run_id}",
+                payload={
+                    "stage": "stage3",
+                    "e2e_run_id": updated.e2e_run_id,
+                    "sequence": updated.sequence,
+                    "message": f"已确认 E2E 运行 {updated.e2e_run_id}（#{updated.sequence}）的执行环境",
                 },
             )
         return self.status(requirement_id)

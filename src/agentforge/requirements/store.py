@@ -29,11 +29,18 @@ class RequirementStore:
         )
         self.db_path = self.root / "requirements.db"
         self.root.mkdir(parents=True, exist_ok=True)
+        # Set WAL mode outside the atomic DDL/migration transaction.
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
         with self.connect(write=True) as conn:
-            conn.executescript("""
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS e2e_runs (
                     requirement_id TEXT NOT NULL,
                     e2e_run_id TEXT NOT NULL,
@@ -42,28 +49,37 @@ class RequirementStore:
                     detail_json TEXT,
                     PRIMARY KEY (requirement_id, e2e_run_id),
                     UNIQUE(requirement_id, sequence)
-                );
-                CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq
-                    ON e2e_runs (requirement_id, sequence);
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq ON e2e_runs (requirement_id, sequence)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS e2e_waivers (
                     waiver_id TEXT PRIMARY KEY,
                     requirement_id TEXT NOT NULL,
                     snapshot_digest TEXT,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     payload TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_e2e_waivers_req
-                    ON e2e_waivers (requirement_id);
-            """)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_e2e_waivers_req ON e2e_waivers (requirement_id)"
+            )
             self._migrate_e2e_tables(conn)
 
     @staticmethod
     def _migrate_e2e_tables(conn: sqlite3.Connection) -> None:
+        # Use individual conn.execute() calls (never executescript, which implicitly commits).
         run_cols = {
             row[1]: row[5] for row in conn.execute("PRAGMA table_info(e2e_runs)").fetchall()
         }
         if run_cols and run_cols.get("requirement_id", 0) == 0:
-            conn.executescript("""
+            conn.execute(
+                """
                 CREATE TABLE e2e_runs_migrated (
                     requirement_id TEXT NOT NULL,
                     e2e_run_id TEXT NOT NULL,
@@ -72,17 +88,51 @@ class RequirementStore:
                     detail_json TEXT,
                     PRIMARY KEY (requirement_id, e2e_run_id),
                     UNIQUE(requirement_id, sequence)
-                );
+                )
+                """
+            )
+            conn.execute(
+                """
                 INSERT INTO e2e_runs_migrated (
                     requirement_id, e2e_run_id, sequence, summary_json, detail_json
                 )
                 SELECT requirement_id, e2e_run_id, sequence, summary_json, detail_json
-                FROM e2e_runs;
-                DROP TABLE e2e_runs;
-                ALTER TABLE e2e_runs_migrated RENAME TO e2e_runs;
-                CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq
-                    ON e2e_runs (requirement_id, sequence);
-            """)
+                FROM e2e_runs
+                """
+            )
+            conn.execute("DROP TABLE e2e_runs")
+            conn.execute("ALTER TABLE e2e_runs_migrated RENAME TO e2e_runs")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_e2e_runs_req_seq ON e2e_runs (requirement_id, sequence)"
+            )
+
+        # Downgrade legacy imported runs lacking import_digest so untrusted historical rows
+        # remain preserved as evidence but cannot pass formal acceptance.
+        run_rows = conn.execute(
+            "SELECT requirement_id, e2e_run_id, summary_json, detail_json FROM e2e_runs"
+        ).fetchall()
+        for req_id, run_id, summary_json, detail_json in run_rows:
+            summary = E2eRunSummary.model_validate_json(summary_json)
+            if (
+                summary.origin == "imported"
+                and not summary.import_digest
+                and summary.environment_confirmed
+            ):
+                downgraded = summary.model_copy(update={"environment_confirmed": False})
+                new_detail_json = detail_json
+                if detail_json is not None:
+                    detail = E2eRunDetail.model_validate_json(detail_json)
+                    new_detail_json = detail.model_copy(
+                        update={"summary": downgraded}
+                    ).model_dump_json()
+                conn.execute(
+                    """
+                    UPDATE e2e_runs
+                    SET summary_json = ?, detail_json = ?
+                    WHERE requirement_id = ? AND e2e_run_id = ?
+                    """,
+                    (downgraded.model_dump_json(), new_detail_json, req_id, run_id),
+                )
 
         waiver_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(e2e_waivers)").fetchall()
@@ -93,18 +143,21 @@ class RequirementStore:
             conn.execute(
                 "ALTER TABLE e2e_waivers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
             )
-        if "snapshot_digest" not in waiver_cols or "is_active" not in waiver_cols:
-            rows = conn.execute("SELECT waiver_id, payload FROM e2e_waivers").fetchall()
-            for waiver_id, payload in rows:
-                waiver = E2eWaiverRecord.model_validate_json(payload)
-                conn.execute(
-                    "UPDATE e2e_waivers SET snapshot_digest = ?, is_active = ? WHERE waiver_id = ?",
-                    (
-                        compute_snapshot_digest(waiver.snapshot),
-                        1 if waiver.is_active else 0,
-                        waiver_id,
-                    ),
-                )
+
+        # Always backfill any NULL snapshot_digest rows idempotently before creating the unique index.
+        null_digest_rows = conn.execute(
+            "SELECT waiver_id, payload FROM e2e_waivers WHERE snapshot_digest IS NULL"
+        ).fetchall()
+        for waiver_id, payload in null_digest_rows:
+            waiver = E2eWaiverRecord.model_validate_json(payload)
+            conn.execute(
+                "UPDATE e2e_waivers SET snapshot_digest = ?, is_active = ? WHERE waiver_id = ?",
+                (
+                    compute_snapshot_digest(waiver.snapshot),
+                    1 if waiver.is_active else 0,
+                    waiver_id,
+                ),
+            )
 
         conn.execute(
             """
@@ -116,7 +169,7 @@ class RequirementStore:
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.db_path, timeout=5)) as conn, conn:
+        with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -212,7 +265,7 @@ class RequirementStore:
         with self.connect(write=True) as conn:
             self._load(conn, summary.requirement_id)
             existing_row = conn.execute(
-                "SELECT summary_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
                 (summary.requirement_id, summary.e2e_run_id),
             ).fetchone()
             if existing_row is not None:
@@ -221,6 +274,30 @@ class RequirementStore:
                     summary.import_digest is not None
                     and existing_summary.import_digest == summary.import_digest
                 ):
+                    if summary.environment_confirmed and not existing_summary.environment_confirmed:
+                        upgraded = existing_summary.model_copy(
+                            update={"environment_confirmed": True}
+                        )
+                        new_detail_json = existing_row[1]
+                        if new_detail_json is not None:
+                            detail = E2eRunDetail.model_validate_json(new_detail_json)
+                            new_detail_json = detail.model_copy(
+                                update={"summary": upgraded}
+                            ).model_dump_json()
+                        conn.execute(
+                            """
+                            UPDATE e2e_runs
+                            SET summary_json = ?, detail_json = ?
+                            WHERE requirement_id = ? AND e2e_run_id = ?
+                            """,
+                            (
+                                upgraded.model_dump_json(),
+                                new_detail_json,
+                                summary.requirement_id,
+                                summary.e2e_run_id,
+                            ),
+                        )
+                        return upgraded, False
                     return existing_summary, False
                 raise ValueError(
                     f"E2E 运行 {summary.e2e_run_id} 在需求 {summary.requirement_id} 下已存在且内容不一致，拒绝覆盖。"
@@ -248,6 +325,40 @@ class RequirementStore:
                 ),
             )
         return saved_summary, True
+
+    def confirm_e2e_run_environment(
+        self, requirement_id: str, e2e_run_id: str
+    ) -> tuple[E2eRunSummary, bool]:
+        """Explicitly confirm execution environment for an already-ingested E2E run."""
+        with self.connect(write=True) as conn:
+            self._load(conn, requirement_id)
+            row = conn.execute(
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id = ? AND e2e_run_id = ?",
+                (requirement_id, e2e_run_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"E2E run not found: {e2e_run_id}")
+            summary = E2eRunSummary.model_validate_json(row[0])
+            if summary.origin == "imported" and not summary.import_digest:
+                raise ValueError("历史不可信导入报告不支持直接确认环境，请重新导入完整报告。")
+            if summary.environment_confirmed:
+                return summary, False
+            updated = summary.model_copy(update={"environment_confirmed": True})
+            new_detail_json = row[1]
+            if new_detail_json is not None:
+                detail = E2eRunDetail.model_validate_json(new_detail_json)
+                new_detail_json = detail.model_copy(
+                    update={"summary": updated}
+                ).model_dump_json()
+            conn.execute(
+                """
+                UPDATE e2e_runs
+                SET summary_json = ?, detail_json = ?
+                WHERE requirement_id = ? AND e2e_run_id = ?
+                """,
+                (updated.model_dump_json(), new_detail_json, requirement_id, e2e_run_id),
+            )
+        return updated, True
 
     def save_e2e_run(
         self,

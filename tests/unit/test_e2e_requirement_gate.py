@@ -724,3 +724,402 @@ async def test_b13_b17_lifecycle_revision_bumps_and_unapproved_guard(tmp_path: P
             revised.requirement_id,
             _sample_report(run_id="run-unapproved", requirement_id=revised.requirement_id),
         )
+
+
+def test_b18_b20_b26_legacy_untrusted_report_migration_and_atomic_rollback(tmp_path: Path) -> None:
+    """B18, B19, B20, B26: Legacy untrusted imported reports lose formal qualification; duplicate active waivers roll back migration atomically."""
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    db_path = hub_dir / "requirements.db"
+
+    plan = _sample_plan(e2e_enabled=True)
+    assert plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": "a" * 40}, plan.e2e_test_plan, revision=1)
+    rec = RequirementRecord(
+        requirement_id="req_legacy",
+        project_id="proj",
+        title="Legacy Req",
+        created_at="2026-12-16T10:00:00+00:00",
+        approved_at="2026-12-16T10:01:00+00:00",
+        candidates=[],
+        sources=[],
+        plan=plan,
+    )
+    untrusted_summary = E2eRunSummary(
+        e2e_run_id="legacy-untrusted-1",
+        sequence=1,
+        requirement_id="req_legacy",
+        repo_id="web-app",
+        purpose="acceptance",
+        origin="imported",
+        status="passed",
+        counts=E2eCounts(total=1, passed=1),
+        snapshot=snap,
+        environment_confirmed=True,
+        execution_complete=True,
+        planned_case_count=1,
+        matched_required_case_ids=["REQ-1-UI"],
+        required_all_passed=True,
+        import_digest=None,
+        started_at=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
+        finished_at=datetime(2026, 12, 16, 10, 1, 0, tzinfo=timezone.utc),
+    )
+    from agentforge.e2e.models import E2eRunDetail
+
+    untrusted_detail = E2eRunDetail(
+        summary=untrusted_summary,
+        cases=_sample_report(run_id="legacy-untrusted-1", requirement_id="req_legacy", snapshot=snap).cases,
+    )
+    w1 = E2eWaiverRecord(
+        requirement_id="req_legacy",
+        waiver_id="wvr_dup_1",
+        reason="dup 1",
+        waived_at=datetime(2026, 12, 16, 10, 2, 0, tzinfo=timezone.utc),
+        snapshot=snap,
+    )
+    w2 = E2eWaiverRecord(
+        requirement_id="req_legacy",
+        waiver_id="wvr_dup_2",
+        reason="dup 2",
+        waived_at=datetime(2026, 12, 16, 10, 3, 0, tzinfo=timezone.utc),
+        snapshot=snap,
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE e2e_runs (
+                e2e_run_id TEXT PRIMARY KEY,
+                requirement_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                summary_json TEXT NOT NULL,
+                detail_json TEXT,
+                UNIQUE(requirement_id, sequence)
+            );
+            CREATE TABLE e2e_waivers (
+                waiver_id TEXT PRIMARY KEY,
+                requirement_id TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+        """)
+        conn.execute("INSERT INTO requirements VALUES (?, ?)", ("req_legacy", rec.model_dump_json()))
+        conn.execute(
+            "INSERT INTO e2e_runs VALUES (?, ?, ?, ?, ?)",
+            ("legacy-untrusted-1", "req_legacy", 1, untrusted_summary.model_dump_json(), untrusted_detail.model_dump_json()),
+        )
+        conn.execute("INSERT INTO e2e_waivers VALUES (?, ?, ?)", ("wvr_dup_1", "req_legacy", w1.model_dump_json()))
+        conn.execute("INSERT INTO e2e_waivers VALUES (?, ?, ?)", ("wvr_dup_2", "req_legacy", w2.model_dump_json()))
+
+    # B19: Duplicate active waivers fail unique index and roll back the ENTIRE migration atomically
+    with pytest.raises(sqlite3.IntegrityError):
+        RequirementStore(hub_dir)
+
+    with sqlite3.connect(db_path) as conn:
+        waiver_cols = {row[1] for row in conn.execute("PRAGMA table_info(e2e_waivers)").fetchall()}
+        assert "snapshot_digest" not in waiver_cols
+        assert "is_active" not in waiver_cols
+        # Deduplicate legacy active waiver and retry
+        conn.execute("DELETE FROM e2e_waivers WHERE waiver_id = ?", ("wvr_dup_2",))
+
+    # B20: Retry succeeds, backfills snapshot_digest with zero NULLs, and repeated init is idempotent
+    store = RequirementStore(hub_dir)
+    RequirementStore(hub_dir)
+    with sqlite3.connect(db_path) as conn:
+        null_cnt = conn.execute("SELECT COUNT(*) FROM e2e_waivers WHERE snapshot_digest IS NULL").fetchone()[0]
+        assert null_cnt == 0
+
+    # B18 & B26: Historical run evidence preserved, formal qualification cancelled, detail in sync
+    runs = store.list_e2e_runs("req_legacy")
+    assert len(runs) == 1
+    assert runs[0].status == "passed"
+    assert runs[0].environment_confirmed is False
+    _, detail = store.get_e2e_run("req_legacy", "legacy-untrusted-1")
+    assert detail is not None
+    assert detail.summary.environment_confirmed is False
+
+    from agentforge.e2e.acceptance import check_run_acceptance_qualification
+
+    ok, _, reasons = check_run_acceptance_qualification(
+        runs[0], plan.e2e_test_plan, snap, requirement_id="req_legacy"
+    )
+    assert ok is False
+    assert "unverified_imported_report" in reasons
+    assert "environment_not_confirmed" in reasons
+
+    ctrl = RequirementController(_FakeWorkflow(), store=store)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="历史不可信导入报告"):
+        ctrl.confirm_e2e_run_environment("req_legacy", "legacy-untrusted-1")
+
+
+@pytest.mark.asyncio
+async def test_b21_dispatch_integration_fix_partial_failure_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B21: Pre-validation failure leaves revision untouched; mid-dispatch failure after first mutation keeps revision bumped."""
+    from agentforge.requirements import _integration as integ_mod
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    sha_a = _init_git_repo(repo_a)
+    sha_b = _init_git_repo(repo_b)
+
+    store = RequirementStore(tmp_path / "hub")
+    store.save_project(
+        BusinessProject(
+            project_id="proj",
+            name="Multi",
+            repositories=[
+                Repository(repo_id="repo-a", path=repo_a),
+                Repository(repo_id="repo-b", path=repo_b),
+            ],
+        )
+    )
+    plan = DeliveryPlan(
+        goal="Multi-repo fix",
+        repositories=[
+            PlannedRepository(repo_id="repo-a", role="write", scope="A"),
+            PlannedRepository(repo_id="repo-b", role="write", scope="B"),
+        ],
+        requirements=[
+            RequirementItem(id="REQ-1", title="Fix", description="Fix", repo_ids=["repo-a", "repo-b"])
+        ],
+        acceptance=[
+            AcceptanceItem(
+                id="AC-1",
+                description="Works",
+                req_ids=["REQ-1"],
+                repo_ids=["repo-a", "repo-b"],
+                scope="repository",
+                required=True,
+            )
+        ],
+        e2e_test_plan=E2eTestPlan(
+            enabled=True,
+            target_repo_id="repo-a",
+            cases=[
+                E2ePlannedCase(
+                    case_id="REQ-1-E2E",
+                    ac_ids=["AC-1"],
+                    action="create",
+                    target_path="e2e/specs/req1.spec.yaml",
+                    summary="E2E",
+                    required=True,
+                    kind="web_ui",
+                )
+            ],
+        ),
+    )
+    rec = RequirementRecord(
+        requirement_id="req_multi",
+        project_id="proj",
+        title="Multi Fix",
+        created_at="2026-12-16T10:00:00+00:00",
+        approved_at="2026-12-16T10:01:00+00:00",
+        candidates=[
+            Candidate(repo_id="repo-a", base_ref="main", base_commit_sha=sha_a, path=repo_a, role="write"),
+            Candidate(repo_id="repo-b", base_ref="main", base_commit_sha=sha_b, path=repo_b, role="write"),
+        ],
+        sources=[],
+        plan=plan,
+        run_ids={"repo-a": "run_a", "repo-b": "run_b"},
+    )
+    rec.integration_review.feedbacks.append(
+        IntegrationFeedbackRecord(
+            feedback_id="fb_multi",
+            description="Broken",
+            created_at="2026-12-16T10:05:00+00:00",
+            versions={"repo-a": sha_a, "repo-b": sha_b},
+            status="triaged",
+            triage=IntegrationTriagePayload(
+                classification="multi_repo",
+                root_cause_summary="Broken",
+                affected_repos=["repo-a", "repo-b"],
+                recommended_next_step="fix_repo",
+                fix_plans=[],
+            ),
+        )
+    )
+    store.create(rec)
+
+    integ_a = tmp_path / "integ_a"
+    integ_b = tmp_path / "integ_b"
+    integ_a.mkdir()
+    integ_b.mkdir()
+    mutated: list[str] = []
+
+    def _make_ctrl(repo_id: str, integ_dir: Path, *, fail_on_launch: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(
+            store=SimpleNamespace(
+                get_run=lambda rid: SimpleNamespace(run_slug=f"slug-{repo_id}", current_cycle=1),
+                update_run=lambda rid, **kw: mutated.append(repo_id),
+            ),
+            _engine_for_run=lambda run: SimpleNamespace(
+                run_lock_file=lambda slug: tmp_path / f"{repo_id}.lock",
+                event_log_path=lambda slug: tmp_path / f"{repo_id}.events.jsonl",
+                git=SimpleNamespace(
+                    integration_dir=lambda slug: integ_dir,
+                    is_clean=lambda d: repo_id != "repo-b",
+                ),
+            ),
+            _save_feedback_images=lambda run, imgs: [],
+            launch_background=(
+                (lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("launch crash")))
+                if fail_on_launch
+                else (lambda *a, **kw: None)
+            ),
+        )
+
+    controller = RequirementController(_FakeWorkflow(), store=store)  # type: ignore[arg-type]
+    controller._controllers[repo_a.resolve()] = _make_ctrl("repo-a", integ_a)  # type: ignore[assignment]
+    controller._controllers[repo_b.resolve()] = _make_ctrl("repo-b", integ_b)  # type: ignore[assignment]
+    monkeypatch.setattr(
+        integ_mod,
+        "inspect_run_lock",
+        lambda *a, **kw: SimpleNamespace(locked=False, owner_pid=None, possibly_stuck=False),
+    )
+
+    # Pre-validation failure on repo-b: neither repo mutated, revision stays 1
+    with pytest.raises(ValueError, match="未提交修改"):
+        await controller.dispatch_integration_fix(
+            "req_multi", "fb_multi", repo_ids=["repo-a", "repo-b"], sync=False
+        )
+    assert mutated == []
+    assert store.get("req_multi").e2e_snapshot_revision == 1
+
+    # Now repo-b passes pre-validation, but fails during launch after repo-a is already mutated:
+    # revision MUST already be bumped to 2 before the first mutation!
+    controller._controllers[repo_b.resolve()] = _make_ctrl("repo-b", integ_b, fail_on_launch=True)  # type: ignore[assignment]
+    controller._controllers[repo_b.resolve()].store  # type: ignore[attr-defined]
+    # Make repo-b clean for pre-validation
+    controller._controllers[repo_b.resolve()]._engine_for_run = lambda run: SimpleNamespace(  # type: ignore[attr-defined]
+        run_lock_file=lambda slug: tmp_path / "repo-b.lock",
+        event_log_path=lambda slug: tmp_path / "repo-b.events.jsonl",
+        git=SimpleNamespace(integration_dir=lambda slug: integ_b, is_clean=lambda d: True),
+    )
+    with pytest.raises(RuntimeError, match="launch crash"):
+        await controller.dispatch_integration_fix(
+            "req_multi", "fb_multi", repo_ids=["repo-a", "repo-b"], sync=False
+        )
+    assert "repo-a" in mutated
+    assert store.get("req_multi").e2e_snapshot_revision == 2
+
+
+@pytest.mark.asyncio
+async def test_b22_b25_b26_environment_confirmation_and_purpose_conflict(tmp_path: Path) -> None:
+    """B22, B25, B26: Unconfirmed formal report can be confirmed via API or re-import without downgrade; purpose change conflicts."""
+    _, controller, test_app, _, verified_sha = _setup_controller(tmp_path)
+    plan = controller.store.get("req_e2e_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": verified_sha}, plan.e2e_test_plan, revision=1)
+    rep = _sample_report(run_id="run-confirm-1", snapshot=snap, passed=True)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=test_app),
+        base_url="http://testserver",
+    ) as api:
+        # Import with default environment_confirmed=False
+        r1 = await api.post(
+            "/api/requirements/req_e2e_1/e2e/import",
+            json={"report": rep.model_dump(mode="json"), "purpose": "acceptance"},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["e2e_acceptance"]["status"] == "failed"
+
+        # B25: Re-importing same run_id with different purpose ("diagnostic") conflicts
+        r_conflict = await api.post(
+            "/api/requirements/req_e2e_1/e2e/import",
+            json={"report": rep.model_dump(mode="json"), "purpose": "diagnostic"},
+        )
+        assert r_conflict.status_code == 422
+
+        # B22 + B26: Confirm environment via dedicated endpoint -> passes, sequence stays 1, detail synced
+        r_conf = await api.post("/api/requirements/req_e2e_1/e2e/runs/run-confirm-1/confirm-environment")
+        assert r_conf.status_code == 200
+        assert r_conf.json()["e2e_acceptance"]["status"] == "passed"
+        assert r_conf.json()["status"] == "accepted"
+        assert r_conf.json()["e2e_acceptance"]["latest_run"]["sequence"] == 1
+        detail = (await api.get("/api/requirements/req_e2e_1/e2e/runs/run-confirm-1")).json()
+        assert detail["detail"]["summary"]["environment_confirmed"] is True
+
+        # Re-importing with default environment_confirmed=False never downgrades True -> False
+        r_reimport = await api.post(
+            "/api/requirements/req_e2e_1/e2e/import",
+            json={"report": rep.model_dump(mode="json"), "purpose": "acceptance"},
+        )
+        assert r_reimport.status_code == 200
+        assert r_reimport.json()["e2e_acceptance"]["status"] == "passed"
+        assert r_reimport.json()["e2e_acceptance"]["latest_run"]["environment_confirmed"] is True
+
+
+def test_b23_b24_real_sqlite_multiconnection_concurrency(tmp_path: Path) -> None:
+    """B23, B24: Concurrent multi-connection ingest_e2e_run and create_e2e_waiver under SQLite WAL."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, base_ctrl, _, repo_dir, verified_sha = _setup_controller(tmp_path)
+    hub_dir = store.root
+    plan = store.get("req_e2e_1").plan
+    assert plan is not None and plan.e2e_test_plan is not None
+    snap = build_acceptance_snapshot({"web-app": verified_sha}, plan.e2e_test_plan, revision=1)
+
+    # B23a: 8 concurrent threads importing distinct run_ids via separate RequirementStore connections
+    def _ingest_distinct(idx: int) -> int:
+        local_store = RequirementStore(hub_dir)
+        ctrl = RequirementController(_FakeWorkflow(), store=local_store)  # type: ignore[arg-type]
+        ctrl._controllers[repo_dir.resolve()] = base_ctrl._controllers[repo_dir.resolve()]
+        st = ctrl.import_e2e_report(
+            "req_e2e_1",
+            _sample_report(run_id=f"conc-run-{idx}", snapshot=snap, passed=True),
+            purpose="acceptance",
+            environment_confirmed=True,
+        )
+        assert st.e2e_acceptance.latest_run is not None
+        return st.e2e_acceptance.latest_run.sequence
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_ingest_distinct, range(8)))
+
+    runs = store.list_e2e_runs("req_e2e_1")
+    assert [r.sequence for r in runs] == list(range(1, 9))
+
+    # B23b: 6 concurrent threads importing the exact same run_id -> idempotent single row
+    def _ingest_same(_: int) -> int:
+        local_store = RequirementStore(hub_dir)
+        ctrl = RequirementController(_FakeWorkflow(), store=local_store)  # type: ignore[arg-type]
+        ctrl._controllers[repo_dir.resolve()] = base_ctrl._controllers[repo_dir.resolve()]
+        ctrl.import_e2e_report(
+            "req_e2e_1",
+            _sample_report(run_id="conc-shared-id", snapshot=snap, passed=True),
+            purpose="acceptance",
+            environment_confirmed=True,
+        )
+        return 1
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_ingest_same, range(6)))
+
+    all_runs = store.list_e2e_runs("req_e2e_1")
+    assert len([r for r in all_runs if r.e2e_run_id == "conc-shared-id"]) == 1
+
+    # B24: 6 concurrent threads racing to create an active waiver -> exactly 1 succeeds
+    def _race_waive(idx: int) -> str:
+        local_store = RequirementStore(hub_dir)
+        waiver = E2eWaiverRecord(
+            requirement_id="req_e2e_1",
+            waiver_id=f"wvr_conc_{idx}",
+            reason=f"race {idx}",
+            waived_at=datetime.now(timezone.utc),
+            snapshot=snap,
+        )
+        try:
+            local_store.create_e2e_waiver(waiver)
+            return "ok"
+        except ValueError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(_race_waive, range(6)))
+
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("conflict") == 5
+    assert len(store.list_e2e_waivers("req_e2e_1")) == 1

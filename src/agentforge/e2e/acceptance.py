@@ -135,6 +135,9 @@ def check_run_acceptance_qualification(
     if not snapshots_match(run.snapshot, snapshot):
         reasons.append("snapshot_mismatch")
 
+    if run.origin == "imported" and not run.import_digest:
+        reasons.append("unverified_imported_report")
+
     if not run.environment_confirmed:
         reasons.append("environment_not_confirmed")
 

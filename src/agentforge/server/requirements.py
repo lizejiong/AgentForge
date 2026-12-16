@@ -425,6 +425,11 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
                 environment_confirmed=body.environment_confirmed,
             )
 
+    @router.post("/requirements/{requirement_id}/e2e/runs/{e2e_run_id}/confirm-environment")
+    def confirm_e2e_run_environment(requirement_id: str, e2e_run_id: str):
+        with _errors():
+            return controller.confirm_e2e_run_environment(requirement_id, e2e_run_id)
+
     @router.post("/requirements/{requirement_id}/e2e/waive")
     def waive_e2e(requirement_id: str, body: WaiveE2eRequest):
         with _errors():
