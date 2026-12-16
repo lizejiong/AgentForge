@@ -631,7 +631,7 @@ export function PlanSpecSection({
       </section>
 
       {/* 1B. E2E Acceptance Plan Gate Toggle & Editor */}
-      <E2ePlanEditor plan={plan} editable={editable} onChangePlan={onChangePlan} />
+      <E2ePlanEditor requirementId={record.requirement_id} plan={plan} editable={editable} onChangePlan={onChangePlan} />
 
       {/* 2. Unified Enterprise Standard PRD Document */}
       <section className="panel prd-document-panel" aria-label="企业标准多仓 PRD">

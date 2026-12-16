@@ -88,15 +88,51 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         updated = project.model_copy(update={"e2e_config": config})
         return self.store.save_project(updated)
 
-    def _auto_resolve_e2e_feedbacks_if_passed(self, requirement_id: str) -> None:
+    def _auto_resolve_e2e_feedbacks_if_passed(
+        self,
+        requirement_id: str,
+        *,
+        triggering_run: E2eRunSummary,
+    ) -> None:
+        if triggering_run.purpose != "acceptance" or triggering_run.status != "passed":
+            return
         snap = self.status(requirement_id)
         if not (snap.e2e_acceptance.enabled and snap.e2e_acceptance.status == "passed"):
             return
+        latest = snap.e2e_acceptance.latest_acceptance_run
+        if latest is None or latest.e2e_run_id != triggering_run.e2e_run_id:
+            return
+        verify_ts = triggering_run.finished_at or triggering_run.started_at
+        runs_by_id = {r.e2e_run_id: r for r in self.store.list_e2e_runs(requirement_id)}
         resolved_ids: list[str] = []
+
+        def _is_covered(fb: object) -> bool:
+            if getattr(fb, "source", None) != "e2e" or getattr(fb, "status", None) not in (
+                "triaged",
+                "dispatched",
+            ):
+                return False
+            fb_run_id = getattr(fb, "e2e_run_id", None)
+            if fb_run_id == triggering_run.e2e_run_id:
+                return False
+            if fb_run_id and fb_run_id in runs_by_id:
+                if runs_by_id[fb_run_id].sequence >= triggering_run.sequence:
+                    return False
+            created_raw = getattr(fb, "created_at", "")
+            if created_raw:
+                try:
+                    fb_ts = datetime.fromisoformat(created_raw)
+                    if fb_ts.tzinfo is None:
+                        fb_ts = fb_ts.replace(tzinfo=timezone.utc)
+                    if fb_ts > verify_ts:
+                        return False
+                except ValueError:
+                    pass
+            return True
 
         def _apply(row: RequirementRecord) -> None:
             for fb in row.integration_review.feedbacks:
-                if fb.source == "e2e" and fb.status in ("triaged", "dispatched"):
+                if _is_covered(fb):
                     fb.status = "resolved"
                     resolved_ids.append(fb.feedback_id)
 
@@ -104,11 +140,12 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         if resolved_ids:
             self._event_log(requirement_id).append(
                 "requirement.e2e_feedback_auto_resolved",
-                step_key=f"R-E2EResolve:{resolved_ids[0]}",
+                step_key=f"R-E2EResolve:{triggering_run.e2e_run_id}:{resolved_ids[0]}",
                 payload={
                     "stage": "stage3",
+                    "e2e_run_id": triggering_run.e2e_run_id,
                     "feedback_ids": resolved_ids,
-                    "message": f"正式 E2E 复验通过，已自动关闭 {len(resolved_ids)} 条 E2E 修复反馈",
+                    "message": f"正式 E2E 复验通过（{triggering_run.e2e_run_id}），已自动关闭 {len(resolved_ids)} 条 E2E 修复反馈",
                 },
             )
 
@@ -238,7 +275,8 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
                     "message": f"已记录 E2E 运行 {saved_summary.e2e_run_id}（#{saved_summary.sequence}，{saved_summary.status}）",
                 },
             )
-        self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
+        if created and saved_summary.purpose == "acceptance" and saved_summary.status == "passed":
+            self._auto_resolve_e2e_feedbacks_if_passed(requirement_id, triggering_run=saved_summary)
         return self.status(requirement_id)
 
     def confirm_e2e_run_environment(self, requirement_id: str, e2e_run_id: str) -> RequirementStatus:
@@ -254,7 +292,8 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
                     "message": f"已确认 E2E 运行 {updated.e2e_run_id}（#{updated.sequence}）的执行环境",
                 },
             )
-        self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
+        if changed and updated.purpose == "acceptance" and updated.status == "passed":
+            self._auto_resolve_e2e_feedbacks_if_passed(requirement_id, triggering_run=updated)
         return self.status(requirement_id)
 
     def waive_e2e(self, requirement_id: str, reason: str) -> RequirementStatus:

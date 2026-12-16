@@ -235,7 +235,8 @@ class RequirementE2eExecMixin:
                     },
                 )
                 cleanup_e2e_artifacts(self.store, requirement_id)
-                self._auto_resolve_e2e_feedbacks_if_passed(requirement_id)
+                if summary.purpose == "acceptance" and summary.status == "passed":
+                    self._auto_resolve_e2e_feedbacks_if_passed(requirement_id, triggering_run=summary)
                 return summary
             except asyncio.CancelledError:
                 try:

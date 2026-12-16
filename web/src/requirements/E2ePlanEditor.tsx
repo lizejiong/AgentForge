@@ -24,8 +24,9 @@ export function validateE2ePlan(plan: DeliveryPlan): string | null {
     }
     seenIds.add(cid);
     const tp = c.target_path.trim().replace(/\\/g, "/");
-    if (!tp.startsWith("e2e/") || tp.includes("..") || tp.length <= 4) {
-      return `用例 ${cid} 的目标路径必须位于 e2e/ 目录下（例如 e2e/specs/req.spec.md）。`;
+    const validExt = tp.endsWith(".spec.yaml") || tp.endsWith(".spec.yml");
+    if (!tp.startsWith("e2e/") || tp.includes("..") || tp.length <= 4 || !validExt) {
+      return `用例 ${cid} 的目标路径必须位于 e2e/ 目录下且以 .spec.yaml 或 .spec.yml 结尾（例如 e2e/specs/requirements/<requirement_id>.spec.yaml）。`;
     }
     for (const ac of c.ac_ids) {
       if (ac && !acIds.has(ac)) {
@@ -36,13 +37,31 @@ export function validateE2ePlan(plan: DeliveryPlan): string | null {
   return null;
 }
 
-function makeDefaultCase(plan: DeliveryPlan, index: number): E2ePlannedCase {
+function normalizeRequirementSlug(requirementId: string): string {
+  const cleaned = requirementId.trim().replace(/[^A-Za-z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return cleaned || "req";
+}
+
+export function makeDefaultE2eCase(
+  plan: DeliveryPlan,
+  requirementId: string,
+  existingCases: E2ePlannedCase[],
+): E2ePlannedCase {
   const firstAc = plan.acceptance[0]?.id;
+  const reqSlug = normalizeRequirementSlug(requirementId);
+  const idPrefix = reqSlug.toUpperCase();
+  const usedIds = new Set(existingCases.map((item) => item.case_id.trim()));
+  let seq = existingCases.length + 1;
+  let candidateId = `${idPrefix}-E2E-${String(seq).padStart(3, "0")}`;
+  while (usedIds.has(candidateId)) {
+    seq += 1;
+    candidateId = `${idPrefix}-E2E-${String(seq).padStart(3, "0")}`;
+  }
   return {
-    case_id: `E2E-${String(index).padStart(3, "0")}`,
+    case_id: candidateId,
     ac_ids: firstAc ? [firstAc] : [],
     action: "create",
-    target_path: "e2e/specs/req.spec.md",
+    target_path: `e2e/specs/requirements/${reqSlug}.spec.yaml`,
     summary: "核心业务端到端主流程验收",
     required: true,
     kind: "web_ui",
@@ -50,14 +69,18 @@ function makeDefaultCase(plan: DeliveryPlan, index: number): E2ePlannedCase {
 }
 
 export function E2ePlanEditor({
+  requirementId,
   plan,
   editable,
   onChangePlan,
 }: {
+  requirementId: string;
   plan: DeliveryPlan;
   editable: boolean;
   onChangePlan: (next: DeliveryPlan) => void;
 }) {
+  const reqSlug = normalizeRequirementSlug(requirementId);
+  const idPrefix = reqSlug.toUpperCase();
   const writableRepos = plan.repositories.filter((r) => r.role === "write").map((r) => r.repo_id);
   const allAcIds = plan.acceptance.map((a) => a.id);
   const e2e: E2eTestPlan = plan.e2e_test_plan ?? {
@@ -81,7 +104,7 @@ export function E2ePlanEditor({
         e2e.target_repo_id && writableRepos.includes(e2e.target_repo_id)
           ? e2e.target_repo_id
           : (writableRepos[0] ?? null);
-      const cases = e2e.cases.length > 0 ? e2e.cases : [makeDefaultCase(plan, 1)];
+      const cases = e2e.cases.length > 0 ? e2e.cases : [makeDefaultE2eCase(plan, requirementId, [])];
       patchE2e({ ...e2e, enabled: true, target_repo_id: targetRepo, cases });
     } else {
       patchE2e({ ...e2e, enabled: false });
@@ -105,7 +128,7 @@ export function E2ePlanEditor({
   const addCase = () => {
     patchE2e({
       ...e2e,
-      cases: [...e2e.cases, makeDefaultCase(plan, e2e.cases.length + 1)],
+      cases: [...e2e.cases, makeDefaultE2eCase(plan, requirementId, e2e.cases)],
     });
   };
 
@@ -220,7 +243,7 @@ export function E2ePlanEditor({
                       <input
                         aria-label="用例 ID"
                         value={c.case_id}
-                        placeholder="E2E-001"
+                        placeholder={`${idPrefix}-E2E-001`}
                         onChange={(e) => updateCase(idx, { case_id: e.target.value })}
                       />
                       <select
@@ -247,7 +270,7 @@ export function E2ePlanEditor({
                       <input
                         aria-label="目标文件路径"
                         value={c.target_path}
-                        placeholder="e2e/specs/req.spec.md"
+                        placeholder={`e2e/specs/requirements/${reqSlug}.spec.yaml`}
                         onChange={(e) => updateCase(idx, { target_path: e.target.value })}
                       />
                       <div className="inline-actions" style={{ gap: 8 }}>

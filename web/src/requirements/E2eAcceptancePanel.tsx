@@ -747,6 +747,9 @@ export function E2eAcceptancePanel({
               }}
               placeholder="http://127.0.0.1:8000 或 https://staging-api.example.com"
             />
+            <span className="muted" style={{ fontSize: "0.78rem" }}>
+              将以 <code>E2E_BACKEND_URL</code> 注入 E2E Runner 与托管前端 Dev Server，便于前端同源代理（如 Vite/Webpack proxy）转发 API 并保持登录态 Cookie 同源。
+            </span>
           </label>
         </div>
 

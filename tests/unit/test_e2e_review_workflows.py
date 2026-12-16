@@ -919,9 +919,15 @@ def test_r08_web_console_contracts_and_ui_dist_integrity() -> None:
     assert "setEnvironmentConfirmed(false)" in e2e_panel
     # Stale historical snapshot guard in UI
     assert "历史快照" in e2e_panel
-    # Stage 1 E2E plan editor supports toggling and editing cases
+    # Stage 1 E2E plan editor supports toggling, editing cases, .spec.yaml/.spec.yml & requirement-scoped defaults
     assert "enabled" in plan_editor
     assert "cases" in plan_editor
+    assert "req.spec.md" not in plan_editor
+    assert "e2e/specs/requirements/" in plan_editor
+    assert ".spec.yaml" in plan_editor and ".spec.yml" in plan_editor
+    # Backend URL helper explains E2E_BACKEND_URL & same-origin proxy
+    assert "E2E_BACKEND_URL" in e2e_panel
+    assert "同源代理" in e2e_panel
     # Feedback source distinction badges in integration panel
     assert "E2E 验收反馈" in cross_panel
     assert "人工联调反馈" in cross_panel
@@ -933,3 +939,177 @@ def test_r08_web_console_contracts_and_ui_dist_integrity() -> None:
     assert "/assets/" in html
     assert any((repo_root / "src/agentforge/ui_dist/assets").glob("index-*.js"))
     assert sqlite3.sqlite_version
+
+
+# ---------------------------------------------------------------------------
+# Pre-merge fix 1: Default spec path (.spec.yaml), unique case IDs & real TS discovery
+# ---------------------------------------------------------------------------
+def test_premerge_fix1_default_spec_path_unique_ids_and_ts_discovery(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    # 1. Model rejects non-.spec.yaml/.spec.yml paths (e.g. legacy .spec.md)
+    with pytest.raises(ValidationError):
+        E2ePlannedCase(
+            case_id="REQ-1-E2E-001",
+            ac_ids=["AC-1"],
+            action="create",
+            target_path="e2e/specs/req.spec.md",
+            summary="Invalid extension",
+        )
+
+    # 2. Model accepts .spec.yaml, .spec.yml, and reuse of long-lived assets
+    reused = E2ePlannedCase(
+        case_id="CORE-CHECKOUT-001",
+        ac_ids=["AC-1"],
+        action="reuse",
+        target_path="e2e/specs/regression/checkout.spec.yml",
+        summary="Reuse existing long-lived checkout test",
+    )
+    assert reused.action == "reuse"
+
+    # 3. Two requirements in the same business repo get distinct default paths & non-colliding IDs
+    req_ids = ["req_alpha", "req_beta"]
+    cases = [
+        E2ePlannedCase(
+            case_id=f"{rid.upper()}-E2E-001",
+            ac_ids=["AC-1"],
+            action="create",
+            target_path=f"e2e/specs/requirements/{rid}.spec.yaml",
+            summary=f"Default E2E case for {rid}",
+        )
+        for rid in req_ids
+    ]
+    assert len({c.case_id for c in cases}) == 2
+    assert len({c.target_path for c in cases}) == 2
+
+    # 4. Real TS @company/e2e-core spec discovery recognizes the default requirement spec files
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[2]
+    ts_parser_js = repo_root / "packages/e2e-core/dist/src/spec-parser.js"
+    ts_filter_js = repo_root / "packages/e2e-core/dist/src/filter.js"
+    if ts_parser_js.exists() and ts_filter_js.exists() and shutil.which("node"):
+        work_repo = tmp_path / "biz-repo"
+        for rid, case in zip(req_ids, cases, strict=True):
+            spec_file = work_repo / case.target_path
+            spec_file.parent.mkdir(parents=True, exist_ok=True)
+            spec_file.write_text(
+                f"""cases:
+  - name: Check {rid}
+    case_id: {case.case_id}
+    ac_ids: [AC-1]
+    kind: api_flow
+    steps:
+      - name: noop
+        action: noop
+""",
+                encoding="utf-8",
+            )
+
+        node_script = f"""
+import {{ discoverSpecFiles, parseSpecFile }} from {json.dumps(ts_parser_js.as_uri())};
+import {{ assertUniqueCases, filterCases }} from {json.dumps(ts_filter_js.as_uri())};
+
+const files = discoverSpecFiles({json.dumps(str(work_repo / "e2e" / "specs"))});
+const cases = files.flatMap((f) => parseSpecFile(f).cases);
+assertUniqueCases(cases);
+const alpha = filterCases(cases, {{ scope: "req", manifest: {{ required_case_ids: ["REQ_ALPHA-E2E-001"] }}, requirementId: "req_alpha" }});
+const beta = filterCases(cases, {{ scope: "req", manifest: {{ required_case_ids: ["REQ_BETA-E2E-001"] }}, requirementId: "req_beta" }});
+console.log(JSON.stringify({{
+  discovered: cases.map((c) => c.caseId).sort(),
+  alpha: alpha.map((c) => c.caseId),
+  beta: beta.map((c) => c.caseId),
+}}));
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        out = json.loads(proc.stdout)
+        assert out["discovered"] == ["REQ_ALPHA-E2E-001", "REQ_BETA-E2E-001"]
+        assert out["alpha"] == ["REQ_ALPHA-E2E-001"]
+        assert out["beta"] == ["REQ_BETA-E2E-001"]
+
+
+# ---------------------------------------------------------------------------
+# Pre-merge fix 2: Historical formal pass + diagnostic fail/pass must NOT
+# auto-close diagnostic feedback; only a NEW valid formal pass closes it
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_premerge_fix2_diagnostic_never_auto_closes_and_new_formal_pass_does(
+    tmp_path: Path,
+) -> None:
+    store, ctrl, _, _, _, _ = _build_env(tmp_path)
+    ctrl._run_integration_triage = AsyncMock(return_value=_make_triage())  # type: ignore[method-assign]
+
+    snap = ctrl.status("req_r1").e2e_acceptance.current_snapshot
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc)
+
+    def _report_at(run_id: str, passed: bool, offset_min: int) -> E2eReportSummaryV1:
+        r = _make_report(run_id=run_id, passed=passed, snapshot=snap)
+        finished = t0 + timedelta(minutes=offset_min)
+        return r.model_copy(update={"started_at": finished - timedelta(seconds=5), "finished_at": finished})
+
+    # 1. Historical formal acceptance passes at T+1m
+    ctrl.import_e2e_report(
+        "req_r1",
+        _report_at("e2e_hist_formal_pass", passed=True, offset_min=1),
+        purpose="acceptance",
+        environment_confirmed=True,
+    )
+    assert ctrl.status("req_r1").e2e_acceptance.status == "passed"
+
+    # 2. Subsequent diagnostic run fails at T+5m, and user creates E2E feedback
+    ctrl.import_e2e_report(
+        "req_r1",
+        _report_at("e2e_diag_fail_1", passed=False, offset_min=5),
+        purpose="diagnostic",
+        environment_confirmed=False,
+    )
+    await ctrl.submit_e2e_failure_feedback("req_r1", "e2e_diag_fail_1", note="diag bug found")
+    rec = store.get("req_r1")
+    assert rec is not None and len(rec.integration_review.feedbacks) == 1
+    diag_fb_id = rec.integration_review.feedbacks[0].feedback_id
+    assert rec.integration_review.feedbacks[0].status == "triaged"
+
+    # 3. Another diagnostic failure at T+6m MUST NOT close the pending feedback
+    ctrl.import_e2e_report(
+        "req_r1",
+        _report_at("e2e_diag_fail_2", passed=False, offset_min=6),
+        purpose="diagnostic",
+        environment_confirmed=False,
+    )
+    rec = store.get("req_r1")
+    assert rec is not None
+    assert next(f for f in rec.integration_review.feedbacks if f.feedback_id == diag_fb_id).status == "triaged"
+
+    # 4. A diagnostic pass at T+7m MUST NOT close the pending feedback either
+    ctrl.import_e2e_report(
+        "req_r1",
+        _report_at("e2e_diag_pass_3", passed=True, offset_min=7),
+        purpose="diagnostic",
+        environment_confirmed=True,
+    )
+    rec = store.get("req_r1")
+    assert rec is not None
+    assert next(f for f in rec.integration_review.feedbacks if f.feedback_id == diag_fb_id).status == "triaged"
+
+    # 5. A new formal acceptance run at now (unconfirmed first) does NOT close yet;
+    #    confirming its environment satisfies the gate for the first time and closes diag_fb_id
+    now_report = _make_report(run_id="e2e_new_formal_pass", passed=True, snapshot=snap)
+    ctrl.import_e2e_report(
+        "req_r1",
+        now_report,
+        purpose="acceptance",
+        environment_confirmed=False,
+    )
+    rec = store.get("req_r1")
+    assert rec is not None
+    assert next(f for f in rec.integration_review.feedbacks if f.feedback_id == diag_fb_id).status == "triaged"
+
+    ctrl.confirm_e2e_run_environment("req_r1", "e2e_new_formal_pass")
+    rec = store.get("req_r1")
+    assert rec is not None
+    assert next(f for f in rec.integration_review.feedbacks if f.feedback_id == diag_fb_id).status == "resolved"

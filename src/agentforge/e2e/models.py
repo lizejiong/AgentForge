@@ -82,7 +82,10 @@ class E2ePlannedCase(BaseModel):
             or len(path.parts) < 2
         ):
             raise ValueError("target_path must be a relative path under e2e/")
-        return path.as_posix()
+        posix = path.as_posix()
+        if not (posix.endswith(".spec.yaml") or posix.endswith(".spec.yml")):
+            raise ValueError("target_path must end with .spec.yaml or .spec.yml")
+        return posix
 
 
 class E2eTestPlan(BaseModel):
