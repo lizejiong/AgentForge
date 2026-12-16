@@ -1,0 +1,46 @@
+"""CLI subcommands for AgentForge E2E (`af e2e init`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+
+from agentforge.cli.views import console
+from agentforge.e2e.scaffold import DEFAULT_CORE_PACKAGE_SPEC, scaffold_e2e_repo
+
+app = typer.Typer(name="e2e", help="管理业务仓 E2E 测试脚手架与前置检查。")
+
+
+@app.command("init")
+def e2e_init(
+    repo: Optional[Path] = typer.Option(None, help="目标业务 Web 仓库路径（默认当前目录）"),
+    core_spec: str = typer.Option(
+        DEFAULT_CORE_PACKAGE_SPEC,
+        "--core-spec",
+        help="写入 package.json 的 @company/e2e-core 版本范围（禁止提交本机绝对路径）",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅预览将创建或修改的文件，不落盘"),
+    force: bool = typer.Option(False, "--force", help="覆盖已存在的模板文件（不覆盖 package.json 已有脚本）"),
+) -> None:
+    """在业务 Web 仓初始化标准 e2e/ 骨架、脚本与安全忽略规则。"""
+    root = (repo or Path.cwd()).resolve()
+    try:
+        res = scaffold_e2e_repo(root, core_spec=core_spec, dry_run=dry_run, force=force)
+    except ValueError as exc:
+        console.print(f"[red]初始化失败：[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    mode_label = "[DRY-RUN] " if res.dry_run else ""
+    console.print(f"[bold]{mode_label}E2E 脚手架完成[/bold]（包管理器：{res.package_manager}）")
+    for act in res.actions:
+        color = {"create": "green", "update": "cyan", "skip": "dim"}[act.action]
+        suffix = f" ({act.reason})" if act.reason else ""
+        console.print(f"  [{color}]{act.action.upper():6s}[/{color}] {act.path}{suffix}")
+    for warn in res.warnings:
+        console.print(f"[yellow]警告：[/yellow] {warn}")
+    if res.next_steps:
+        console.print("\n[bold]后续步骤：[/bold]")
+        for step in res.next_steps:
+            console.print(f"  - {step}")

@@ -1,0 +1,8 @@
+cases:
+  - case_id: SMOKE-HEALTH-API
+    name: Same-origin application health check (pure API, no vision model required)
+    tags: ["@P0", "@smoke"]
+    kind: api_flow
+    steps:
+      - app.healthCheck:
+          path: "/"
