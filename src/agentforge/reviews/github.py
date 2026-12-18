@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agentforge.kernel import process
 from agentforge.kernel.redactor import redact_text
 from agentforge.reviews.report import SOURCE_REPO, Review, Suggestion
 
@@ -60,7 +61,7 @@ async def _run(
     cwd: Path, argv: tuple[str, ...], *, timeout: int = 180, env_extra: dict[str, str] | None = None
 ) -> tuple[int, str, str]:
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await process.spawn(
             *argv,
             cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
@@ -71,20 +72,17 @@ async def _run(
                 "GH_PROMPT_DISABLED": "1",
                 **(env_extra or {}),
             },
-            start_new_session=True,
         )
     except FileNotFoundError as exc:
         raise ValueError(f"请安装并配置 {argv[0]} CLI。") from exc
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, 9)
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+        process.signal_group(proc.pid, force=True)
+        await proc.communicate()
         raise
+    finally:
+        process.release(proc.pid)
     return (
         proc.returncode,
         stdout.decode(errors="replace").strip(),

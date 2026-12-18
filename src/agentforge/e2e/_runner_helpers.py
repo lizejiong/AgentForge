@@ -16,6 +16,7 @@ from agentforge.e2e._runner_env import (
 from agentforge.e2e.acceptance import is_report_execution_complete
 from agentforge.e2e.models import E2eReportSummaryV1, E2eRunDetail, E2eRunStatus, E2eRunSummary
 from agentforge.e2e.snapshot import snapshots_match
+from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
@@ -28,7 +29,7 @@ from agentforge.requirements.store import RequirementStore
 
 def _write_pid_file(output_dir: Path, payload: dict[str, Any]) -> Path:
     pid_file = output_dir / "runner.pid.json"
-    pid_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_text(pid_file, json.dumps(payload, indent=2))
     return pid_file
 
 

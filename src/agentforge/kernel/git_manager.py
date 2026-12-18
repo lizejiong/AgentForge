@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agentforge.config.schema import WorktreeBootstrapConfig
+from agentforge.kernel.filesystem import remove_tree
 from agentforge.kernel.lock import find_processes_using_dir
 
 
@@ -466,7 +467,10 @@ class GitManager:
         self._unlink_bootstrap_symlinks(wt_dir, symlinks=symlinks)
         res = self._run_git(["worktree", "remove", "--force", str(wt_dir)], check=False)
         if res.returncode != 0 and wt_dir.exists():
-            shutil.rmtree(wt_dir, ignore_errors=True)
+            try:
+                remove_tree(wt_dir)
+            except OSError:
+                return False
             self._run_git(["worktree", "prune"], check=False)
 
         if branch and self.get_ref_sha(f"refs/heads/{branch}"):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,6 +34,7 @@ from agentforge.e2e.models import (
     E2eReportSummaryV1,
     E2eRunSummary,
 )
+from agentforge.kernel import process
 from agentforge.kernel.lock import (
     TerminationResult,
     get_process_start_time,
@@ -207,15 +207,14 @@ class E2eRunner:
                 cmd.extend(["--grep", config.grep])
 
             env = _build_child_env(config, cache_dir)
-            proc = await asyncio.create_subprocess_exec(
+            proc = await process.spawn(
                 *cmd,
                 cwd=str(config.worktree_path),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            pgid = os.getpgid(proc.pid)
+                )
+            pgid = proc.pid
             active = _ActiveProcess(
                 requirement_id=config.requirement_id,
                 e2e_run_id=config.e2e_run_id,
@@ -375,6 +374,8 @@ class E2eRunner:
                     pass
             raise
         finally:
+            if proc is not None:
+                process.release(proc.pid)
             self._active.pop(key, None)
             dev_reaped, dev_term_res = await asyncio.shield(dev_server.stop())
             cleanup_nm()

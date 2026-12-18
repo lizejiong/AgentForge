@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import signal
 import subprocess
 import tempfile
 import time
@@ -19,6 +18,7 @@ from agentforge.config.schema import TestReportConfig
 from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
+from agentforge.kernel import process
 from agentforge.kernel.redactor import redact_text, truncate_excerpt
 
 _SHELL_META = ("&&", "||", ";", "|", ">", "<", "$(", "`")
@@ -49,7 +49,7 @@ async def run_shell_command(
     # Use bash -lc only when shell features are needed, else exec directly
     use_shell = any(tok in command for tok in _SHELL_META)
     if use_shell:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await process.spawn(
             "bash",
             "-c",
             command,
@@ -57,18 +57,16 @@ async def run_shell_command(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
-            start_new_session=True,
             close_fds=True,
         )
     else:
         argv = shlex.split(command)
-        proc = await asyncio.create_subprocess_exec(
+        proc = await process.spawn(
             *argv,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
-            start_new_session=True,
             close_fds=True,
         )
 
@@ -79,11 +77,18 @@ async def run_shell_command(
     except asyncio.TimeoutError:
         timed_out = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            process.signal_group(proc.pid, force=True)
         except ProcessLookupError:
             pass
         stdout_b, stderr_b = await proc.communicate()
         exit_code = 124
+
+    except asyncio.CancelledError:
+        process.signal_group(proc.pid, force=True)
+        await proc.communicate()
+        raise
+    finally:
+        process.release(proc.pid)
 
     duration_ms = int((time.monotonic() - start) * 1000)
     return RawCommandResult(

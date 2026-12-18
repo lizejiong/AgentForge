@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import mimetypes
-import shutil
 import subprocess
 from pathlib import Path
+
+from agentforge.kernel.filesystem import remove_tree
 
 _FORBIDDEN_ARTIFACT_NAMES = {"runner.lock", "runner.pid.json"}
 _ARTIFACT_MEDIA_TYPES = {
@@ -31,7 +32,7 @@ def create_e2e_worktree(repo_path: Path, worktree_path: Path, commit_sha: str) -
             capture_output=True,
             check=False,
         )
-        shutil.rmtree(worktree_path, ignore_errors=True)
+        remove_tree(worktree_path)
     res = subprocess.run(
         ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(worktree_path), commit_sha],
         capture_output=True,
@@ -50,7 +51,7 @@ def remove_e2e_worktree(repo_path: Path, worktree_path: Path) -> None:
         capture_output=True,
         check=False,
     )
-    shutil.rmtree(worktree_path, ignore_errors=True)
+    remove_tree(worktree_path)
 
 
 def resolve_artifact_in_dir(report_dir: str, e2e_run_id: str, artifact_path: str) -> tuple[Path, str, str]:

@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
 )
-from agentforge.kernel import file_lock
+from agentforge.kernel import file_lock, process
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
@@ -304,16 +304,15 @@ class _ManagedDevServer:
             )
 
         log_path = self.config.output_dir / "dev-server.log"
-        self._proc = await asyncio.create_subprocess_exec(
+        self._proc = await process.spawn(
             *self.config.dev_server_command,
             cwd=str(self.config.worktree_path),
             env=_build_dev_server_env(self.config),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
         )
         self.pid = self._proc.pid
-        self.pgid = os.getpgid(self._proc.pid)
+        self.pgid = self._proc.pid
         if self._on_started is not None:
             self._on_started(self.pid, self.pgid)
         self._log_task = asyncio.create_task(self._pump_redacted_log(log_path))
@@ -347,6 +346,7 @@ class _ManagedDevServer:
                 except (TimeoutError, ProcessLookupError):
                     pass
         finally:
+            process.release(self._proc.pid)
             if self._log_task is not None:
                 try:
                     await asyncio.wait_for(self._log_task, timeout=1.0)
