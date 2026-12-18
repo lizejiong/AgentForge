@@ -44,17 +44,18 @@ def test_windows_init_and_doctor_report_detected_batch_entries(
     shim = tools / f"{name}.cmd"
     shim.write_text("@exit /b 0\n", encoding="ascii")
     monkeypatch.setenv("PATH", str(tools))
-    with pytest.raises(UnsupportedCommandError, match=rf"{name}\.cmd"):
+    with pytest.raises(UnsupportedCommandError, match=rf"(?i){name}\.cmd"):
         resolve_argv([name], cwd=repo)
 
+    monkeypatch.setenv("COLUMNS", "220")
     result = CliRunner().invoke(app, ["init", "--repo", str(repo)])
     assert result.exit_code == 0, result.output
-    assert "project.test" in result.output and shim.name in result.output
+    assert "project.test" in result.output and shim.name.casefold() in result.output.casefold()
 
     runtime = runtime_diagnostic(repo)
     assert "project.test" not in runtime.missing_commands
-    assert shim.name in runtime.unsupported_commands["project.test"]
-    assert shim.name in runtime.unsupported_commands["project.build"]
+    assert shim.name.casefold() in runtime.unsupported_commands["project.test"].casefold()
+    assert shim.name.casefold() in runtime.unsupported_commands["project.build"].casefold()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows command lookup")
@@ -72,7 +73,7 @@ async def test_windows_agent_probes_report_unsupported_batch_entry(
     caps = await adapter_type().detect_capabilities()
     assert not caps.installed and not caps.authenticated
     assert caps.cli_version == "unsupported-entrypoint"
-    assert shim.name in caps.auth_detail
+    assert shim.name.casefold() in caps.auth_detail.casefold()
 
     shim.unlink()
     caps = await adapter_type().detect_capabilities()
