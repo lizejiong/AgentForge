@@ -36,7 +36,12 @@ from agentforge.e2e.runner import (
     redact_secrets,
 )
 from agentforge.e2e.snapshot import build_acceptance_snapshot
-from agentforge.kernel.lock import RunLockBusyError, TerminationResult, get_process_start_time, is_pgid_alive
+from agentforge.kernel.lock import (
+    RunLockBusyError,
+    TerminationResult,
+    get_process_start_time,
+    is_pgid_alive,
+)
 from agentforge.requirements.models import (
     AcceptanceItem,
     DeliveryPlan,
