@@ -51,16 +51,7 @@ from agentforge.requirements.models import (
 )
 from agentforge.requirements.store import RequirementStore
 
-
-@pytest.fixture(autouse=True)
-def fake_runner_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def resolve():
-        scripts = list(tmp_path.rglob("af-e2e"))
-        if not scripts:
-            raise FileNotFoundError("Fixture Runner not installed")
-        return [sys.executable, str(scripts[0]), "run"], None
-
-    monkeypatch.setattr("agentforge.e2e.runner.resolve_runner", resolve)
+pytestmark = pytest.mark.usefixtures("fake_runner_installation")
 
 
 def _init_git_repo(path: Path) -> str:

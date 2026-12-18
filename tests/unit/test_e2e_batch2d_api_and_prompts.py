@@ -42,6 +42,8 @@ from agentforge.requirements.store import RequirementStore
 from agentforge.server.app import create_app
 from agentforge.server.requirements import build_requirement_router
 
+pytestmark = pytest.mark.usefixtures("fake_runner_installation")
+
 
 def _init_git_repo(path: Path) -> str:
     path.mkdir(parents=True, exist_ok=True)
@@ -490,7 +492,7 @@ async def test_review_fixes_csp_symlink_managed_idempotency_and_single_repo_proj
     """Regression coverage for Code Review P0/P1 fixes:
     - HTML/SVG CSP sandbox headers (no allow-same-origin) + Range FileResponse
     - Symlink escape & traversal blocked by resolve_e2e_artifact_path
-    - managed mode dev_server_command str/list normalization & empty rejection (422)
+    - managed mode dev_server_command array validation and empty rejection (422)
     - Async run_e2e(sync=False) immediately persists queued run & 404 on unknown cancel
     - Duplicate POST /feedback idempotency & single-repo cross_repo_integration projection
     """
