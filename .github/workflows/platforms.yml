@@ -59,24 +59,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and start the Compose deployment
         run: |
-          docker compose up -d --build
-          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8767/api/doctor
+          docker compose up -d --build --wait --wait-timeout 90
+          curl -fsS --retry-all-errors --retry 5 --max-time 10 http://127.0.0.1:8767/ >/dev/null
       - name: Run the public acceptance suite as the image user
         run: |
-          docker run --rm --init --shm-size=512m \
-            --cap-drop=ALL --security-opt=no-new-privileges \
-            --security-opt=seccomp=./docker/seccomp.json \
-            -e AGENTFORGE_PLATFORM_TEST=1 \
-            -v "$PWD/tests:/opt/acceptance/tests:ro" \
-            agentforge:e2e python -m pytest -o asyncio_mode=auto -q \
-            -o cache_dir=/tmp/af-pytest-cache --basetemp=/tmp/af-acceptance \
-            /opt/acceptance/tests/integration/test_e2e_batch2c_cross_language.py
-      - name: Verify state storage survives a container replacement
+          container=$(docker compose ps -q agentforge)
+          docker cp tests/integration/test_e2e_batch2c_cross_language.py "$container:/tmp/test_refund_acceptance.py"
+          docker compose exec -T -e AGENTFORGE_PLATFORM_TEST=1 agentforge python -m pytest \
+            -o asyncio_mode=auto -o cache_dir=/tmp/af-pytest-cache --basetemp=/tmp/af-demo/acceptance \
+            -q /tmp/test_refund_acceptance.py
+      - name: Verify reports and recordings survive a container replacement
         run: |
-          docker compose exec -T agentforge sh -ec 'test "$(id -u)" = 1000 && test "$(id -g)" = 1000 && printf ok > /tmp/af-demo/restart-probe'
-          docker compose up -d --force-recreate --no-build
-          docker compose exec -T agentforge sh -ec 'test "$(cat /tmp/af-demo/restart-probe)" = ok'
-          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8767/api/doctor
+          docker compose exec -T agentforge sh -ec 'test "$(id -u)" = 1000 && test "$(id -g)" = 1000'
+          runtime_before=$(docker compose exec -T agentforge cat /tmp/af-runtime-id)
+          docker compose up -d --force-recreate --no-build --wait --wait-timeout 90
+          runtime_after=$(docker compose exec -T agentforge cat /tmp/af-runtime-id)
+          test -n "$runtime_before" && test -n "$runtime_after" && test "$runtime_before" != "$runtime_after"
+          docker compose exec -T agentforge sh -ec 'find /tmp/af-demo/acceptance -name summary.json | grep -q .'
+          docker compose exec -T agentforge sh -ec 'find /tmp/af-demo/acceptance -name "*.webm" | grep -q .'
       - name: Verify console-only image
         run: |
           docker build --target console -t agentforge:console .

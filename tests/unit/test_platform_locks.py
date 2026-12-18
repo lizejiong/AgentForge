@@ -72,6 +72,19 @@ class PlatformLocks(unittest.TestCase):
         with patch.dict(os.environ, AGENTFORGE_RUNTIME_ID="second"):
             self.assertFalse(is_pid_matching(pid, token))
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux process identity")
+    def test_container_domain_file_is_used_by_new_console(self):
+        pid = os.getpid()
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "runtime-id"
+            runtime.write_text("container-1\n", encoding="ascii")
+            with patch.dict(os.environ, AGENTFORGE_RUNTIME_ID_FILE=str(runtime)):
+                token = get_process_start_time(pid)
+                self.assertIsNotNone(token)
+                self.assertTrue(is_pid_matching(pid, token))
+                runtime.write_text("container-2\n", encoding="ascii")
+                self.assertFalse(is_pid_matching(pid, token))
+
 
 class WindowsProcessTree(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows Job Object")

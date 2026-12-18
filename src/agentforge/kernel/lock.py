@@ -59,7 +59,12 @@ def get_process_start_time(pid: int) -> str | None:
                 fields = content[rparen + 2 :].split()
                 # Field 3 is index 0; field 22 (starttime) is index 19.
                 if len(fields) > 19:
-                    domain = os.environ.get("AGENTFORGE_RUNTIME_ID")
+                    domain_file = os.environ.get("AGENTFORGE_RUNTIME_ID_FILE")
+                    domain = Path(domain_file).read_text(encoding="ascii").strip() if domain_file else (
+                        os.environ.get("AGENTFORGE_RUNTIME_ID")
+                    )
+                    if domain_file and not domain:
+                        return None
                     prefix = f"{domain}:" if domain else ""
                     return f"{prefix}linux:{fields[19]}"
         except OSError:

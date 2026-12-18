@@ -16,6 +16,11 @@ services:
       - delivery:/tmp/af-demo
       - codex:/home/agentforge/.codex
       - gemini:/home/agentforge/.gemini
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8767/"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     shm_size: 512m
     cap_drop:
       - ALL

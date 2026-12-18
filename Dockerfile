@@ -40,6 +40,7 @@ RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' 'pytest-asyncio>=0.24
 
 ENV AGENTFORGE_CODEX_BUNDLED=1 \
     AGENTFORGE_HUB=/tmp/af-demo/hub \
+    AGENTFORGE_RUNTIME_ID_FILE=/tmp/af-runtime-id \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 USER agentforge

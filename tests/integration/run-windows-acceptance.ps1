@@ -17,6 +17,12 @@ $env:PYTHONUTF8 = '1'
 $env:AGENTFORGE_PLATFORM_TEST = '1'
 $env:AGENTFORGE_HUB = Join-Path $PWD '.pytest_cache\hub'
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $PWD '.pytest_cache\browsers'
+# Start-Process -Credential can inherit the GitHub runner user's temp paths.
+$acceptanceTemp = Join-Path $PWD '.pytest_cache\temp'
+New-Item -ItemType Directory -Path $acceptanceTemp -Force | Out-Null
+$env:TEMP = $acceptanceTemp
+$env:TMP = $acceptanceTemp
+$env:NPM_CONFIG_CACHE = Join-Path $PWD '.pytest_cache\npm'
 & $Python -m venv .venv
 $venv = Join-Path $PWD '.venv\Scripts'
 & "$venv\python.exe" -m pip install -e '.[dev]'
