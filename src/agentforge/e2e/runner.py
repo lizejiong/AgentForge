@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,8 +16,6 @@ from agentforge.e2e._runner_env import (
     _build_dev_server_env,
     _collect_secret_values,
     _ManagedDevServer,
-    _prepare_node_modules,
-    _resolve_af_e2e_cmd,
     redact_secrets,
 )
 from agentforge.e2e._runner_helpers import (
@@ -29,12 +26,16 @@ from agentforge.e2e._runner_helpers import (
     cleanup_e2e_artifacts,
     recover_stale_e2e_runs,
 )
+from agentforge.e2e.installation import resolve_runner
 from agentforge.e2e.models import (
     E2eAcceptanceManifestV1,
     E2eCounts,
     E2eReportSummaryV1,
     E2eRunSummary,
 )
+from agentforge.kernel import process
+from agentforge.kernel.command_runner import run_command
+from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.lock import (
     TerminationResult,
     get_process_start_time,
@@ -97,9 +98,6 @@ class E2eRunner:
         secrets = _collect_secret_values({**config.env_overrides, **config.dev_server_env})
         cache_dir = config.cache_dir or (config.output_dir / "cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
-
-        def cleanup_nm() -> None:
-            return None
 
         pid_payload: dict[str, Any] = {
             "requirement_id": config.requirement_id,
@@ -165,9 +163,17 @@ class E2eRunner:
             running = saved_queued.model_copy(update={"status": "running"})
             self.store.update_e2e_run_state(running)
 
-            cleanup_nm = _prepare_node_modules(config.repo_path, config.worktree_path)
+            if (config.worktree_path / "package-lock.json").is_file():
+                install = await run_command(
+                    ["npm", "ci", "--no-audit", "--no-fund"], cwd=config.worktree_path,
+                    timeout_sec=int(config.timeout_sec),
+                )
+                atomic_text(config.output_dir / "npm-install.log", install.stdout + "\n" + install.stderr)
+                if install.exit_code:
+                    raise RuntimeError("npm ci failed in the accepted worktree. See npm-install.log.")
             await dev_server.ensure_ready()
 
+            runner_argv, expected_versions = resolve_runner()
             manifest_path: Path | None = None
             if config.snapshot is not None and config.required_case_ids:
                 manifest = E2eAcceptanceManifestV1(
@@ -175,12 +181,13 @@ class E2eRunner:
                     repo_id=config.repo_id,
                     snapshot=config.snapshot,
                     required_case_ids=config.required_case_ids,
+                    expected_versions=expected_versions,
                 )
                 manifest_path = config.output_dir / "manifest.json"
-                manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                atomic_text(manifest_path, manifest.model_dump_json(indent=2, exclude_none=True))
 
             cmd = [
-                *_resolve_af_e2e_cmd(config.worktree_path),
+                *runner_argv,
                 "--requirement",
                 config.requirement_id,
                 "--scope",
@@ -207,15 +214,14 @@ class E2eRunner:
                 cmd.extend(["--grep", config.grep])
 
             env = _build_child_env(config, cache_dir)
-            proc = await asyncio.create_subprocess_exec(
+            proc = await process.spawn(
                 *cmd,
                 cwd=str(config.worktree_path),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            pgid = os.getpgid(proc.pid)
+                )
+            pgid = proc.pid
             active = _ActiveProcess(
                 requirement_id=config.requirement_id,
                 e2e_run_id=config.e2e_run_id,
@@ -305,6 +311,16 @@ class E2eRunner:
                     summary_path.read_text(encoding="utf-8")
                 )
                 identity_err = _validate_report_identity(config, report, proc.returncode)
+                if not identity_err and expected_versions is not None:
+                    actual = report.runtime_versions
+                    if actual is None or (actual.runner, actual.playwright) != (
+                        expected_versions.runner, expected_versions.playwright
+                    ):
+                        identity_err = "Report runtime versions do not match the installed Runner."
+                    elif config.purpose == "acceptance" and report.browser_launched and (
+                        actual.browser, actual.browser_revision
+                    ) != (expected_versions.browser, expected_versions.browser_revision):
+                        identity_err = "Report Chromium revision does not match the installed Runner."
                 if identity_err is not None:
                     finished_at = max(datetime.now(timezone.utc), started_at)
                     mismatch_summary = running.model_copy(
@@ -375,9 +391,10 @@ class E2eRunner:
                     pass
             raise
         finally:
+            if proc is not None:
+                process.release(proc.pid)
             self._active.pop(key, None)
             dev_reaped, dev_term_res = await asyncio.shield(dev_server.stop())
-            cleanup_nm()
             # Only delete PID file after confirming both runner & managed dev server are reaped and clean.
             proc_reaped = proc is None or proc.returncode is not None
             pgid_clean = term_res is None or term_res.fully_clean

@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import signal
 import subprocess
 import tempfile
 import time
@@ -19,9 +18,8 @@ from agentforge.config.schema import TestReportConfig
 from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
+from agentforge.kernel import process
 from agentforge.kernel.redactor import redact_text, truncate_excerpt
-
-_SHELL_META = ("&&", "||", ";", "|", ">", "<", "$(", "`")
 
 
 @dataclass
@@ -34,8 +32,8 @@ class RawCommandResult:
     timed_out: bool = False
 
 
-async def run_shell_command(
-    command: str,
+async def run_command(
+    argv: list[str],
     cwd: Path,
     timeout_sec: int = 600,
     env_extra: dict[str, str] | None = None,
@@ -46,31 +44,14 @@ async def run_shell_command(
         env.update(env_extra)
 
     start = time.monotonic()
-    # Use bash -lc only when shell features are needed, else exec directly
-    use_shell = any(tok in command for tok in _SHELL_META)
-    if use_shell:
-        proc = await asyncio.create_subprocess_exec(
-            "bash",
-            "-c",
-            command,
-            cwd=str(cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-    else:
-        argv = shlex.split(command)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
+    proc = await process.spawn(
+        *argv,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        close_fds=True,
+    )
 
     timed_out = False
     try:
@@ -79,15 +60,22 @@ async def run_shell_command(
     except asyncio.TimeoutError:
         timed_out = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            process.signal_group(proc.pid, force=True)
         except ProcessLookupError:
             pass
         stdout_b, stderr_b = await proc.communicate()
         exit_code = 124
 
+    except asyncio.CancelledError:
+        process.signal_group(proc.pid, force=True)
+        await proc.communicate()
+        raise
+    finally:
+        process.release(proc.pid)
+
     duration_ms = int((time.monotonic() - start) * 1000)
     return RawCommandResult(
-        command=command,
+        command=shlex.join(argv),
         exit_code=exit_code,
         duration_ms=duration_ms,
         stdout=redact_text(stdout_b.decode("utf-8", errors="replace")),
@@ -96,22 +84,12 @@ async def run_shell_command(
     )
 
 
-def _is_direct_command(command: str) -> bool:
-    return not any(tok in command for tok in _SHELL_META)
-
-
-def _detect_direct_test_kind(command: str) -> str | None:
-    """Detect whitelisted direct test runner commands safe for native report flag injection."""
-    if not _is_direct_command(command):
-        return None
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return None
+def _detect_direct_test_kind(tokens: list[str]) -> str | None:
+    """Detect direct test runners that accept structured report flags."""
     if not tokens:
         return None
 
-    first = Path(tokens[0]).name
+    first = Path(tokens[0]).stem.lower()
     if first == "pytest" or (first in ("python", "python3") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"):
         return "pytest"
     if first == "go" and len(tokens) >= 2 and tokens[1] == "test":
@@ -318,12 +296,12 @@ class CommandRunner:
     def __init__(self, timeout_sec: int = 600) -> None:
         self.timeout_sec = timeout_sec
 
-    async def run_check(self, name: str, command: str, cwd: Path) -> CommandCheckResult:
-        res = await run_shell_command(command, cwd=cwd, timeout_sec=self.timeout_sec)
+    async def run_check(self, name: str, command: list[str], cwd: Path) -> CommandCheckResult:
+        res = await run_command(command, cwd=cwd, timeout_sec=self.timeout_sec)
         combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
         return CommandCheckResult(
             name=name,
-            command=command,
+            command=res.command,
             exit_code=res.exit_code,
             passed=res.exit_code == 0 and not res.timed_out,
             duration_ms=res.duration_ms,
@@ -334,10 +312,10 @@ class CommandRunner:
         self,
         run_id: str,
         verified_commit_sha: str,
-        test_cmd: str,
+        test_cmd: list[str],
         cwd: Path,
         report_cfg: TestReportConfig | None = None,
-        e2e_cmd: str | None = None,
+        e2e_cmd: list[str] | None = None,
     ) -> TestReportArtifact:
         """Tiered test evidence collection (TD §7.2):
         1. Explicit config format + output_path
@@ -357,7 +335,7 @@ class CommandRunner:
             if cfg.format != "auto" and cfg.output_path:
                 out_file = (cwd / cfg.output_path) if not Path(cfg.output_path).is_absolute() else Path(cfg.output_path)
                 removed_before, prior_snapshot = _prepare_explicit_report(out_file, cwd)
-                raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
 
                 if _is_fresh_explicit_report(out_file, removed_before, prior_snapshot):
                     if cfg.format == "junit":
@@ -382,32 +360,32 @@ class CommandRunner:
             else:
                 # Tier 2: Whitelisted direct command
                 direct_kind = _detect_direct_test_kind(test_cmd)
-                if direct_kind == "pytest" and "--junitxml" not in test_cmd:
+                if direct_kind == "pytest" and not any(arg.startswith("--junitxml") for arg in test_cmd):
                     xml_out = tmp_path / "junit.xml"
-                    aug_cmd = f"{test_cmd} --junitxml={shlex.quote(str(xml_out))}"
-                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    aug_cmd = [*test_cmd, f"--junitxml={xml_out}"]
+                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                     cases = parse_junit_xml(xml_out)
                     parse_mode = "pytest_junit" if cases else "raw_output"
-                elif direct_kind == "go_test" and "-json" not in shlex.split(test_cmd):
-                    aug_cmd = f"{test_cmd} -json"
-                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                elif direct_kind == "go_test" and "-json" not in test_cmd:
+                    aug_cmd = [*test_cmd, "-json"]
+                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                     cases = parse_go_test_json(raw_res.stdout)
                     parse_mode = "go_json" if cases else "raw_output"
-                elif direct_kind == "vitest" and "--reporter" not in test_cmd:
+                elif direct_kind == "vitest" and not any(arg.startswith("--reporter") for arg in test_cmd):
                     xml_out = tmp_path / "vitest-junit.xml"
-                    aug_cmd = f"{test_cmd} --reporter=junit --outputFile={shlex.quote(str(xml_out))}"
-                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    aug_cmd = [*test_cmd, "--reporter=junit", f"--outputFile={xml_out}"]
+                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                     cases = parse_junit_xml(xml_out)
                     parse_mode = "vitest_junit" if cases else "raw_output"
-                elif direct_kind == "jest" and "--json" not in shlex.split(test_cmd):
+                elif direct_kind == "jest" and "--json" not in test_cmd:
                     json_out = tmp_path / "jest.json"
-                    aug_cmd = f"{test_cmd} --json --outputFile={shlex.quote(str(json_out))}"
-                    raw_res = await run_shell_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    aug_cmd = [*test_cmd, "--json", f"--outputFile={json_out}"]
+                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                     cases = parse_jest_json(json_out)
                     parse_mode = "jest_json" if cases else "raw_output"
                 else:
                     # Tier 3: Verbatim raw_output
-                    raw_res = await run_shell_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
                     parse_mode = "raw_output"
 
         combined = (raw_res.stdout + ("\n" + raw_res.stderr if raw_res.stderr else "")).strip()
@@ -418,7 +396,7 @@ class CommandRunner:
         e2e_status = "NotApplicable"
         e2e_summary = ""
         if e2e_cmd:
-            e2e_res = await run_shell_command(e2e_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+            e2e_res = await run_command(e2e_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
             e2e_status = "Passed" if (e2e_res.exit_code == 0 and not e2e_res.timed_out) else "Failed"
             e2e_combined = (e2e_res.stdout + ("\n" + e2e_res.stderr if e2e_res.stderr else "")).strip()
             e2e_summary = truncate_excerpt(e2e_combined, max_bytes=2048)
@@ -433,7 +411,7 @@ class CommandRunner:
                 producer="engine:command_runner",
             ),
             verified_commit_sha=verified_commit_sha,
-            command=test_cmd,
+            command=shlex.join(test_cmd),
             exit_code=raw_res.exit_code,
             duration_ms=raw_res.duration_ms,
             parse_mode=parse_mode,  # type: ignore[arg-type]

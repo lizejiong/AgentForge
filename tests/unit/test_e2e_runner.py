@@ -51,6 +51,8 @@ from agentforge.requirements.models import (
 )
 from agentforge.requirements.store import RequirementStore
 
+pytestmark = pytest.mark.usefixtures("fake_runner_installation")
+
 
 def _init_git_repo(path: Path) -> str:
     path.mkdir(parents=True, exist_ok=True)
@@ -174,7 +176,7 @@ def _sample_summary_json(
 
 
 @pytest.mark.asyncio
-async def test_c01_cli_protocol_worktree_isolation_and_node_modules_reuse(tmp_path: Path) -> None:
+async def test_c01_cli_protocol_and_worktree_isolation(tmp_path: Path) -> None:
     """C01: Python Runner passes TS-compatible CLI flags (`--requirement`, etc.) and `E2E_*` env vars."""
     store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
     plan = store.get("req_run_1").plan

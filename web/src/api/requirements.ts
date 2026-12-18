@@ -149,7 +149,7 @@ export interface Acceptance {
   repo_ids: string[];
   req_ids: string[];
   required: boolean;
-  command: string;
+  command: string[] | null;
 }
 
 export interface Clarification {

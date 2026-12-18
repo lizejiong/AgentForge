@@ -206,6 +206,14 @@ class E2eCaseResult(BaseModel):
         return self
 
 
+class E2eRuntimeVersions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    runner: str
+    playwright: str
+    browser: str | None = None
+    browser_revision: str | None = None
+
+
 class E2eReportSummaryV1(BaseModel):
     """Python counterpart to packages/e2e-core/schemas/report-summary.v1.schema.json."""
 
@@ -219,6 +227,7 @@ class E2eReportSummaryV1(BaseModel):
     base_url: str | None = None
     auth_mode: Literal["none", "cookie", "password"] | None = None
     browser_launched: bool | None = None
+    runtime_versions: E2eRuntimeVersions | None = None
     snapshot: E2eAcceptanceSnapshot | None = None
     execution_status: Literal["completed", "interrupted"] | None = None
     planned_case_count: int | None = Field(default=None, ge=0)
@@ -269,6 +278,7 @@ class E2eAcceptanceManifestV1(BaseModel):
     repo_id: str = Field(min_length=1)
     snapshot: E2eAcceptanceSnapshot
     required_case_ids: list[str] = Field(min_length=1)
+    expected_versions: E2eRuntimeVersions | None = None
 
     @field_validator("required_case_ids")
     @classmethod

@@ -1,7 +1,7 @@
 """Deterministic AgentForge Kernel subsystems."""
 
 from agentforge.kernel.artifacts import ArtifactManager
-from agentforge.kernel.command_runner import CommandRunner, run_shell_command
+from agentforge.kernel.command_runner import CommandRunner, run_command
 from agentforge.kernel.error_signature import compute_error_signature, update_error_repeat
 from agentforge.kernel.gates import (
     CONFIG_GUIDANCE_MSG,
@@ -93,7 +93,7 @@ __all__ = [
     "run_placeholder_check",
     "run_plan_gate",
     "run_scope_guard",
-    "run_shell_command",
+    "run_command",
     "run_test_regression_guard",
     "run_test_scope_guard",
     "terminate_pgid_and_verify",

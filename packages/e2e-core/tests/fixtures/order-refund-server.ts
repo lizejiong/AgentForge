@@ -61,7 +61,7 @@ function sendJson(
  * Maintained integration test fixture simulating a same-origin Web + API Order/Refund app
  * with Cookie auth, X-Trace-Id echo, flaky retry endpoint, error endpoint, and sensitive page.
  */
-export async function startOrderRefundFixtureServer(): Promise<OrderRefundServerHandle> {
+export async function startOrderRefundFixtureServer(requestedPort = 0): Promise<OrderRefundServerHandle> {
   const sessions = new Map<string, { user: string }>();
   const orders = new Map<string, MockOrder>();
   let flakyCounter = 0;
@@ -238,7 +238,7 @@ export async function startOrderRefundFixtureServer(): Promise<OrderRefundServer
     res.end('Not Found');
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server.listen(requestedPort, '127.0.0.1', resolve));
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
 

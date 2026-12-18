@@ -71,3 +71,88 @@ class PlatformLocks(unittest.TestCase):
             self.assertTrue(is_pid_matching(pid, token))
         with patch.dict(os.environ, AGENTFORGE_RUNTIME_ID="second"):
             self.assertFalse(is_pid_matching(pid, token))
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux process identity")
+    def test_container_domain_file_is_used_by_new_console(self):
+        pid = os.getpid()
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "runtime-id"
+            runtime.write_text("container-1\n", encoding="ascii")
+            with patch.dict(os.environ, AGENTFORGE_RUNTIME_ID_FILE=str(runtime)):
+                token = get_process_start_time(pid)
+                self.assertIsNotNone(token)
+                self.assertTrue(is_pid_matching(pid, token))
+                runtime.write_text("container-2\n", encoding="ascii")
+                self.assertFalse(is_pid_matching(pid, token))
+
+
+class WindowsProcessTree(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_tree_termination_and_argv(self):
+        import asyncio
+        import json
+        import sys
+
+        import win32api
+        import win32event
+
+        from agentforge.kernel import process
+
+        async def exercise(path):
+            argv = ["中文 和空格", '"引号"', "a&b", "%PATH%", "^caret"]
+            launched = await process.spawn(
+                sys.executable,
+                "-c",
+                (
+                    "import json, subprocess, sys, time; "
+                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+                    "print(json.dumps([p.pid, sys.argv[1:]]), flush=True); time.sleep(120)"
+                ),
+                *argv,
+                cwd=path,
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                pid, actual = json.loads(await asyncio.wait_for(launched.stdout.readline(), 20))
+                self.assertEqual(actual, argv)
+                self.assertIsNotNone(get_process_start_time(pid))
+                handle = win32api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                try:
+                    process.release(launched.pid)
+                    await asyncio.wait_for(launched.wait(), 20)
+                    exited = await asyncio.to_thread(win32event.WaitForSingleObject, handle, 20000)
+                    self.assertEqual(exited, win32event.WAIT_OBJECT_0)
+                finally:
+                    handle.Close()
+            finally:
+                process.release(launched.pid)
+                await launched.wait()
+
+        with tempfile.TemporaryDirectory(prefix="af 中文 ") as tmp:
+            asyncio.run(exercise(Path(tmp)))
+
+
+class WindowsFilesystem(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "NTFS Junction")
+    def test_managed_tree_deletion_preserves_junction_target(self):
+        import subprocess
+
+        from agentforge.kernel.filesystem import remove_tree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            preserved = target / "preserve.txt"
+            preserved.write_text("keep", encoding="utf-8")
+            managed = root / "managed"
+            managed.mkdir()
+            link = managed / "link"
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True, check=True,
+            )
+            self.assertTrue(link.is_junction())
+            remove_tree(managed)
+            self.assertEqual(preserved.read_text(encoding="utf-8"), "keep")
+            self.assertFalse(managed.exists())

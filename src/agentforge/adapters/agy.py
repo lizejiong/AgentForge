@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import shutil
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +19,7 @@ from agentforge.adapters.base import (
     UsageTelemetry,
 )
 from agentforge.config.roles import ResolvedMcp
+from agentforge.kernel.process import resolve_argv
 
 _READONLY_HOOK_KEY = "__agentforge_readonly_guard__"
 _READONLY_NON_MCP_DENY_MATCHER = (
@@ -156,28 +156,15 @@ class AgyAdapter(AgentAdapter):
         self.binary = binary
 
     async def detect_capabilities(self) -> CapabilityMatrix:
-        resolved = shutil.which(self.binary)
-        if not resolved:
-            return CapabilityMatrix(
-                cli_name=self.cli_name,
-                cli_version="not-installed",
-                installed=False,
-                authenticated=False,
-                auth_detail="agy binary not found on PATH",
-                read_only_enforced=False,
-                structured_output=False,
-                session_resume=False,
-                stream_progress=False,
-                cost_telemetry=False,
-                model_selection=False,
-                reasoning_effort=False,
-                mcp_scoping=False,
-            )
+        try:
+            executable = resolve_argv([self.binary])
+        except (FileNotFoundError, ValueError) as exc:
+            return CapabilityMatrix.unavailable(self.cli_name, exc)
 
         version = "unknown"
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -199,7 +186,7 @@ class AgyAdapter(AgentAdapter):
             authenticated = True
             auth_detail = "agy OAuth token present"
         else:
-            authenticated, auth_detail = await self._probe_auth(resolved)
+            authenticated, auth_detail = await self._probe_auth(executable)
 
         stream_ok = False
         input_stream_ok = False
@@ -209,7 +196,7 @@ class AgyAdapter(AgentAdapter):
         model_ok = False
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -261,10 +248,10 @@ class AgyAdapter(AgentAdapter):
             return False
         return isinstance(data, dict) and data.get("modelProvider") == "gemini"
 
-    async def _probe_auth(self, resolved: str) -> tuple[bool, str]:
+    async def _probe_auth(self, executable: list[str]) -> tuple[bool, str]:
         probes: list[tuple[list[str], str]] = [
-            ([resolved, "usage", "--json"], "agy usage ok"),
-            ([resolved, "models"], "agy models ok"),
+            ([*executable, "usage", "--json"], "agy usage ok"),
+            ([*executable, "models"], "agy models ok"),
         ]
         last_detail = "unauthenticated"
         for idx, (cmd, ok_label) in enumerate(probes):

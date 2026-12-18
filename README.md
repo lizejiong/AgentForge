@@ -11,13 +11,9 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 
 ---
 
-## Windows 与 Docker 适配进度
+## 首批运行环境
 
-首批目标为 Windows 11 普通账号与 Docker Linux amd64。使用 Python 3.12、本地可写短路径和独立工作区。容器与宿主各自检出仓库，不共享 Git worktree。暂不验收网络盘、其他原生平台或多浏览器组合。
-
-当前改动覆盖运行锁、派发、复盘、E2E 租约及事件写入。升级前停止旧写入进程，事件写入方须统一使用新版旁路锁。Compose 启用 init，每次容器启动生成独立运行域，容器内重启控制台时应继承入口进程的环境。恢复时如进程身份无法确认，请检查残留进程及工作区后手动清理。
-
-Windows 进程树管理、独立 Runner 安装与公开退款全链路验收仍待完成。平台支持以实跑结果为准。
+团队优先使用 Windows 11 普通账号和 Docker Linux amd64。原生运行需要 Python 3.12、Git 和用户可写的本地短路径。Runner 需要 Node.js 22.19+。仓库命令使用 YAML 参数数组，Web 前端启动项使用 JSON 参数数组。
 
 ## 核心特性
 
@@ -28,7 +24,7 @@ Windows 进程树管理、独立 Runner 安装与公开退款全链路验收仍�
 2. **全程不碰用户原分支**：所有改动都在专属集成分支 `af/<run-slug>` 与临时 Worktree 中完成；只读步骤使用无软链临时 detached Worktree，并在结束时执行双层事后核对。
 3. **波内先完先合 + 崩溃幂等恢复**：
    - 同波次任务并行编码，单任务自检通过立即串行 Squash 合入集成分支；任一任务失败则保留同波已合入成果，阻断下一波与准出。
-   - 基于 POSIX 系统文件锁（`fcntl.flock`）防止双执行器并发写；按暂停原因分流的 `Reconciler` 保护审批草稿、未提交人工修改与冲突任务 Worktree；人工救火提交记为 `PENDING_REVERIFY` 强制复验原失败检查；崩溃窗口按 `run_id + pending_merge_id` 精确幂等对账。
+   - 基于跨平台系统文件锁防止双执行器并发写；按暂停原因分流的 `Reconciler` 保护审批草稿、未提交人工修改与冲突任务 Worktree；人工救火提交记为 `PENDING_REVERIFY` 强制复验原失败检查；崩溃窗口按 `run_id + pending_merge_id` 精确幂等对账。
 4. **实证准出与防假阳性门禁**：
    - Plan Gate（拓扑判环 + 波次计算 + 必选 AC 覆盖 + 同波文件重叠检测）、Scope Guard、测试改动安检（兼容同目录测试如 `*_test.go`）、测试防退化（仅扫描测试文件 Diff）、Diff 新增行密钥扫描与全链路日志脱敏。
    - 分层测试证据采集（显式配置 / `pytest` JUnit / `go test -json` / `vitest` / `jest` / `raw_output`）；当缺少结构化用例证据时确定性判定对应 AC 为 `Unverifiable` 并给出补配指引。
@@ -112,20 +108,42 @@ af cancel <run-id>         # 跨进程协作取消
 af clean                   # 清理无占用的残留 Worktree
 ```
 
+### Windows 原生运行
+
+在用户可写的短路径检出 AgentForge。用 PowerShell 运行以下命令。纯 API 用例可用 `af e2e setup --api-only` 安装 Runner。
+
+~~~powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\af.exe doctor --json --repo C:\work\orders
+.\.venv\Scripts\af.exe e2e setup
+.\.venv\Scripts\af.exe ui --repo C:\work\orders
+~~~
+
+可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。 `af init` 会提示自动探测到的不可执行命令，`af doctor --json` 将缺失命令和无法直接执行的入口分别列出。遇到仅有 `.cmd` 或 `.bat` 的工具时，请使用可直接执行的工具入口，或将项目命令配置为 Node 与对应的 JS 文件。
+
 ### Docker 本机控制台
 
-```bash
+~~~bash
 docker compose up -d --build
+docker compose exec agentforge git clone <repository-url> /workspace/orders
 docker compose exec agentforge codex login --device-auth
-```
+~~~
 
-打开 [本机工作台](http://127.0.0.1:8767/)。镜像包含 Codex CLI 和同版本的运行组件。环境检查会在文件沙箱里读取一份本地探测文件，启动失败时在工作台显示原因。
+打开 [本机工作台](http://127.0.0.1:8767/)，登记容器内仓库路径 `/workspace/orders`。默认镜像构建目标 `e2e` 随镜像安装 Node、Runner、Chromium 和 FFmpeg。只部署控制台时，设置 `AGENTFORGE_IMAGE_TARGET=console`。
 
-`AGENTFORGE_WORKSPACE` 可指定宿主机的仓库目录，容器内入口为 `/workspace`。在同一目录下放置多个仓库时，可以用 `AGENTFORGE_REPO_ROOT` 指定默认仓库的容器路径，并在工作台登记其他仓库。需求记录和 Codex 登录分别保存在命名卷，`AGENTFORGE_DATA_VOLUME` 和 `AGENTFORGE_CODEX_VOLUME` 可指定已有卷。
+检出、状态与 Agent 登录分别使用命名卷。两个目标均以 UID/GID 1000 运行。可通过 `AGENTFORGE_DATA_VOLUME` 和 `AGENTFORGE_CODEX_VOLUME` 选择已有卷。若自行配置宿主机目录挂载，启动前须保证目录对该 UID/GID 可写。宿主机和容器各自维护 Git checkout 和 worktree。
 
-构建环境已有官方 Codex 下载包时，可执行 `docker build --build-context codex_archives=/path/to/archives -t agentforge-console:local .`，然后用 `docker compose up -d --no-build` 启动。镜像构建时会校验三个归档的 SHA-256。
+有官方 Codex 归档的构建环境可用 `docker build --build-context codex_archives=/path/to/archives --target e2e -t agentforge:e2e .`，再运行 `docker compose up -d --no-build`。构建会校验 Codex 归档的 SHA-256。容器使用 init 回收子进程，每次启动生成独立运行域。进程归属或退出无法确认时，系统保留工作区和日志供排查。
 
-容器以普通用户运行。沙箱用的系统调用配置基于 Moby 默认规则，补充了创建嵌套隔离环境所需的调用。[原始配置](https://github.com/moby/profiles/blob/9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae/seccomp/default.json) · [Apache 2.0 许可](docker/seccomp-LICENSE)
+### E2E 接入和验收
+
+- 业务仓提交测试 YAML、自定义节点和可选的前端启动脚本。 `af e2e init` 默认保留 `package.json`，需要在业务仓直接开发 Runner 时再传入 `--core-spec`。使用 npm 的项目提交 `package-lock.json`，Runner 在受验 worktree 中安装业务依赖。
+- 托管模式填写 `["npm", "run", "dev"]` 形式的启动参数和就绪 URL。外部模式填写已部署地址，由运行者确认部署与受验提交一致。登录凭据在单次运行时填写。
+- Runner 随 AgentForge checkout 安装，自定义位置可用 `AGENTFORGE_E2E_RUNNER` 指定。浏览器安装与运行共用 `PLAYWRIGHT_BROWSERS_PATH`。Node 可通过 `NODE_EXTRA_CA_CERTS` 补充受信任的内部 CA。
+- 正式验收记录受验提交、必跑用例和预期 Runner 版本。报告记录实际 Runner、Playwright、浏览器版本、录屏状态与失败证据。纯 API 用例无需浏览器。
+
+仓库的公开退款测试通过需求派发执行，覆盖 API、浏览器退款、录屏、重试、敏感场景和旧快照失效。Windows 与 Docker 的实跑记录可在 GitHub Actions 查看。
 
 ### 用一条需求交付多个仓库
 
@@ -223,8 +241,8 @@ guardrails:
 
 project:
   build: null
-  lint: ruff check .
-  test: pytest                 # 直接使用 pytest / go test ./... / npx vitest run / npx jest 时自动采集结构化用例证据
+  lint: ["ruff", "check", "."]
+  test: ["python", "-m", "pytest"]  # 直接测试入口可自动采集结构化用例证据
   e2e: null
   # 若使用 npm test / make test / 自定义脚本，建议显式指定结构化报告路径，避免因 raw_output 缺少用例证据导致必选 AC 标为 Unverifiable
   test_report:

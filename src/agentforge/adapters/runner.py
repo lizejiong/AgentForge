@@ -24,6 +24,7 @@ from agentforge.adapters.base import (
 )
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
+from agentforge.kernel import process
 from agentforge.kernel.lock import (
     RunLock,
     get_process_start_time,
@@ -99,6 +100,9 @@ class InvocationRunner:
         on_session_id: Callable[[str], None] | None = None,
     ) -> InvocationResult:
         caps = await self.get_capabilities(adapter)
+
+        if not caps.installed:
+            raise AdapterCapabilityError(f"Cannot start '{adapter.cli_name}'. {caps.auth_detail}")
 
         if caps.sandbox_error:
             raise ReadOnlyCapabilityError(caps.sandbox_error)
@@ -185,7 +189,7 @@ class InvocationRunner:
             env.update(plan.env_extra)
             env.update(self.env_overrides)
 
-            proc = await asyncio.create_subprocess_exec(
+            proc = await process.spawn(
                 plan.program,
                 *plan.args,
                 cwd=str(delegation.workspace_path),
@@ -193,8 +197,7 @@ class InvocationRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                start_new_session=True,
-                close_fds=True,
+                    close_fds=True,
             )
 
             pgid = proc.pid
@@ -293,6 +296,11 @@ class InvocationRunner:
                     await watcher
                 except asyncio.CancelledError:
                     pass
+                if proc.returncode is None or process.group_alive(pgid):
+                    term = await terminate_pgid_and_verify(pgid, delegation.workspace_path)
+                    cleanup_confirmed = term.fully_clean
+                    remaining_dir_pids = term.remaining_dir_pids
+                process.release(pgid)
                 log_fp.close()
 
                 if self.run_lock is not None and cleanup_confirmed:

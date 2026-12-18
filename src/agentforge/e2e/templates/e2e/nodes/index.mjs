@@ -1,11 +1,9 @@
-import { defineNode, z } from '@company/e2e-core';
-
 /**
  * Custom deterministic business Nodes for this Web repository.
  * Principle: use Midscene AI steps for UI interactions, and use deterministic
  * Nodes below for API data seeding, backend state assertions, and cleanup.
  */
-export function createNodes() {
+export function createNodes({ defineNode, z }) {
   const healthCheck = defineNode({
     name: 'app.healthCheck',
     title: 'Verify same-origin Base URL responds cleanly',

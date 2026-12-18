@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agentforge.config.argv import Argv
+
 DEFAULT_TEST_FILE_PATTERNS: list[str] = [
     "*_test.go",
     "*.test.*",
@@ -271,22 +273,22 @@ class WorktreeBootstrapConfig(BaseModel):
     symlinks: list[str] = Field(default_factory=list)
     copies: list[str] = Field(default_factory=list)
     env_files: list[str] = Field(default_factory=list)
-    commands: list[str] = Field(default_factory=list)
+    commands: list[Argv] = Field(default_factory=list)
 
 
 class ProjectCommandsConfig(BaseModel):
     profile: str | None = None
-    build: str | None = None
-    lint: str | None = None
-    self_check: str | None = None
-    test: str | None = None
-    e2e: str | None = None
+    build: Argv | None = None
+    lint: Argv | None = None
+    self_check: Argv | None = None
+    test: Argv | None = None
+    e2e: Argv | None = None
     test_report: TestReportConfig = Field(default_factory=TestReportConfig)
     protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
     test_file_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_TEST_FILE_PATTERNS))
     worktree_bootstrap: WorktreeBootstrapConfig = Field(default_factory=WorktreeBootstrapConfig)
 
-    def effective_self_check(self) -> str | None:
+    def effective_self_check(self) -> list[str] | None:
         return self.self_check or self.test
 
 

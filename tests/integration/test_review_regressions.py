@@ -46,7 +46,7 @@ async def test_integration_worktree_bootstraps_venv_for_baseline_and_stage3(tmp_
     _write_pytest_shim(repo / ".venv" / "bin" / "pytest")
 
     detected = load_config(repo)
-    assert detected.project.test == ".venv/bin/pytest"
+    assert detected.project.test == [".venv/bin/pytest"]
     assert ".venv" in detected.project.worktree_bootstrap.symlinks
 
     def _handler(d):
@@ -100,7 +100,7 @@ async def test_final_approval_refreshes_stale_report_and_reuses_fresh_report(tmp
     counter_file = tmp_path / "test_runs.log"
     pytest_shim = tmp_path / "fakebin" / "pytest"
     _write_pytest_shim(pytest_shim, f"echo run >> {shlex.quote(str(counter_file))}\n")
-    repo = init_sample_git_repo(tmp_path / "final_approve_repo", test_cmd=str(pytest_shim))
+    repo = init_sample_git_repo(tmp_path / "final_approve_repo", test_cmd=[str(pytest_shim)])
     audit_calls = 0
 
     def _handler(d):
@@ -163,7 +163,7 @@ async def test_triage_reviews_fix_before_retesting(tmp_path: Path, review_passes
     save_config(
         repo,
         AgentForgeConfig(
-            project=ProjectCommandsConfig(test=str(pytest_shim)),
+            project=ProjectCommandsConfig(test=[str(pytest_shim)]),
             guardrails=GuardrailsConfig(max_cr_fix_rounds=1, max_triage_rounds=2),
         ),
     )

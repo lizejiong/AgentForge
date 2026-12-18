@@ -63,7 +63,7 @@ def test_project_command_detector(tmp_path: Path) -> None:
         return detect_project_config(root)
 
     py = _repo("py", {"pyproject.toml": "[project]\nname='demo'\n[tool.ruff]\n"})
-    assert (py.test, py.lint) == ("pytest", "ruff check .")
+    assert (py.test, py.lint) == (["python", "-m", "pytest"], ["ruff", "check", "."])
 
     js = _repo("js", {
         "package.json": json.dumps({
@@ -71,17 +71,17 @@ def test_project_command_detector(tmp_path: Path) -> None:
             "devDependencies": {"jest": "^29.0.0"},
         }),
     })
-    assert (js.test, js.build) == ("npm test", "npm run build")
+    assert (js.test, js.build) == (["npm", "test"], ["npm", "run", "build"])
 
     pnpm = _repo("pnpm", {
         "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
         "package.json": json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "^2.0.0"}}),
     })
-    assert pnpm.test == "pnpm test"
+    assert pnpm.test == ["pnpm", "test"]
 
     placeholder = 'echo "Error: no test specified" && exit 1'
-    assert _repo("js_vitest", {"package.json": json.dumps({"scripts": {"test": placeholder}, "devDependencies": {"vitest": "^2.0.0"}})}).test == "npx vitest run"
+    assert _repo("js_vitest", {"package.json": json.dumps({"scripts": {"test": placeholder}, "devDependencies": {"vitest": "^2.0.0"}})}).test == ["npx", "vitest", "run"]
     assert _repo("js_empty", {"package.json": json.dumps({"scripts": {"test": placeholder}})}).test is None
 
     go = _repo("go", {"go.mod": "module example.com/demo\ngo 1.22\n"})
-    assert (go.test, go.build) == ("go test ./...", "go build ./...")
+    assert (go.test, go.build) == (["go", "test", "./..."], ["go", "build", "./..."])

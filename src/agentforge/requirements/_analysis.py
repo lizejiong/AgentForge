@@ -349,7 +349,7 @@ class RequirementAnalysisMixin:
         sanitized_plan = plan.model_copy(
             update={
                 "acceptance": [
-                    ac.model_copy(update={"command": ""}) for ac in plan.acceptance
+                    ac.model_copy(update={"command": None}) for ac in plan.acceptance
                 ],
                 "clarifications": [
                     c.model_copy(update={"id": c.id.strip() or f"Q-{idx}"})

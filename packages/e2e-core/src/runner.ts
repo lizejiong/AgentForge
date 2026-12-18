@@ -17,6 +17,7 @@ import {
 } from './midscene-adapter.js';
 import { runPreflight } from './preflight.js';
 import { createDefaultArtifactHooks, writeSummaryReportAtomic } from './reporter.js';
+import { runtimeVersions } from './runtime.js';
 import {
   buildNormalizedSingleCaseYaml,
   discoverSpecFiles,
@@ -199,6 +200,7 @@ function buildSummaryReport(args: {
   manifest: AcceptanceManifestV1 | null;
   scope: E2eScope;
   needsBrowser: boolean;
+  browserVersion: string | null;
   executionStatus: E2eExecutionStatus;
   plannedCaseCount: number;
   startedAt: string;
@@ -211,6 +213,7 @@ function buildSummaryReport(args: {
     manifest,
     scope,
     needsBrowser,
+    browserVersion,
     executionStatus,
     plannedCaseCount,
     startedAt,
@@ -234,6 +237,7 @@ function buildSummaryReport(args: {
     base_url: config.baseUrl,
     auth_mode: config.authMode,
     browser_launched: needsBrowser,
+    runtime_versions: runtimeVersions(browserVersion, !config.chromePath),
     snapshot: manifest?.snapshot ?? null,
     execution_status: executionStatus,
     planned_case_count: plannedCaseCount,
@@ -307,6 +311,7 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
       manifest,
       scope,
       needsBrowser: false,
+      browserVersion: null,
       executionStatus: 'completed',
       plannedCaseCount: 0,
       startedAt,
@@ -353,10 +358,12 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
   if (needsBrowser) {
     browser = await chromium.launch({
       headless: true,
+      chromiumSandbox: process.platform === "win32",
       ...(config.chromePath ? { executablePath: config.chromePath } : {}),
     });
   }
 
+  const browserVersion = browser?.version() ?? null;
   const caseResults: E2eCaseResult[] = [];
   let suiteError: unknown = null;
 
@@ -570,6 +577,7 @@ export async function runE2eSuite(options: RunE2eSuiteOptions): Promise<E2eSumma
     manifest,
     scope,
     needsBrowser,
+    browserVersion,
     executionStatus: suiteError ? 'interrupted' : 'completed',
     plannedCaseCount: selectedCases.length,
     startedAt,

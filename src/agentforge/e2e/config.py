@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agentforge.config.argv import validate_argv
+
 _SENSITIVE_KEY_RE = re.compile(r"(SECRET|TOKEN|PASSWORD|PASS|COOKIE|API_KEY)", re.IGNORECASE)
 _URL_CREDS_RE = re.compile(r"https?://[^:@/\s]+:[^@/\s]+@")
 
@@ -76,15 +78,12 @@ class ProjectE2eConfig(BaseModel):
         field_name = getattr(info, "field_name", "env")
         return _reject_sensitive_env(v, field_name)
 
-    @field_validator("dev_server_command")
-    @classmethod
-    def _clean_cmd(cls, v: list[str]) -> list[str]:
-        return [part.strip() for part in v if part.strip()]
-
     @model_validator(mode="after")
     def _validate_managed(self) -> ProjectE2eConfig:
         if self.frontend_service_mode == "managed" and not self.dev_server_command:
             raise ValueError("项目级 E2E 配置选择 managed 模式时必须填写 dev_server_command。")
+        if self.dev_server_command:
+            validate_argv(self.dev_server_command)
         return self
 
 
@@ -143,10 +142,7 @@ def resolve_e2e_execution_env(
     resolved_cmd: list[str] | None = None
     if resolved_mode == "managed":
         raw_cmd = dev_server_command if dev_server_command is not None else proj.dev_server_command
-        cleaned_cmd = [part.strip() for part in raw_cmd if part.strip()]
-        if not cleaned_cmd:
-            raise ValueError("frontend_service_mode='managed' 必须提供非空的 dev_server_command。")
-        resolved_cmd = cleaned_cmd
+        resolved_cmd = validate_argv(raw_cmd)
 
     resolved_ready_url = _reject_url_credentials(
         (

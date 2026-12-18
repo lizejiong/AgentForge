@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import webbrowser
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +30,7 @@ from agentforge.config.loader import ensure_gitignore, save_config
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.contracts.spec import QuestionsArtifact
 from agentforge.control.controller import WorkflowController
+from agentforge.control.doctor import diagnose_project_commands
 from agentforge.kernel.lock import RunLockBusyError
 from agentforge.server.app import create_app
 
@@ -94,16 +97,25 @@ def init(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径
     cfg_path = save_config(root, cfg)
     gi_updated = ensure_gitignore(root)
     console.print(f"[green]已生成配置文件：[/green] {cfg_path}")
+    _, unsupported = diagnose_project_commands(root, detected)
+    for field, detail in unsupported.items():
+        console.print(f"{field} 无法直接执行  |  {detail}", style="yellow", markup=False)
     if gi_updated:
         console.print("[green]已更新 .gitignore[/green]（加入 .agentforge/state/ 与 .agentforge/worktrees/）")
 
 
 @app.command()
-def doctor(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径")) -> None:
-    """检查 Git 仓库健康度及 Claude Code / Codex / Antigravity (`agy`) 适配器能力矩阵。"""
-    ctrl = _controller(repo)
-    snap = asyncio.run(ctrl.doctor())
-    render_doctor(snap)
+def doctor(
+    repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径"),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON 诊断结果"),
+) -> None:
+    """检查 Git 仓库、运行环境及 Agent 适配器。"""
+    if json_output:
+        with redirect_stdout(sys.stderr):
+            snap = asyncio.run(_controller(repo).doctor())
+        typer.echo(snap.model_dump_json())
+    else:
+        render_doctor(asyncio.run(_controller(repo).doctor()))
 
 
 @app.command()

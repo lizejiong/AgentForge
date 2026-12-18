@@ -44,6 +44,21 @@ class CapabilityMatrix(BaseModel):
     reasoning_effort: bool = False
     mcp_scoping: bool = False
 
+    @classmethod
+    def unavailable(cls, cli_name: str, error: FileNotFoundError | ValueError) -> "CapabilityMatrix":
+        return cls(
+            cli_name=cli_name,
+            cli_version="not-installed" if isinstance(error, FileNotFoundError) else "unsupported-entrypoint",
+            installed=False,
+            authenticated=False,
+            auth_detail=str(error),
+            read_only_enforced=False,
+            structured_output=False,
+            session_resume=False,
+            stream_progress=False,
+            cost_telemetry=False,
+        )
+
 
 class UsageTelemetry(BaseModel):
     input_tokens: int | None = None

@@ -139,11 +139,23 @@ class RoleDiagnosticDTO(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class RuntimeDiagnostic(BaseModel):
+    system: str
+    python: str
+    repo_root: str
+    runner_path: str | None
+    browser_cache: str | None
+    tools: dict[str, dict[str, str | None]]
+    missing_commands: dict[str, str]
+    unsupported_commands: dict[str, str] = Field(default_factory=dict)
+
+
 class DoctorSnapshot(BaseModel):
     project_id: str
     project_name: str
     git_ok: bool
     git_detail: str
+    runtime: RuntimeDiagnostic | None = None
     orig_branch: str | None = None
     head_sha: str | None = None
     adapters: list[CapabilityMatrix] = Field(default_factory=list)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import mimetypes
-import shutil
+import os
 import subprocess
 from pathlib import Path
+
+from agentforge.kernel.filesystem import remove_tree
 
 _FORBIDDEN_ARTIFACT_NAMES = {"runner.lock", "runner.pid.json"}
 _ARTIFACT_MEDIA_TYPES = {
@@ -25,13 +27,8 @@ _ARTIFACT_MEDIA_TYPES = {
 
 def create_e2e_worktree(repo_path: Path, worktree_path: Path, commit_sha: str) -> None:
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
-    if worktree_path.exists():
-        subprocess.run(
-            ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(worktree_path)],
-            capture_output=True,
-            check=False,
-        )
-        shutil.rmtree(worktree_path, ignore_errors=True)
+    if worktree_path.exists() or worktree_path.is_symlink() or worktree_path.is_junction():
+        remove_e2e_worktree(repo_path, worktree_path)
     res = subprocess.run(
         ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(worktree_path), commit_sha],
         capture_output=True,
@@ -45,12 +42,19 @@ def create_e2e_worktree(repo_path: Path, worktree_path: Path, commit_sha: str) -
 
 
 def remove_e2e_worktree(repo_path: Path, worktree_path: Path) -> None:
+    if worktree_path.resolve() == repo_path.resolve() and not (
+        worktree_path.is_symlink() or worktree_path.is_junction()
+    ):
+        raise ValueError("Refusing to remove the repository checkout.")
+    if os.name == "nt":
+        remove_tree(worktree_path)
     subprocess.run(
         ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(worktree_path)],
         capture_output=True,
         check=False,
     )
-    shutil.rmtree(worktree_path, ignore_errors=True)
+    if os.name != "nt":
+        remove_tree(worktree_path)
 
 
 def resolve_artifact_in_dir(report_dir: str, e2e_run_id: str, artifact_path: str) -> tuple[Path, str, str]:

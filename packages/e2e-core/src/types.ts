@@ -33,11 +33,20 @@ export const E2eAcceptanceSnapshotSchema = z.object({
 }).strict();
 export type E2eAcceptanceSnapshot = z.infer<typeof E2eAcceptanceSnapshotSchema>;
 
+export const E2eRuntimeVersionsSchema = z.object({
+  runner: z.string().min(1),
+  playwright: z.string().min(1),
+  browser: z.string().nullable().optional(),
+  browser_revision: z.string().nullable().optional(),
+}).strict();
+export type E2eRuntimeVersions = z.infer<typeof E2eRuntimeVersionsSchema>;
+
 export const AcceptanceManifestV1Schema = z.object({
   schema_version: z.literal(REPORT_SCHEMA_VERSION),
   requirement_id: z.string().min(1),
   repo_id: z.string().min(1),
   snapshot: E2eAcceptanceSnapshotSchema,
+  expected_versions: E2eRuntimeVersionsSchema.nullable().optional(),
   required_case_ids: z.array(z.string().min(1)).min(1).refine(
     (ids) => new Set(ids).size === ids.length,
     { message: 'required_case_ids must be unique' },
@@ -115,6 +124,7 @@ export const E2eSummaryReportV1Schema = z.object({
   base_url: z.string().optional(),
   auth_mode: E2eAuthModeSchema.optional(),
   browser_launched: z.boolean().optional(),
+  runtime_versions: E2eRuntimeVersionsSchema.nullable().optional(),
   snapshot: E2eAcceptanceSnapshotSchema.nullable().optional(),
   execution_status: E2eExecutionStatusSchema.optional(),
   planned_case_count: z.number().int().min(0).optional(),

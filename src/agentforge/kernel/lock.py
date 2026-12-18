@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-import signal
 import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentforge.kernel import file_lock
+from agentforge.kernel import file_lock, process
 from agentforge.kernel.store import ActivePgidEntry, RunLockRecord, StateStore, utc_now_iso
 
 HEARTBEAT_INTERVAL_SEC = 5.0
@@ -48,6 +47,8 @@ def get_process_start_time(pid: int) -> str | None:
     On Linux, reads /proc/<pid>/stat field 22 (starttime in clock ticks since boot).
     On macOS/other POSIX, falls back to `ps -o lstart= -p <pid>`.
     """
+    if os.name == "nt":
+        return process.windows_start_time(pid)
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.is_file():
         try:
@@ -58,13 +59,18 @@ def get_process_start_time(pid: int) -> str | None:
                 fields = content[rparen + 2 :].split()
                 # Field 3 is index 0; field 22 (starttime) is index 19.
                 if len(fields) > 19:
-                    domain = os.environ.get("AGENTFORGE_RUNTIME_ID")
+                    domain_file = os.environ.get("AGENTFORGE_RUNTIME_ID_FILE")
+                    domain = Path(domain_file).read_text(encoding="ascii").strip() if domain_file else (
+                        os.environ.get("AGENTFORGE_RUNTIME_ID")
+                    )
+                    if domain_file and not domain:
+                        return None
                     prefix = f"{domain}:" if domain else ""
                     return f"{prefix}linux:{fields[19]}"
         except OSError:
             return None
 
-    if os.name == "nt" or Path("/proc/self/stat").is_file():
+    if Path("/proc/self/stat").is_file():
         return None
 
     # Fallback for macOS / non-procfs POSIX
@@ -92,13 +98,7 @@ def is_pid_matching(pid: int, expected_start_time: str) -> bool:
 
 def is_pgid_alive(pgid: int) -> bool:
     """Return True if any process in process group `pgid` still exists."""
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return process.group_alive(pgid)
 
 
 def find_processes_using_dir(target_dir: Path) -> list[int]:
@@ -106,6 +106,8 @@ def find_processes_using_dir(target_dir: Path) -> list[int]:
 
     Used to prevent deleting a worktree while a setsid/escaped descendant process is still writing to it.
     """
+    if os.name == "nt":
+        return process.windows_workspace_pids(target_dir)
     if not target_dir.exists():
         return []
     resolved_target = str(target_dir.resolve())
@@ -181,9 +183,11 @@ async def terminate_pgid_and_verify(
     esrch_timeout_sec: float = 3.0,
 ) -> TerminationResult:
     """Two-phase process group termination + worktree directory occupancy check (TD §3.2)."""
+    if os.name == "nt":
+        sigterm_grace_sec = 0
     # 1. Send SIGTERM to process group
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        process.signal_group(pgid, force=False)
     except ProcessLookupError:
         pass
     except PermissionError:
@@ -199,7 +203,7 @@ async def terminate_pgid_and_verify(
     # 2. If still alive, escalate to SIGKILL
     if is_pgid_alive(pgid):
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            process.signal_group(pgid, force=True)
         except ProcessLookupError:
             pass
         except PermissionError:

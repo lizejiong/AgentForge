@@ -1,41 +1,7 @@
-# E2E Testing (AgentForge Post-Delivery Acceptance)
+# AgentForge E2E 验收
 
-## Prerequisites
+在业务仓提交 `e2e/specs/` 的用例和 `e2e/nodes/index.mjs` 的自定义节点。节点工厂接收 Runner 提供的 `defineNode` 和 `z`。前端托管模式使用仓库的启动脚本，浏览器和后端 API 使用同源入口。
 
-- Node.js `>=22.19.0`
-- Local or staging same-origin environment running at `E2E_BASE_URL`
-- Playwright browser & ffmpeg binaries (for UI cases with video):
-  `npx playwright-core install chromium-headless-shell ffmpeg`
+在 AgentForge 检出目录执行 `af e2e setup`，然后在需求控制台登记业务仓及被测地址。纯 API 环境使用 `af e2e setup --api-only`。使用 npm 的业务仓提交 `package-lock.json`，AgentForge 在隔离 worktree 中安装对应版本的依赖。
 
-## Installing `@company/e2e-core`
-
-Do **not** commit developer-specific absolute paths into `package.json`.
-
-### Option A: With an internal private npm registry (Recommended)
-Once `@company/e2e-core` is published to your private registry, teams and CI run standard `yarn install` / `npm ci`.
-
-### Option B: Before a private npm registry exists (Phase 1 repeatable local strategy)
-1. **Local / CI worktree install** (does not mutate `package.json` or `yarn.lock`, and preserves existing React/Yarn `node_modules`):
-   ```bash
-   af e2e install-local --repo . --core-dir /path/to/AgentForge/packages/e2e-core
-   ```
-2. **Adding other business dependencies while `@company/e2e-core` is not yet published**:
-   - Prefer `npm install --no-save <pkg>` or `yarn add <pkg> --offline` if using a Yarn offline mirror, or temporarily omit `@company/e2e-core` from `devDependencies` until the private registry is live and install it via `af e2e install-local` in CI/local setup.
-   - Re-running `af e2e install-local` cleanly refreshes `node_modules/@company/e2e-core` and `node_modules/.bin/af-e2e` without breaking existing `yarn build`.
-
-## Generating Node Specs
-
-```bash
-yarn e2e:spec
-```
-
-Outputs `e2e/midscene-node-spec.md` and `e2e/midscene-node-spec.json` for AI test generation and human review.
-
-## Running Tests
-
-```bash
-E2E_BASE_URL=http://localhost:3000 yarn e2e:preflight
-E2E_BASE_URL=http://localhost:3000 yarn test:e2e:req --requirement REQ-001
-E2E_BASE_URL=http://localhost:3000 yarn test:e2e:p0
-E2E_BASE_URL=http://localhost:3000 yarn test:e2e:all
-```
+命令参数以数组填写。登录密码、Cookie 和视觉模型 Key 在单次运行时提供。验收结果和录屏从需求控制台查看。

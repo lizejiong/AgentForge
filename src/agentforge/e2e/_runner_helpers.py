@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from agentforge.e2e._runner_env import (
 from agentforge.e2e.acceptance import is_report_execution_complete
 from agentforge.e2e.models import E2eReportSummaryV1, E2eRunDetail, E2eRunStatus, E2eRunSummary
 from agentforge.e2e.snapshot import snapshots_match
+from agentforge.kernel.filesystem import atomic_text, remove_tree
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
@@ -28,7 +28,7 @@ from agentforge.requirements.store import RequirementStore
 
 def _write_pid_file(output_dir: Path, payload: dict[str, Any]) -> Path:
     pid_file = output_dir / "runner.pid.json"
-    pid_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_text(pid_file, json.dumps(payload, indent=2))
     return pid_file
 
 
@@ -255,7 +255,10 @@ def cleanup_e2e_artifacts(
         if run.status in {"queued", "running"} or not run.report_dir:
             continue
         target = Path(run.report_dir)
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
+        if target.is_dir() and not (target / "runner.pid.json").exists():
+            try:
+                remove_tree(target)
+            except OSError:
+                continue
             removed.append(target)
     return removed

@@ -47,6 +47,8 @@ from agentforge.requirements.models import (
 from agentforge.requirements.store import RequirementStore
 from agentforge.server.requirements import build_requirement_router
 
+pytestmark = pytest.mark.usefixtures("fake_runner_installation")
+
 
 def _init_git_repo(path: Path) -> str:
     path.mkdir(parents=True, exist_ok=True)

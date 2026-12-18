@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +17,7 @@ from agentforge.adapters.base import (
     UsageTelemetry,
 )
 from agentforge.config.roles import ResolvedMcp
+from agentforge.kernel.process import resolve_argv
 
 
 def _build_claude_mcp_config(mcps: list[ResolvedMcp], work_tmp_dir: Path) -> tuple[Path, list[str]]:
@@ -54,28 +54,15 @@ class ClaudeCodeAdapter(AgentAdapter):
         self.binary = binary
 
     async def detect_capabilities(self) -> CapabilityMatrix:
-        resolved = shutil.which(self.binary)
-        if not resolved:
-            return CapabilityMatrix(
-                cli_name=self.cli_name,
-                cli_version="not-installed",
-                installed=False,
-                authenticated=False,
-                auth_detail="claude binary not found on PATH",
-                read_only_enforced=False,
-                structured_output=False,
-                session_resume=False,
-                stream_progress=False,
-                cost_telemetry=False,
-                model_selection=False,
-                reasoning_effort=False,
-                mcp_scoping=False,
-            )
+        try:
+            executable = resolve_argv([self.binary])
+        except (FileNotFoundError, ValueError) as exc:
+            return CapabilityMatrix.unavailable(self.cli_name, exc)
 
         version = "unknown"
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -96,7 +83,7 @@ class ClaudeCodeAdapter(AgentAdapter):
         else:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    resolved,
+                    *executable,
                     "auth",
                     "status",
                     stdout=asyncio.subprocess.PIPE,
@@ -125,7 +112,7 @@ class ClaudeCodeAdapter(AgentAdapter):
         mcp_scoping_ok = False
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

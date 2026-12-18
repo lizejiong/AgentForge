@@ -3,7 +3,9 @@ ADD https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-x86_64
 ADD https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz /
 ADD https://github.com/openai/codex/releases/download/rust-v0.167.0/codex-exec-server-x86_64-unknown-linux-musl.tar.gz /
 
-FROM python:3.12-slim
+FROM node:22.19.0-bookworm-slim AS node_runtime
+
+FROM python:3.12-slim-bookworm AS console
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl gh git ripgrep \
@@ -30,13 +32,15 @@ COPY pyproject.toml ./
 COPY docs/PRD.md ./docs/
 COPY src ./src
 RUN python -m pip install --no-cache-dir . 'pytest>=8.3.0' 'pytest-asyncio>=0.24.0' 'httpx>=0.27.0' 'ruff>=0.7.0' \
-    && useradd --create-home --uid 1000 agentforge \
+    && groupadd --gid 1000 agentforge \
+    && useradd --create-home --uid 1000 --gid 1000 agentforge \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.codex \
     && install -d -o agentforge -g agentforge -m 0700 /home/agentforge/.gemini \
     && install -d -o agentforge -g agentforge /workspace /tmp/af-demo
 
 ENV AGENTFORGE_CODEX_BUNDLED=1 \
     AGENTFORGE_HUB=/tmp/af-demo/hub \
+    AGENTFORGE_RUNTIME_ID_FILE=/tmp/af-runtime-id \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 USER agentforge
@@ -45,5 +49,28 @@ RUN git config --global --add safe.directory /workspace \
     && git config --global --add safe.directory '/workspace/*'
 WORKDIR /workspace
 EXPOSE 8767
-ENTRYPOINT ["sh", "-ec", "export AGENTFORGE_RUNTIME_ID=$(cat /proc/sys/kernel/random/uuid) && test -n \"$AGENTFORGE_RUNTIME_ID\" && exec \"$@\"", "agentforge"]
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/agentforge-entrypoint
+ENTRYPOINT ["agentforge-entrypoint"]
 CMD ["python", "-m", "agentforge.server"]
+
+
+FROM console AS e2e
+USER root
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+ENV AGENTFORGE_E2E_RUNNER=/opt/agentforge/packages/e2e-core \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/agentforge/browsers
+WORKDIR /opt/agentforge/packages/e2e-core
+COPY packages/e2e-core/package.json packages/e2e-core/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY packages/e2e-core/ ./
+RUN npm run build \
+    && node node_modules/playwright-core/cli.js install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.npm \
+    && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH"
+
+USER agentforge
+WORKDIR /workspace

@@ -38,7 +38,7 @@ def sample_order_source(status: str = "paid") -> str:
     return f"def create_order(amount: int) -> dict:\n    return {{'amount': amount, 'status': {status!r}}}\n"
 
 
-def init_sample_git_repo(tmp_path: Path, test_cmd: str | None = None) -> Path:
+def init_sample_git_repo(tmp_path: Path, test_cmd: list[str] | None = None) -> Path:
     """Create a brownfield Git repository with a Python module and passing pytest suite."""
     repo = tmp_path / "sample_repo"
     repo.mkdir(parents=True, exist_ok=True)
@@ -54,7 +54,7 @@ def init_sample_git_repo(tmp_path: Path, test_cmd: str | None = None) -> Path:
     )
     (repo / ".gitignore").write_text(".agentforge/state/\n.agentforge/worktrees/\n__pycache__/\n", encoding="utf-8")
 
-    effective_test_cmd = test_cmd if test_cmd is not None else f"{sys.executable} -m pytest -q"
+    effective_test_cmd = test_cmd if test_cmd is not None else [sys.executable, "-m", "pytest", "-q"]
     cfg = AgentForgeConfig(
         guardrails=GuardrailsConfig(hitl_mode="auto", max_parallel_worktrees=3, step_timeout_sec=60),
         project=ProjectCommandsConfig(test=effective_test_cmd),

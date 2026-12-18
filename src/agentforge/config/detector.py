@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from agentforge.config.schema import (
@@ -26,17 +27,17 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
     deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
 
     if (repo_root / "pnpm-lock.yaml").exists():
-        pm = "pnpm"
+        pm = ["pnpm"]
         profile = "js-pnpm"
     elif (repo_root / "yarn.lock").exists():
-        pm = "yarn"
+        pm = ["yarn"]
         profile = "js-yarn"
     else:
-        pm = "npm run"
+        pm = ["npm", "run"]
         profile = "js-npm"
 
-    def _run(name: str) -> str:
-        return f"{pm} {name}"
+    def _run(name: str) -> list[str]:
+        return [*pm, name]
 
     build_cmd = _run("build") if "build" in scripts else None
     lint_cmd = _run("lint") if "lint" in scripts else None
@@ -47,17 +48,18 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
         return not low or "error: no test specified" in low
 
     # Prefer the project's own scripts.test whenever defined so custom setup steps, env vars, and configs are preserved.
-    test_cmd: str | None = None
+    test_cmd: list[str] | None = None
     raw_test_script = str(scripts.get("test", "")).strip()
     has_valid_test_script = "test" in scripts and not _is_placeholder_npm_test(raw_test_script)
     if has_valid_test_script:
-        test_cmd = f"{pm} test" if pm in ("pnpm", "yarn") else "npm test"
+        test_cmd = [pm[0], "test"]
     elif "vitest" in deps:
-        test_cmd = "npx vitest run"
+        test_cmd = ["npx", "vitest", "run"]
     elif "jest" in deps:
-        test_cmd = "npx jest"
+        test_cmd = ["npx", "jest"]
 
-    symlinks = ["node_modules"] if (repo_root / "node_modules").exists() else []
+    npm_lock = (repo_root / "package-lock.json").is_file()
+    symlinks = ["node_modules"] if not npm_lock and os.name != "nt" and (repo_root / "node_modules").exists() else []
     env_files = [f for f in (".env", ".env.local") if (repo_root / f).is_file()]
 
     return ProjectCommandsConfig(
@@ -68,7 +70,9 @@ def _detect_js_ts(repo_root: Path) -> ProjectCommandsConfig | None:
         e2e=e2e_cmd,
         protected_paths=list(DEFAULT_PROTECTED_PATHS),
         test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
-        worktree_bootstrap=WorktreeBootstrapConfig(symlinks=symlinks, env_files=env_files),
+        worktree_bootstrap=WorktreeBootstrapConfig(
+            symlinks=symlinks, env_files=env_files, commands=[["npm", "ci"]] if npm_lock else [],
+        ),
     )
 
 
@@ -86,12 +90,12 @@ def _detect_python(repo_root: Path) -> ProjectCommandsConfig | None:
     venv_pytest = repo_root / ".venv" / "bin" / "pytest"
     venv_ruff = repo_root / ".venv" / "bin" / "ruff"
 
-    test_cmd = ".venv/bin/pytest" if venv_pytest.exists() else "pytest"
-    lint_cmd: str | None = None
+    test_cmd = [".venv/bin/pytest"] if os.name != "nt" and venv_pytest.exists() else ["python", "-m", "pytest"]
+    lint_cmd: list[str] | None = None
     if venv_ruff.exists() or "ruff" in pyproject_text:
-        lint_cmd = ".venv/bin/ruff check ." if venv_ruff.exists() else "ruff check ."
+        lint_cmd = [".venv/bin/ruff" if os.name != "nt" and venv_ruff.exists() else "ruff", "check", "."]
 
-    symlinks = [".venv"] if (repo_root / ".venv").exists() else []
+    symlinks = [".venv"] if os.name != "nt" and (repo_root / ".venv").exists() else []
     env_files = [f for f in (".env",) if (repo_root / f).is_file()]
 
     return ProjectCommandsConfig(
@@ -113,9 +117,9 @@ def _detect_go(repo_root: Path) -> ProjectCommandsConfig | None:
     env_files = [f for f in (".env",) if (repo_root / f).is_file()]
     return ProjectCommandsConfig(
         profile="go",
-        build="go build ./...",
-        lint="go vet ./...",
-        test="go test ./...",
+        build=["go", "build", "./..."],
+        lint=["go", "vet", "./..."],
+        test=["go", "test", "./..."],
         e2e=None,
         protected_paths=list(DEFAULT_PROTECTED_PATHS),
         test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
@@ -127,8 +131,8 @@ def _detect_java(repo_root: Path) -> ProjectCommandsConfig | None:
     if (repo_root / "pom.xml").is_file():
         return ProjectCommandsConfig(
             profile="java-maven",
-            build="mvn -q -DskipTests compile",
-            test="mvn -q test",
+            build=["mvn", "-q", "-DskipTests", "compile"],
+            test=["mvn", "-q", "test"],
             protected_paths=list(DEFAULT_PROTECTED_PATHS),
             test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
         )
@@ -136,8 +140,8 @@ def _detect_java(repo_root: Path) -> ProjectCommandsConfig | None:
         gradle = "./gradlew" if (repo_root / "gradlew").is_file() else "gradle"
         return ProjectCommandsConfig(
             profile="java-gradle",
-            build=f"{gradle} compileJava",
-            test=f"{gradle} test",
+            build=[gradle, "compileJava"],
+            test=[gradle, "test"],
             protected_paths=list(DEFAULT_PROTECTED_PATHS),
             test_file_patterns=list(DEFAULT_TEST_FILE_PATTERNS),
         )

@@ -15,6 +15,37 @@
     "cases"
   ],
   "properties": {
+    "runtime_versions": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "runner",
+        "playwright"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runner": {
+          "type": "string"
+        },
+        "playwright": {
+          "type": "string"
+        },
+        "browser": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "browser_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "schema_version": {
       "const": "1.0"
     },

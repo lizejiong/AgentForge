@@ -63,7 +63,7 @@ def test_scaffolded_repo_real_local_install_and_yarn_npm_scripts_in_clean_worktr
     )
     (repo / "yarn.lock").write_text("", encoding="utf-8")
 
-    res = scaffold_e2e_repo(repo)
+    res = scaffold_e2e_repo(repo, core_spec="^0.1.0")
     assert res.package_manager == "yarn"
 
     # Verify committed package.json has NO developer machine absolute path and includes e2e:spec
@@ -248,7 +248,7 @@ def test_install_local_preserves_existing_react_yarn_project_and_subsequent_inst
     )
     (repo / "yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
 
-    scaffold_e2e_repo(repo)
+    scaffold_e2e_repo(repo, core_spec="^0.1.0")
 
     prev_path = os.environ.get("PATH")
     os.environ["PATH"] = path_env

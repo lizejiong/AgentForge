@@ -215,7 +215,7 @@ async def test_requirement_pipeline_api_and_missing_test_evidence(tmp_path: Path
 
     # Reverify with raw_output command (no test case evidence) -> Unverifiable & ESCALATED
     config = load_config(repo)
-    config.project.test = "echo 'ALL OK' && true"
+    config.project.test = ["python", "-c", "print('ALL OK')"]
     save_config(repo, config)
     assert (await ctrl.reverify_run(run_req.run_id)).status == "ESCALATED"
     raw_acc = read_run_artifact(ctrl, run_req.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)

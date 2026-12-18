@@ -221,7 +221,7 @@ def test_global_agent_config_roundtrip_preserves_other_keys(
     org_path = tmp_path / "hub" / "org-config.yaml"
     org_path.parent.mkdir(parents=True)
     org_path.write_text(
-        yaml.safe_dump({"profiles": {"python": {"project": {"test": "pytest"}}}}),
+        yaml.safe_dump({"profiles": {"python": {"project": {"test": ["pytest"]}}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("AGENTFORGE_ORG_CONFIG", str(org_path))
@@ -238,7 +238,7 @@ def test_global_agent_config_roundtrip_preserves_other_keys(
     assert loaded.roles["fixer"].model == "gpt-5.4-mini"
 
     raw = yaml.safe_load(org_path.read_text(encoding="utf-8"))
-    assert raw["profiles"]["python"]["project"]["test"] == "pytest"
+    assert raw["profiles"]["python"]["project"]["test"] == ["pytest"]
 
 
 def test_business_project_agent_override_serialization_excludes_unset() -> None:

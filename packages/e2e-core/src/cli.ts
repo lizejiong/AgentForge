@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseE2eEnv } from './env.js';
 import { loadAcceptanceManifest } from './manifest.js';
-import type { NodeDefinition } from './midscene-adapter.js';
+import { defineNode, z, type NodeDefinition } from './midscene-adapter.js';
 import { runPreflight } from './preflight.js';
 import { prepareExecutionPlan, runE2eSuite, validateManifestConsistency } from './runner.js';
 import { generateNodeSpecs } from './spec-gen.js';
@@ -80,7 +80,7 @@ async function loadCustomNodes(nodesModule?: string): Promise<NodeDefinition<any
   const modUrl = pathToFileURL(path.resolve(nodesModule)).href;
   const mod = await import(modUrl);
   if (typeof mod.createNodes === 'function') {
-    return await mod.createNodes();
+    return await mod.createNodes({ defineNode, z });
   }
   if (Array.isArray(mod.default)) {
     return mod.default;

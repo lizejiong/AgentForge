@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+import { chromium } from 'playwright-core';
 import { E2eEnvConfig } from './env.js';
 
 export interface PreflightOptions {
@@ -33,11 +35,24 @@ export function isNodeVersionSupported(version: string): boolean {
 }
 
 export function hasPlaywrightFfmpeg(): boolean {
-  const cacheDir = process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(os.homedir(), '.cache', 'ms-playwright');
-  if (!fs.existsSync(cacheDir)) return false;
+  const require = createRequire(import.meta.url);
+  const root = path.dirname(require.resolve('playwright-core/package.json'));
+  const configured = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const fallback = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'ms-playwright')
+    : process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
+      : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'ms-playwright');
+  const cacheDir = configured === '0' ? path.join(root, '.local-browsers') : (configured || fallback);
+  const metadata = require(path.join(root, 'browsers.json')) as {
+    browsers: { name: string; revision: string }[];
+  };
+  const ffmpeg = metadata.browsers.find((x) => x.name === 'ffmpeg');
+  if (!ffmpeg) return false;
+  const dir = path.join(cacheDir, `ffmpeg-${ffmpeg.revision}`);
   try {
-    const entries = fs.readdirSync(cacheDir);
-    return entries.some((name) => name.startsWith('ffmpeg-'));
+    return fs.readdirSync(dir, { withFileTypes: true }).some((item) =>
+      item.isFile() && /^ffmpeg-(win64\.exe|linux|mac)$/.test(item.name));
   } catch {
     return false;
   }
@@ -72,6 +87,16 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       name: 'vision_model_api_key',
       ok: true,
       message: 'Skipped (no Midscene AI visual steps selected)',
+    });
+  }
+
+  if (options.needsBrowser) {
+    const executable = options.config.chromePath ?? chromium.executablePath();
+    const installed = fs.existsSync(executable);
+    checks.push({
+      name: 'chromium',
+      ok: installed,
+      message: installed ? `Chromium found at ${executable}` : 'Run af e2e setup to install Chromium.',
     });
   }
 

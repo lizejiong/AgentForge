@@ -295,7 +295,7 @@ class RequirementAcceptanceMixin:
     async def test_integration(self, requirement_id: str, ac_id: str) -> RequirementStatus:
         snapshot = self.status(requirement_id)
         ac, versions = self._integration_check(snapshot, ac_id)
-        if not ac.command.strip():
+        if not ac.command:
             raise ValueError(
                 f"No automated command was approved for {ac_id}. Submit evidence from the integration environment."
             )
@@ -311,7 +311,7 @@ class RequirementAcceptanceMixin:
             result = await CommandRunner(timeout_sec=timeout).run_check(
                 ac_id, ac.command, workspace
             )
-        details = redact_text(f"{ac.command}\n{result.excerpt}").strip()
+        details = redact_text(f"{result.command}\n{result.excerpt}").strip()
         self._save_evidence(
             requirement_id,
             EvidenceRecord(
