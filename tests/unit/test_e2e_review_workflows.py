@@ -909,7 +909,10 @@ sys.exit(0)
 # ---------------------------------------------------------------------------
 def test_r08_web_console_contracts_and_ui_dist_integrity() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    e2e_panel = (repo_root / "web/src/requirements/E2eAcceptancePanel.tsx").read_text(encoding="utf-8")
+    e2e_panel = "\n".join(
+        (repo_root / "web/src/requirements" / name).read_text(encoding="utf-8")
+        for name in ("E2eAcceptancePanel.tsx", "E2eRunDetailView.tsx", "E2eConfigDrawer.tsx")
+    )
     plan_editor = (repo_root / "web/src/requirements/E2ePlanEditor.tsx").read_text(encoding="utf-8")
     cross_panel = (repo_root / "web/src/requirements/CrossRepoIntegrationPanel.tsx").read_text(encoding="utf-8")
 
