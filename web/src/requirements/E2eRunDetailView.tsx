@@ -426,7 +426,7 @@ export function E2eRunDetailView({
         <div className="e2e-case-list">
           {sortedCases.map((item) => (
             <CaseCard
-              key={item.case_id}
+              key={`${run.e2e_run_id}:${item.case_id}`}
               requirementId={requirementId}
               runId={run.e2e_run_id}
               item={item}
