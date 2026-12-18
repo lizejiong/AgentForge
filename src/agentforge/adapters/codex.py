@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -20,6 +19,7 @@ from agentforge.adapters.base import (
 )
 from agentforge.config.roles import ResolvedMcp
 from agentforge.kernel.command_runner import run_command
+from agentforge.kernel.process import resolve_argv
 
 
 def _toml_str(val: str) -> str:
@@ -94,28 +94,15 @@ class CodexAdapter(AgentAdapter):
         self.binary = binary
 
     async def detect_capabilities(self) -> CapabilityMatrix:
-        resolved = shutil.which(self.binary)
-        if not resolved:
-            return CapabilityMatrix(
-                cli_name=self.cli_name,
-                cli_version="not-installed",
-                installed=False,
-                authenticated=False,
-                auth_detail="codex binary not found on PATH",
-                read_only_enforced=False,
-                structured_output=False,
-                session_resume=False,
-                stream_progress=False,
-                cost_telemetry=False,
-                model_selection=False,
-                reasoning_effort=False,
-                mcp_scoping=False,
-            )
+        try:
+            executable = resolve_argv([self.binary])
+        except (FileNotFoundError, ValueError) as exc:
+            return CapabilityMatrix.unavailable(self.cli_name, exc)
 
         version = "unknown"
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -136,7 +123,7 @@ class CodexAdapter(AgentAdapter):
         else:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    resolved,
+                    *executable,
                     "login",
                     "status",
                     stdout=asyncio.subprocess.PIPE,
@@ -158,7 +145,7 @@ class CodexAdapter(AgentAdapter):
         config_override_ok = False
         try:
             proc = await asyncio.create_subprocess_exec(
-                resolved,
+                *executable,
                 "exec",
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
@@ -176,7 +163,7 @@ class CodexAdapter(AgentAdapter):
 
         sandbox_error = None
         if os.environ.get("AGENTFORGE_CODEX_BUNDLED") == "1":
-            sandbox_error = await _probe_bundled_sandbox(Path(resolved).resolve())
+            sandbox_error = await _probe_bundled_sandbox(Path(executable[0]).resolve())
             read_only_ok = sandbox_error is None
 
         return CapabilityMatrix(

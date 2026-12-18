@@ -20,34 +20,42 @@ _jobs: dict[int, object] = {}
 _workspaces: dict[int, Path] = {}
 
 
+class UnsupportedCommandError(ValueError):
+    """A located command cannot be launched directly."""
+
+
 def resolve_argv(
     argv: list[str], env: dict[str, str] | None = None, cwd: str | Path | None = None,
 ) -> list[str]:
-    """Resolve Windows executables and the Node distribution's npm shims."""
+    """Resolve the executable against the child process's cwd and PATH."""
     if not argv or not argv[0]:
         raise ValueError("argv requires a program")
-    if os.name != "nt":
-        return argv
 
-    path = None if env is None else env.get("PATH") or env.get("Path")
+    directory = Path(cwd or Path.cwd()).absolute()
+    search_env = env
+    if os.name == "nt" and env is not None:
+        search_env = {key.upper(): value for key, value in env.items()}
+    path = os.pathsep.join(str(directory / entry) for entry in os.get_exec_path(search_env))
     name = argv[0]
-    if Path(name).parent != Path(".") or name.startswith(("./", ".\\")):
-        name = str((Path(cwd or Path.cwd()) / name).resolve())
-    if Path(name).name.lower() in {"npm", "npx"}:
+    if os.path.dirname(name):
+        name = str(directory / name)
+    if os.name == "nt" and Path(name).name.lower() in {"npm", "npx"}:
         name += ".cmd"
+
     program = shutil.which(name, path=path)
     if program is None:
-        raise FileNotFoundError(f"Program not found: {argv[0]}")
+        raise FileNotFoundError(f"Program not found on PATH or at the configured path: {argv[0]}")
     executable = Path(program).absolute()
-    if executable.suffix.lower() not in {".bat", ".cmd"}:
+    if os.name != "nt" or executable.suffix.lower() in {".exe", ".com"}:
         return [str(executable), *argv[1:]]
-    if executable.stem.lower() in {"npm", "npx"}:
+
+    if executable.suffix.lower() in {".bat", ".cmd"} and executable.stem.lower() in {"npm", "npx"}:
         node = executable.with_name("node.exe")
         script = executable.parent / "node_modules" / "npm" / "bin" / f"{executable.stem.lower()}-cli.js"
         if node.is_file() and script.is_file():
             return [str(node), str(script), *argv[1:]]
-    raise ValueError(
-        f"Cannot run {executable.name} directly. Configure an executable or node.exe and a JS entry."
+    raise UnsupportedCommandError(
+        f"Windows cannot directly start {executable}. Configure a native executable or node.exe and a JS entry."
     )
 
 

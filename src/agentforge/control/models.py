@@ -147,6 +147,7 @@ class RuntimeDiagnostic(BaseModel):
     browser_cache: str | None
     tools: dict[str, dict[str, str | None]]
     missing_commands: dict[str, str]
+    unsupported_commands: dict[str, str] = Field(default_factory=dict)
 
 
 class DoctorSnapshot(BaseModel):

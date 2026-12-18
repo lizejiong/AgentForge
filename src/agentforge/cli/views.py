@@ -9,6 +9,7 @@ import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from agentforge.contracts.impl import ChangeBundleArtifact, TaskDAGArtifact
 from agentforge.contracts.verify import AcceptanceReportArtifact
@@ -30,7 +31,7 @@ def render_doctor(snap: DoctorSnapshot) -> None:
     table = Table(title="外部 Coding Agent 能力矩阵")
     table.add_column("适配器")
     table.add_column("版本")
-    table.add_column("已安装")
+    table.add_column("可执行")
     table.add_column("认证状态")
     table.add_column("只读限权")
     table.add_column("结构化输出")
@@ -44,11 +45,18 @@ def render_doctor(snap: DoctorSnapshot) -> None:
         return "[green]支持[/green]" if val else "[red]不支持[/red]"
 
     for a in snap.adapters:
+        if a.installed:
+            launch_status = Text("是", style="green")
+            auth_status = Text("已登录" if a.authenticated else "未登录", style="green" if a.authenticated else "red")
+            auth_status.append(f"（{a.auth_detail[:28]}）", style="default")
+        else:
+            launch_status = Text(a.auth_detail, style="red")
+            auth_status = Text("—")
         table.add_row(
             a.cli_name,
             a.cli_version,
-            "[green]是[/green]" if a.installed else "[red]否[/red]",
-            f"{'[green]已登录[/green]' if a.authenticated else '[red]未登录[/red]'} ({a.auth_detail[:28]})",
+            launch_status,
+            auth_status,
             a.sandbox_error or _yn(a.read_only_enforced),
             _yn(a.structured_output),
             _yn(a.session_resume),
@@ -58,6 +66,12 @@ def render_doctor(snap: DoctorSnapshot) -> None:
             _yn(a.mcp_scoping),
         )
     console.print(table)
+
+    if snap.runtime:
+        for field, detail in snap.runtime.missing_commands.items():
+            console.print(f"{field} 缺少命令  |  {detail}", style="yellow", markup=False)
+        for field, detail in snap.runtime.unsupported_commands.items():
+            console.print(f"{field} 无法直接执行  |  {detail}", style="yellow", markup=False)
 
     if snap.roles:
         rtbl = Table(title="岗位路由与预检（7 Roles）")

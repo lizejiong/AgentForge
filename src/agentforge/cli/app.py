@@ -30,6 +30,7 @@ from agentforge.config.loader import ensure_gitignore, save_config
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.contracts.spec import QuestionsArtifact
 from agentforge.control.controller import WorkflowController
+from agentforge.control.doctor import diagnose_project_commands
 from agentforge.kernel.lock import RunLockBusyError
 from agentforge.server.app import create_app
 
@@ -96,6 +97,9 @@ def init(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径
     cfg_path = save_config(root, cfg)
     gi_updated = ensure_gitignore(root)
     console.print(f"[green]已生成配置文件：[/green] {cfg_path}")
+    _, unsupported = diagnose_project_commands(root, detected)
+    for field, detail in unsupported.items():
+        console.print(f"{field} 无法直接执行  |  {detail}", style="yellow", markup=False)
     if gi_updated:
         console.print("[green]已更新 .gitignore[/green]（加入 .agentforge/state/ 与 .agentforge/worktrees/）")
 

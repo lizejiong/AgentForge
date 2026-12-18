@@ -120,7 +120,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\af.exe ui --repo C:\work\orders
 ~~~
 
-可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。
+可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。 `af init` 会提示自动探测到的不可执行命令，`af doctor --json` 将缺失命令和无法直接执行的入口分别列出。遇到仅有 `.cmd` 或 `.bat` 的工具时，请使用可直接执行的工具入口，或将项目命令配置为 Node 与对应的 JS 文件。
 
 ### Docker 本机控制台
 
@@ -138,7 +138,7 @@ docker compose exec agentforge codex login --device-auth
 
 ### E2E 接入和验收
 
-- 业务仓提交测试 YAML、自定义节点和可选的前端启动脚本。使用 npm 的项目提交 `package-lock.json`，Runner 在受验 worktree 中安装业务依赖。
+- 业务仓提交测试 YAML、自定义节点和可选的前端启动脚本。 `af e2e init` 默认保留 `package.json`，需要在业务仓直接开发 Runner 时再传入 `--core-spec`。使用 npm 的项目提交 `package-lock.json`，Runner 在受验 worktree 中安装业务依赖。
 - 托管模式填写 `["npm", "run", "dev"]` 形式的启动参数和就绪 URL。外部模式填写已部署地址，由运行者确认部署与受验提交一致。登录凭据在单次运行时填写。
 - Runner 随 AgentForge checkout 安装，自定义位置可用 `AGENTFORGE_E2E_RUNNER` 指定。浏览器安装与运行共用 `PLAYWRIGHT_BROWSERS_PATH`。Node 可通过 `NODE_EXTRA_CA_CERTS` 补充受信任的内部 CA。
 - 正式验收记录受验提交、必跑用例和预期 Runner 版本。报告记录实际 Runner、Playwright、浏览器版本、录屏状态与失败证据。纯 API 用例无需浏览器。

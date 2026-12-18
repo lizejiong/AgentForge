@@ -447,11 +447,11 @@ async def test_agy_detect_capabilities_auth_and_flags(monkeypatch: pytest.Monkey
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(AgyAdapter, "_has_local_oauth_token", staticmethod(lambda: False))
-    monkeypatch.setattr("agentforge.adapters.agy.shutil.which", lambda _: None)
+    monkeypatch.setattr("agentforge.kernel.process.shutil.which", lambda _, **kwargs: None)
     missing = await AgyAdapter().detect_capabilities()
     assert missing.installed is False and missing.read_only_enforced is False
 
-    monkeypatch.setattr("agentforge.adapters.agy.shutil.which", lambda _: "/usr/local/bin/agy")
+    monkeypatch.setattr("agentforge.kernel.process.shutil.which", lambda _, **kwargs: "/usr/local/bin/agy")
 
     async def _fake_exec(*args: str, **_: object) -> _FakeProc:
         sub = args[1:]

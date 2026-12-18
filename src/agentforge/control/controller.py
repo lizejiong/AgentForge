@@ -117,8 +117,10 @@ def diagnose_roles(
                 errors.append(str(exc))
 
         cap = caps_by_cli.get(resolved.cli)
-        if cap is None or not cap.installed:
+        if cap is None:
             errors.append(f"CLI '{resolved.cli}' 未安装")
+        elif not cap.installed:
+            errors.append(f"CLI '{resolved.cli}' 无法启动（{cap.auth_detail}）")
         else:
             if not cap.authenticated:
                 errors.append(f"CLI '{resolved.cli}' 未登录（{cap.auth_detail}）")

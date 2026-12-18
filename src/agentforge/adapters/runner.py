@@ -101,6 +101,9 @@ class InvocationRunner:
     ) -> InvocationResult:
         caps = await self.get_capabilities(adapter)
 
+        if not caps.installed:
+            raise AdapterCapabilityError(f"Cannot start '{adapter.cli_name}'. {caps.auth_detail}")
+
         if caps.sandbox_error:
             raise ReadOnlyCapabilityError(caps.sandbox_error)
 
