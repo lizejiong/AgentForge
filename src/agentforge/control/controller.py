@@ -28,6 +28,7 @@ from agentforge.contracts.spec import (
     validate_prd_markdown,
 )
 from agentforge.contracts.verify import FindingsArtifact
+from agentforge.control.doctor import git_diagnostic, runtime_diagnostic
 from agentforge.control.models import (
     ArtifactContentResponse,
     ClarifySubmission,
@@ -202,16 +203,7 @@ class WorkflowController:
         if proj is None:
             raise KeyError(f"Unknown project_id: {pid}")
         repo_root = Path(proj.local_root_path)
-        git = GitManager(repo_root)
-        git_ok = True
-        orig_branch = None
-        head_sha = None
-        git_detail = "ok"
-        try:
-            orig_branch, head_sha = git.ensure_valid_non_empty_repo()
-        except GitError as exc:
-            git_ok = False
-            git_detail = str(exc)
+        git_ok, git_detail, orig_branch, head_sha = git_diagnostic(repo_root)
 
         adapters = list(
             await asyncio.gather(
@@ -226,6 +218,7 @@ class WorkflowController:
             project_name=proj.name,
             git_ok=git_ok,
             git_detail=git_detail,
+            runtime=await asyncio.to_thread(runtime_diagnostic, repo_root),
             orig_branch=orig_branch,
             head_sha=head_sha,
             adapters=adapters,

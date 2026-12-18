@@ -69,12 +69,10 @@ function formatKeyValueLines(map?: Record<string, string> | null): string {
 }
 
 function parseCommandArgs(raw: string): string[] {
-  const args: string[] = [];
-  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(raw)) !== null) {
-    const token = match[1] ?? match[2] ?? match[3] ?? "";
-    if (token) args.push(token);
+  const args: unknown = JSON.parse(raw);
+  if (!Array.isArray(args) || typeof args[0] !== "string" || !args[0].trim()
+      || args.some((arg) => typeof arg !== "string" || arg.includes("\u0000"))) {
+    throw new Error("前端启动命令须填写 JSON 参数数组，例如 [\"npm\", \"run\", \"dev\"]。");
   }
   return args;
 }
@@ -307,7 +305,7 @@ export function E2eAcceptancePanel({
   const [frontendMode, setFrontendMode] = useState<"external" | "managed">("external");
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:5173");
   const [backendUrl, setBackendUrl] = useState("");
-  const [devServerCommand, setDevServerCommand] = useState("yarn dev");
+  const [devServerCommand, setDevServerCommand] = useState('["npm", "run", "dev"]');
   const [devServerReadyUrl, setDevServerReadyUrl] = useState("");
   const [devServerEnvText, setDevServerEnvText] = useState("");
 
@@ -343,7 +341,7 @@ export function E2eAcceptancePanel({
     setBackendUrl(cfg.backend_url || "");
     setFrontendMode(cfg.frontend_service_mode || "external");
     if (cfg.dev_server_command.length > 0) {
-      setDevServerCommand(cfg.dev_server_command.join(" "));
+      setDevServerCommand(JSON.stringify(cfg.dev_server_command));
     }
     setDevServerReadyUrl(cfg.dev_server_ready_url || "");
     setDevServerEnvText(formatKeyValueLines(cfg.dev_server_env));
@@ -446,7 +444,7 @@ export function E2eAcceptancePanel({
         backend_url: backendUrl.trim(),
         frontend_service_mode: frontendMode,
         dev_server_command:
-          frontendMode === "managed" ? parseCommandArgs(devServerCommand.trim() || "yarn dev") : [],
+          frontendMode === "managed" ? parseCommandArgs(devServerCommand) : [],
         dev_server_ready_url: frontendMode === "managed" ? devServerReadyUrl.trim() : "",
         dev_server_env: frontendMode === "managed" ? devEnv : {},
         auth_mode: authMode,
@@ -487,7 +485,7 @@ export function E2eAcceptancePanel({
         frontend_service_mode: frontendMode,
         ...(frontendMode === "managed"
           ? {
-              dev_server_command: parseCommandArgs(devServerCommand.trim() || "yarn dev"),
+              dev_server_command: parseCommandArgs(devServerCommand),
               ...(devServerReadyUrl.trim()
                 ? { dev_server_ready_url: devServerReadyUrl.trim() }
                 : {}),
@@ -762,7 +760,7 @@ export function E2eAcceptancePanel({
             }}
           >
             <label className="form-stack">
-              <span className="muted">前端启动命令</span>
+              <span className="muted">前端启动参数（JSON 数组）</span>
               <input
                 type="text"
                 value={devServerCommand}
@@ -770,7 +768,7 @@ export function E2eAcceptancePanel({
                   setDevServerCommand(e.target.value);
                   resetConfirm();
                 }}
-                placeholder="yarn dev"
+                placeholder={'["npm", "run", "dev"]'}
               />
             </label>
             <label className="form-stack">

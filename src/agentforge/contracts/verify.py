@@ -25,8 +25,8 @@ class VerificationRulesArtifact(BaseModel):
     base_commit_sha: str
     submitted_commit_sha: str
     spec_version: int | None = None
-    test_cmd: str | None = None
-    e2e_cmd: str | None = None
+    test_cmd: list[str] | None = None
+    e2e_cmd: list[str] | None = None
     required_acs: list[str] = Field(default_factory=list)
     optional_acs: list[str] = Field(default_factory=list)
     blocking_severities: list[Literal["Blocker", "Critical", "Major"]] = Field(

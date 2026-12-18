@@ -6,6 +6,37 @@
   "additionalProperties": false,
   "required": ["schema_version", "requirement_id", "repo_id", "snapshot", "required_case_ids"],
   "properties": {
+    "expected_versions": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "runner",
+        "playwright"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runner": {
+          "type": "string"
+        },
+        "playwright": {
+          "type": "string"
+        },
+        "browser": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "browser_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "schema_version": { "const": "1.0" },
     "requirement_id": { "type": "string", "minLength": 1 },
     "repo_id": { "type": "string", "minLength": 1 },

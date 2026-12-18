@@ -545,12 +545,12 @@ async def _run_tests_and_triage_loop(
 ) -> TestReportArtifact:
     """FR-S3-06, FR-S3-07, FR-S3-08: Run automated tests (+ optional E2E) and triage failures up to cap."""
     max_triage = ctx.config.guardrails.max_triage_rounds
-    raw_test_cmd = (rules.test_cmd or "").strip()
+    test_argv = rules.test_cmd
 
     # Ensure integration worktree has dependencies ready before running tests
     ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
 
-    if not raw_test_cmd:
+    if not test_argv:
         verified_sha = ctx.git.get_head_sha(ctx.integration_dir)
         test_report = TestReportArtifact(
             header=ArtifactHeader(
@@ -583,7 +583,7 @@ async def _run_tests_and_triage_loop(
         test_report = await ctx.cmd_runner.run_tests_with_evidence(
             run_id=ctx.run.run_id,
             verified_commit_sha=verified_sha,
-            test_cmd=raw_test_cmd,
+            test_cmd=test_argv,
             cwd=ctx.integration_dir,
             report_cfg=ctx.config.project.test_report,
             e2e_cmd=rules.e2e_cmd,

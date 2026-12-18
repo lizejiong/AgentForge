@@ -1,20 +1,20 @@
-"""Real cross-language integration test for Batch 2C: Python E2eRunner -> real Batch 1 `af-e2e` CLI -> order-refund fixture -> SQLite -> RequirementController gate."""
+"""Exercise the requirement dispatcher with the real Runner and public refund fixture."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-import shutil
+import socket
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agentforge.e2e.installation import resolve_runner, runner_directory
 from agentforge.e2e.models import E2ePlannedCase, E2eTestPlan
-from agentforge.e2e.runner import E2eRunConfig, E2eRunner
-from agentforge.e2e.scaffold import install_local_e2e_core
-from agentforge.e2e.snapshot import build_acceptance_snapshot
+from agentforge.kernel import process
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     AcceptanceItem,
@@ -28,542 +28,196 @@ from agentforge.requirements.models import (
 )
 from agentforge.requirements.store import RequirementStore
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-E2E_CORE_ROOT = REPO_ROOT / "packages" / "e2e-core"
+API_CASE = "ORDER-API-ONLY"
+UI_CASE = "ORDER-REFUND-UI"
+SENSITIVE_CASE = "PAYMENT-SENSITIVE"
+RETRY_CASE = "FLAKY-RETRY"
+BROKEN_CASE = "BROKEN-EVIDENCE"
 
 
-def _find_node22_dir() -> Path | None:
-    candidates = [
-        Path.home() / ".local" / "node" / "bin",
-        Path(shutil.which("node") or "").parent,
-    ]
-    for bindir in candidates:
-        node_bin = bindir / "node"
-        if node_bin.exists():
-            out = subprocess.check_output([str(node_bin), "-v"], text=True).strip().lstrip("v")
-            major, minor = (int(p) for p in out.split(".")[:2])
-            if major > 22 or (major == 22 and minor >= 19):
-                return bindir
-    return None
+def _git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
 
-class _FakeControlStore:
-    def __init__(self, runs: dict[str, object]) -> None:
-        self._runs = runs
+def _seed_requirement(root: Path, repo: Path, sha: str, cases: list[str]) -> tuple[RequirementController, SimpleNamespace]:
+    store = RequirementStore(root / "hub")
+    project = BusinessProject(
+        project_id="refund", name="Order Refund",
+        repositories=[Repository(repo_id="orders", path=str(repo))],
+    )
+    store.save_project(project)
+    plan = DeliveryPlan(
+        goal="Verify order refund",
+        repositories=[PlannedRepository(repo_id="orders", role="write", scope="API and UI")],
+        requirements=[RequirementItem(
+            id="REQ-ORDER", title="Order refund", description="Refund through browser", repo_ids=["orders"],
+        )],
+        acceptance=[AcceptanceItem(
+            id="AC-ORDER", description="Refund state matches", req_ids=["REQ-ORDER"],
+            repo_ids=["orders"], scope="repository",
+        )],
+        e2e_test_plan=E2eTestPlan(
+            enabled=True, target_repo_id="orders",
+            cases=[E2ePlannedCase(
+                case_id=case, ac_ids=["AC-ORDER"], action="create",
+                target_path="e2e/specs/refund.spec.yaml", summary=case, required=True,
+                kind="api_flow" if case == API_CASE else "web_ui",
+            ) for case in cases],
+        ),
+    )
+    store.create(RequirementRecord(
+        requirement_id="refund-1", project_id="refund", title="Order Refund",
+        created_at="2026-12-16T10:00:00+00:00", approved_at="2026-12-16T10:01:00+00:00",
+        candidates=[Candidate(repo_id="orders", path=str(repo), base_ref="main", base_commit_sha=sha)],
+        sources=[], plan=plan, run_ids={"orders": "delivery-1"},
+    ))
+    run = SimpleNamespace(repo_path=str(repo))
+    status = SimpleNamespace(
+        status="COMPLETED", report_valid=True, integration_branch="main",
+        verified_commit_sha=sha, current_stage="stage3", current_step="done",
+        pause_context={}, report_validity_detail="", error=None,
+    )
+    delivery = SimpleNamespace(
+        get_status=lambda _: status, store=SimpleNamespace(get_run=lambda _: run),
+    )
+    ctrl = RequirementController(SimpleNamespace(controller=delivery), store=store)
+    ctrl._controllers[repo.resolve()] = delivery
+    return ctrl, status
 
-    def get_run(self, run_id: str) -> object | None:
-        return self._runs.get(run_id)
 
-
-class _FakeRepoController:
-    def __init__(self, statuses: dict[str, SimpleNamespace], runs: dict[str, object]) -> None:
-        self._statuses = statuses
-        self.store = _FakeControlStore(runs)
-
-    def get_status(self, run_id: str) -> SimpleNamespace:
-        return self._statuses[run_id]
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(_find_node22_dir() is None, reason="Node >=22.19.0 not available")
-async def test_batch2c_real_python_runner_to_ts_af_e2e_order_refund_acceptance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    node_dir = _find_node22_dir()
-    assert node_dir is not None
-    bin_js = E2E_CORE_ROOT / "dist" / "src" / "bin.js"
-    fixture_srv_js = E2E_CORE_ROOT / "dist" / "tests" / "fixtures" / "order-refund-server.js"
-    fixture_nodes_js = E2E_CORE_ROOT / "dist" / "tests" / "fixtures" / "order-nodes.js"
-    if not bin_js.exists() or not fixture_srv_js.exists() or not fixture_nodes_js.exists():
-        pytest.skip("packages/e2e-core/dist fixtures not built")
-
-    monkeypatch.setenv("PATH", f"{node_dir}:{os.environ.get('PATH', '')}")
-
-    # 1. Start the real order-refund fixture server in a Node subprocess
-    srv_script = tmp_path / "start-fixture.mjs"
-    srv_script.write_text(
-        f"""
-import {{ startOrderRefundFixtureServer }} from {fixture_srv_js.as_uri()!r};
-const srv = await startOrderRefundFixtureServer();
-console.log(JSON.stringify({{ baseUrl: srv.baseUrl }}));
-const shutdown = async () => {{
-  await srv.close();
-  process.exit(0);
-}};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-""",
+def _fixture_command(repo: Path) -> tuple[str, str]:
+    root = runner_directory()
+    try:
+        command, _ = resolve_runner()
+    except (OSError, RuntimeError) as exc:
+        if os.getenv("AGENTFORGE_PLATFORM_TEST") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    node = command[0]
+    fixture = root / "dist" / "tests" / "fixtures"
+    spec_module = (fixture / "order-refund-spec.js").as_uri()
+    spec = subprocess.check_output(
+        [node, "--input-type=module", "-e",
+         f"import {{ FULL_SPEC_YAML }} from {json.dumps(spec_module)}; process.stdout.write(FULL_SPEC_YAML);"],
         encoding="utf-8",
     )
-    srv_proc = subprocess.Popen(
-        [str(node_dir / "node"), str(srv_script)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert srv_proc.stdout is not None
-        ready_line = srv_proc.stdout.readline().strip()
-        assert ready_line, f"Fixture server failed to start: {srv_proc.stderr.read() if srv_proc.stderr else ''}"
-        base_url = json.loads(ready_line)["baseUrl"]
-
-        # 2. Initialize a real Git repo with order-refund E2E spec + fixture nodes
-        repo_path = tmp_path / "order-web"
-        repo_path.mkdir()
-        (repo_path / "package.json").write_text(
-            json.dumps({"name": "order-web", "private": True, "type": "module"}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        (repo_path / "yarn.lock").write_text("", encoding="utf-8")
-        (repo_path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
-        (repo_path / "e2e" / "nodes").mkdir(parents=True)
-        (repo_path / "e2e" / "specs").mkdir(parents=True)
-        (repo_path / "e2e" / "nodes" / "index.mjs").write_text(
-            f"""
-import {{ createOrderFixtureNodes }} from {fixture_nodes_js.as_uri()!r};
-export function createNodes() {{
-  return createOrderFixtureNodes();
-}}
-""",
-            encoding="utf-8",
-        )
-        (repo_path / "e2e" / "specs" / "order-refund.spec.yaml").write_text(
-            """afterEach:
-  - order.cleanup: {}
-
-cases:
-  - case_id: ORDER-API-ONLY
-    name: Pure API order creation and status check
-    tags: ["@api"]
-    kind: api_flow
-    ac_ids: ["AC-ORDER-API-001"]
-    steps:
-      - order.create:
-          amount: 5000
-      - order.assertStatus:
-          expectedStatus: PAID
-          expectedRefundAmount: 0
-""",
-            encoding="utf-8",
-        )
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_path, check=True)
-        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo_path, check=True)
-        subprocess.run(["git", "config", "user.email", "tester@local"], cwd=repo_path, check=True)
-        subprocess.run(["git", "add", "."], cwd=repo_path, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init order-web"], cwd=repo_path, check=True)
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo_path, text=True
-        ).strip()
-
-        # 3. Create clean Git worktree and install local @company/e2e-core
-        wt = tmp_path / "order-web-wt"
-        subprocess.run(
-            ["git", "worktree", "add", "-q", str(wt), "-b", "feat/order-e2e"],
-            cwd=repo_path,
-            check=True,
-        )
-        install_local_e2e_core(wt, core_dir=E2E_CORE_ROOT)
-        assert (wt / "node_modules" / ".bin" / "af-e2e").exists()
-
-        # 4. Create requirement in SQLite store + RequirementController
-        store = RequirementStore(tmp_path / "hub")
-        store.save_project(
-            BusinessProject(
-                project_id="proj_order",
-                name="Order Project",
-                repositories=[Repository(repo_id="order-web", path=str(repo_path))],
-            )
-        )
-        e2e_plan = E2eTestPlan(
-            enabled=True,
-            target_repo_id="order-web",
-            cases=[
-                E2ePlannedCase(
-                    case_id="ORDER-API-ONLY",
-                    ac_ids=["AC-ORDER-API-001"],
-                    action="create",
-                    target_path="e2e/specs/order-refund.spec.yaml",
-                    summary="Pure API order creation and status check",
-                    required=True,
-                    kind="api_flow",
-                )
-            ],
-        )
-        plan = DeliveryPlan(
-            goal="Verify order API E2E end-to-end",
-            repositories=[PlannedRepository(repo_id="order-web", role="write", scope="API")],
-            requirements=[
-                RequirementItem(
-                    id="REQ-ORDER",
-                    title="Order API",
-                    description="Create and verify order",
-                    repo_ids=["order-web"],
-                )
-            ],
-            acceptance=[
-                AcceptanceItem(
-                    id="AC-ORDER-API-001",
-                    description="Order API works",
-                    req_ids=["REQ-ORDER"],
-                    repo_ids=["order-web"],
-                    scope="repository",
-                    required=True,
-                )
-            ],
-            e2e_test_plan=e2e_plan,
-        )
-        store.create(
-            RequirementRecord(
-                requirement_id="req_order_1",
-                project_id="proj_order",
-                title="Order Refund E2E",
-                created_at="2026-12-16T10:00:00+00:00",
-                approved_at="2026-12-16T10:01:00+00:00",
-                candidates=[
-                    Candidate(
-                        repo_id="order-web",
-                        path=str(repo_path),
-                        base_ref="main",
-                        base_commit_sha=sha,
-                    )
-                ],
-                sources=[],
-                plan=plan,
-                run_ids={"order-web": "run_order_1"},
-            )
-        )
-
-        # 5. Execute real af-e2e via Python E2eRunner
-        snap = build_acceptance_snapshot({"order-web": sha}, e2e_plan, revision=1)
-        out_dir = store.root / "e2e_runs" / "req_order_1" / "e2e_real_1"
-        cache_dir = store.root / "e2e_cache"
-        runner = E2eRunner(store)
-        run_summary = await runner.execute(
-            E2eRunConfig(
-                requirement_id="req_order_1",
-                e2e_run_id="e2e_real_1",
-                repo_id="order-web",
-                repo_path=repo_path,
-                worktree_path=wt,
-                output_dir=out_dir,
-                cache_dir=cache_dir,
-                base_url=base_url,
-                environment_confirmed=True,
-                snapshot=snap,
-                required_case_ids=["ORDER-API-ONLY"],
-                env_overrides={
-                    "E2E_LOGIN_URL": "/api/login",
-                    "E2E_AUTH_USER": "tester",
-                    "E2E_AUTH_PASS": "secret123",
-                },
-            )
-        )
-
-        # 6. Verify real execution report & persisted SQLite records
-        assert run_summary.status == "passed"
-        assert run_summary.origin == "local_run"
-        assert run_summary.execution_complete is True
-        assert run_summary.required_all_passed is True
-        assert run_summary.repo_id == "order-web"
-        assert run_summary.snapshot == snap
-        assert run_summary.counts.total == 1
-        assert run_summary.counts.passed == 1
-        assert (out_dir / "summary.json").is_file()
-
-        saved_summary, saved_detail = store.get_e2e_run("req_order_1", "e2e_real_1")
-        assert saved_summary.status == "passed"
-        assert saved_detail is not None
-        assert [c.case_id for c in saved_detail.cases] == ["ORDER-API-ONLY"]
-        assert saved_detail.cases[0].status == "passed"
-
-        # Verify worktree remained clean
-        porcelain = subprocess.check_output(
-            ["git", "-C", str(wt), "status", "--porcelain"], text=True
-        ).strip()
-        assert porcelain == ""
-
-        # 7. Verify RequirementController.status() accepts the requirement
-        fake_repo_ctrl = _FakeRepoController(
-            statuses={
-                "run_order_1": SimpleNamespace(
-                    status="COMPLETED",
-                    report_valid=True,
-                    integration_branch="feat/order-e2e",
-                    verified_commit_sha=sha,
-                    current_stage="stage3",
-                    current_step="done",
-                    pause_context={},
-                    report_validity_detail="",
-                    error=None,
-                )
-            },
-            runs={"run_order_1": SimpleNamespace(repo_path=str(repo_path))},
-        )
-        fake_workflow = SimpleNamespace(controller=fake_repo_ctrl)
-        ctrl = RequirementController(fake_workflow, store=store)  # type: ignore[arg-type]
-        ctrl._controllers[repo_path.resolve()] = fake_repo_ctrl  # type: ignore[assignment]
-        req_status = ctrl.status("req_order_1")
-        assert req_status.e2e_acceptance is not None
-        assert req_status.e2e_acceptance.status == "passed"
-        assert req_status.status == "accepted"
-    finally:
-        srv_proc.terminate()
-        try:
-            srv_proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            srv_proc.kill()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(_find_node22_dir() is None, reason="Node >=22.19.0 not available")
-async def test_batch2c_real_python_runner_to_ts_af_e2e_order_refund_ui_chromium_acceptance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Real cross-language UI integration: Python E2eRunner -> af-e2e CLI -> Chromium -> UI refund -> API assert -> SQLite -> RequirementController.status()."""
-    node_dir = _find_node22_dir()
-    assert node_dir is not None
-    bin_js = E2E_CORE_ROOT / "dist" / "src" / "bin.js"
-    fixture_srv_js = E2E_CORE_ROOT / "dist" / "tests" / "fixtures" / "order-refund-server.js"
-    fixture_nodes_js = E2E_CORE_ROOT / "dist" / "tests" / "fixtures" / "order-nodes.js"
-    if not bin_js.exists() or not fixture_srv_js.exists() or not fixture_nodes_js.exists():
-        pytest.skip("packages/e2e-core/dist fixtures not built")
-
-    monkeypatch.setenv("PATH", f"{node_dir}:{os.environ.get('PATH', '')}")
-
-    # 1. Start real order-refund UI + API fixture server
-    srv_script = tmp_path / "start-ui-fixture.mjs"
-    srv_script.write_text(
-        f"""
-import {{ startOrderRefundFixtureServer }} from {fixture_srv_js.as_uri()!r};
-const srv = await startOrderRefundFixtureServer();
-console.log(JSON.stringify({{ baseUrl: srv.baseUrl }}));
-const shutdown = async () => {{
-  await srv.close();
-  process.exit(0);
-}};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-""",
+    (repo / "e2e" / "specs").mkdir(parents=True)
+    (repo / "e2e" / "nodes").mkdir()
+    (repo / "e2e" / "specs" / "refund.spec.yaml").write_text(spec, encoding="utf-8")
+    (repo / "e2e" / "nodes" / "index.mjs").write_text(
+        f'export {{ createOrderFixtureNodes as createNodes }} from "{(fixture / "order-nodes.js").as_uri()}";',
         encoding="utf-8",
     )
-    srv_proc = subprocess.Popen(
-        [str(node_dir / "node"), str(srv_script)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    (repo / "serve.mjs").write_text(
+        f'''import {{ startOrderRefundFixtureServer }} from "{(fixture / "order-refund-server.js").as_uri()}";
+const server = await startOrderRefundFixtureServer(Number(process.argv[2] || 0));
+console.log(JSON.stringify({{ baseUrl: server.baseUrl }}));
+''',
+        encoding="utf-8",
+    )
+    name = "refund-fixture"
+    (repo / "package.json").write_text(json.dumps({"name": name, "private": True}), encoding="utf-8")
+    (repo / "package-lock.json").write_text(json.dumps({
+        "name": name, "lockfileVersion": 3, "packages": {"": {"name": name}},
+    }), encoding="utf-8")
+    return node, "serve.mjs"
+
+
+def _assert_recording(report: Path, record: dict) -> None:
+    assert record["video_status"] == "playable"
+    video = report / record["video_path"]
+    assert video.stat().st_size > 1000
+    with video.open("rb") as handle:
+        assert handle.read(4) == bytes.fromhex("1a45dfa3")  # WebM EBML header
+
+
+@pytest.mark.parametrize("browser", [False, True], ids=["api-without-browser", "chromium"])
+async def test_refund_through_requirement_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, browser: bool,
+) -> None:
+    if browser and "AGENTFORGE_PLATFORM_TEST" not in os.environ:
+        pytest.skip("set AGENTFORGE_PLATFORM_TEST=1 after installing Chromium and FFmpeg")
+
+    repo = tmp_path / "订单 退款"
+    repo.mkdir()
+    node, server = _fixture_command(repo)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "Refund fixture")
+    sha = _git(repo, "rev-parse", "HEAD")
+
+    cases = [UI_CASE, SENSITIVE_CASE, RETRY_CASE, API_CASE] if browser else [API_CASE]
+    ctrl, delivery = _seed_requirement(tmp_path, repo, sha, cases)
+    server_proc = None
+    if browser:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        frontend = {
+            "frontend_service_mode": "managed",
+            "dev_server_command": [node, server, str(port)],
+            "dev_server_ready_url": f"{url}/health",
+        }
+    else:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "no browsers installed"))
+        server_proc = await process.spawn(node, server, cwd=repo, stdout=asyncio.subprocess.PIPE)
+        line = await asyncio.wait_for(server_proc.stdout.readline(), timeout=15)
+        url = json.loads(line)["baseUrl"]
+        frontend = {"frontend_service_mode": "external"}
+
+    options = dict(
+        base_url=url, sync=True, environment_confirmed=True, auth_mode="password",
+        login_url="/api/login", auth_user="tester", auth_pass="secret123",
+        env_overrides={"E2E_VIDEO": "on" if browser else "off"},
+        **frontend,
     )
     try:
-        assert srv_proc.stdout is not None
-        ready_line = srv_proc.stdout.readline().strip()
-        assert ready_line, (
-            f"Fixture server failed to start: {srv_proc.stderr.read() if srv_proc.stderr else ''}"
-        )
-        base_url = json.loads(ready_line)["baseUrl"]
+        run_id, summary, status = await ctrl.run_e2e("refund-1", **options)
+        assert summary is not None and summary.status == "passed", (summary, status.e2e_acceptance)
+        assert summary.execution_complete and summary.required_all_passed
+        assert summary.snapshot.versions == {"orders": sha}
+        assert status.status == "accepted"
+        out = Path(summary.report_dir)
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        report = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        assert manifest["required_case_ids"] == cases
+        assert not (ctrl.store.root / "e2e_worktrees" / "refund-1" / run_id).exists()
+        assert "secret123" not in (out / "summary.json").read_text(encoding="utf-8")
+        assert report["browser_launched"] is browser
+        assert report["runtime_versions"]["runner"] == manifest["expected_versions"]["runner"]
+        assert report["runtime_versions"]["playwright"] == manifest["expected_versions"]["playwright"]
+        if browser:
+            assert report["runtime_versions"]["browser_revision"] == manifest["expected_versions"]["browser_revision"]
+            assert (out / "dev-server.log").is_file()
+            found = {case["case_id"]: case for case in report["cases"]}
+            _assert_recording(out, found[UI_CASE])
+            assert found[SENSITIVE_CASE]["video_path"] is None
+            assert found[SENSITIVE_CASE]["screenshot_path"] is None
+            durable = found[RETRY_CASE]["attempts"]
+            assert [attempt["status"] for attempt in durable] == ["failed", "passed"]
+            assert durable[0]["video_path"] != durable[1]["video_path"]
+            for attempt in durable:
+                _assert_recording(out, attempt)
 
-        # 2. Initialize Git repo with ORDER-REFUND-UI (web_ui, Chromium + UI click + API assert)
-        repo_path = tmp_path / "order-ui-web"
-        repo_path.mkdir()
-        (repo_path / "package.json").write_text(
-            json.dumps({"name": "order-ui-web", "private": True, "type": "module"}, indent=2)
-            + "\n",
-            encoding="utf-8",
-        )
-        (repo_path / "yarn.lock").write_text("", encoding="utf-8")
-        (repo_path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
-        (repo_path / "e2e" / "nodes").mkdir(parents=True)
-        (repo_path / "e2e" / "specs").mkdir(parents=True)
-        (repo_path / "e2e" / "nodes" / "index.mjs").write_text(
-            f"""
-import {{ createOrderFixtureNodes }} from {fixture_nodes_js.as_uri()!r};
-export function createNodes() {{
-  return createOrderFixtureNodes();
-}}
-""",
-            encoding="utf-8",
-        )
-        (repo_path / "e2e" / "specs" / "order-refund-ui.spec.yaml").write_text(
-            """afterEach:
-  - order.cleanup: {}
-
-cases:
-  - case_id: ORDER-REFUND-UI
-    name: Order refund full flow with API seed, Chromium UI click, and deterministic backend assert
-    tags: ["@P0", "@refund"]
-    kind: web_ui
-    ac_ids: ["AC-REFUND-001"]
-    steps:
-      - order.create:
-          amount: 19900
-      - order.openDetail: {}
-      - order.uiRefund: {}
-      - order.assertStatus:
-          expectedStatus: REFUNDED
-          expectedRefundAmount: 19900
-""",
-            encoding="utf-8",
-        )
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_path, check=True)
-        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo_path, check=True)
-        subprocess.run(["git", "config", "user.email", "tester@local"], cwd=repo_path, check=True)
-        subprocess.run(["git", "add", "."], cwd=repo_path, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init order-ui-web"], cwd=repo_path, check=True)
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo_path, text=True
-        ).strip()
-
-        # 3. Clean Git worktree + local @company/e2e-core install
-        wt = tmp_path / "order-ui-web-wt"
-        subprocess.run(
-            ["git", "worktree", "add", "-q", str(wt), "-b", "feat/order-ui-e2e"],
-            cwd=repo_path,
-            check=True,
-        )
-        install_local_e2e_core(wt, core_dir=E2E_CORE_ROOT)
-
-        # 4. Requirement + SQLite store
-        store = RequirementStore(tmp_path / "hub")
-        store.save_project(
-            BusinessProject(
-                project_id="proj_order_ui",
-                name="Order UI Project",
-                repositories=[Repository(repo_id="order-ui-web", path=str(repo_path))],
+            _, diagnostic, _ = await ctrl.run_e2e(
+                "refund-1", purpose="diagnostic", scope="all", case_ids=[BROKEN_CASE], **options,
             )
-        )
-        e2e_plan = E2eTestPlan(
-            enabled=True,
-            target_repo_id="order-ui-web",
-            cases=[
-                E2ePlannedCase(
-                    case_id="ORDER-REFUND-UI",
-                    ac_ids=["AC-REFUND-001"],
-                    action="create",
-                    target_path="e2e/specs/order-refund-ui.spec.yaml",
-                    summary="Order refund full UI flow with API seed and backend assert",
-                    required=True,
-                    kind="web_ui",
-                )
-            ],
-        )
-        plan = DeliveryPlan(
-            goal="Verify order refund UI E2E end-to-end with Chromium",
-            repositories=[PlannedRepository(repo_id="order-ui-web", role="write", scope="UI")],
-            requirements=[
-                RequirementItem(
-                    id="REQ-REFUND-UI",
-                    title="Order Refund UI",
-                    description="Refund order via Chromium UI and assert backend status",
-                    repo_ids=["order-ui-web"],
-                )
-            ],
-            acceptance=[
-                AcceptanceItem(
-                    id="AC-REFUND-001",
-                    description="User can refund order via UI",
-                    req_ids=["REQ-REFUND-UI"],
-                    repo_ids=["order-ui-web"],
-                    scope="repository",
-                    required=True,
-                )
-            ],
-            e2e_test_plan=e2e_plan,
-        )
-        store.create(
-            RequirementRecord(
-                requirement_id="req_order_ui_1",
-                project_id="proj_order_ui",
-                title="Order Refund UI E2E",
-                created_at="2026-12-16T10:00:00+00:00",
-                approved_at="2026-12-16T10:01:00+00:00",
-                candidates=[
-                    Candidate(
-                        repo_id="order-ui-web",
-                        path=str(repo_path),
-                        base_ref="main",
-                        base_commit_sha=sha,
-                    )
-                ],
-                sources=[],
-                plan=plan,
-                run_ids={"order-ui-web": "run_order_ui_1"},
-            )
-        )
+            assert diagnostic is not None
+            diag_out = Path(diagnostic.report_dir)
+            diag_raw = (diag_out / "summary.json").read_text(encoding="utf-8")
+            broken = json.loads(diag_raw)["cases"][0]
+            assert broken["status"] == "failed"
+            assert (diag_out / broken["screenshot_path"]).stat().st_size > 1000
+            assert "super_secret_jwt_123" not in diag_raw
+            assert ctrl.status("refund-1").status == "accepted"
 
-        # 5. Execute real af-e2e CLI with Chromium (no vision model required)
-        snap = build_acceptance_snapshot({"order-ui-web": sha}, e2e_plan, revision=1)
-        out_dir = store.root / "e2e_runs" / "req_order_ui_1" / "e2e_ui_real_1"
-        cache_dir = store.root / "e2e_cache"
-        runner = E2eRunner(store)
-        run_summary = await runner.execute(
-            E2eRunConfig(
-                requirement_id="req_order_ui_1",
-                e2e_run_id="e2e_ui_real_1",
-                repo_id="order-ui-web",
-                repo_path=repo_path,
-                worktree_path=wt,
-                output_dir=out_dir,
-                cache_dir=cache_dir,
-                base_url=base_url,
-                environment_confirmed=True,
-                snapshot=snap,
-                required_case_ids=["ORDER-REFUND-UI"],
-                frontend_service_mode="external",
-                env_overrides={
-                    "E2E_LOGIN_URL": "/api/login",
-                    "E2E_AUTH_USER": "tester",
-                    "E2E_AUTH_PASS": "secret123",
-                },
-            )
-        )
-
-        # 6. Verify real Chromium UI execution report & SQLite persistence
-        assert run_summary.status == "passed"
-        assert run_summary.origin == "local_run"
-        assert run_summary.execution_complete is True
-        assert run_summary.required_all_passed is True
-        assert run_summary.repo_id == "order-ui-web"
-        assert run_summary.snapshot == snap
-        assert run_summary.counts.total == 1
-        assert run_summary.counts.passed == 1
-
-        raw_report = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
-        assert raw_report["browser_launched"] is True
-        assert raw_report["cases"][0]["case_id"] == "ORDER-REFUND-UI"
-        assert raw_report["cases"][0]["status"] == "passed"
-
-        saved_summary, saved_detail = store.get_e2e_run("req_order_ui_1", "e2e_ui_real_1")
-        assert saved_summary.status == "passed"
-        assert saved_detail is not None
-        assert [c.case_id for c in saved_detail.cases] == ["ORDER-REFUND-UI"]
-
-        # 7. Verify RequirementController.status() accepts the requirement
-        fake_repo_ctrl = _FakeRepoController(
-            statuses={
-                "run_order_ui_1": SimpleNamespace(
-                    status="COMPLETED",
-                    report_valid=True,
-                    integration_branch="feat/order-ui-e2e",
-                    verified_commit_sha=sha,
-                    current_stage="stage3",
-                    current_step="done",
-                    pause_context={},
-                    report_validity_detail="",
-                    error=None,
-                )
-            },
-            runs={"run_order_ui_1": SimpleNamespace(repo_path=str(repo_path))},
-        )
-        fake_workflow = SimpleNamespace(controller=fake_repo_ctrl)
-        ctrl = RequirementController(fake_workflow, store=store)  # type: ignore[arg-type]
-        ctrl._controllers[repo_path.resolve()] = fake_repo_ctrl  # type: ignore[assignment]
-        req_status = ctrl.status("req_order_ui_1")
-        assert req_status.e2e_acceptance is not None
-        assert req_status.e2e_acceptance.status == "passed"
-        assert req_status.status == "accepted"
+        _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+             "commit", "--allow-empty", "-m", "New untested commit")
+        delivery.verified_commit_sha = _git(repo, "rev-parse", "HEAD")
+        assert ctrl.status("refund-1").e2e_acceptance.status != "passed"
     finally:
-        srv_proc.terminate()
-        try:
-            srv_proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            srv_proc.kill()
+        if server_proc is not None:
+            process.signal_group(server_proc.pid, force=True)
+            await server_proc.wait()
+            process.release(server_proc.pid)

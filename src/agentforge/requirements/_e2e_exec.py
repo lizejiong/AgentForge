@@ -315,13 +315,15 @@ class RequirementE2eExecMixin:
                 assert final_summary is not None
                 return final_summary
             finally:
-                if worktree_created or worktree_path.exists():
+                if (worktree_created or worktree_path.exists()) and not (output_dir / "runner.pid.json").exists():
                     try:
                         await asyncio.shield(
                             asyncio.to_thread(_remove_e2e_worktree, repo_path, worktree_path)
                         )
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        event_log.append("requirement.e2e_cleanup_pending", payload={
+                            "e2e_run_id": e2e_run_id, "detail": redact_secrets(str(exc)),
+                        })
                 self._e2e_tasks.pop((requirement_id, e2e_run_id), None)
 
         if sync:

@@ -181,7 +181,7 @@ def install_local_e2e_core(
 def scaffold_e2e_repo(
     repo_root: Path,
     *,
-    core_spec: str = DEFAULT_CORE_PACKAGE_SPEC,
+    core_spec: str | None = None,
     dry_run: bool = False,
     force: bool = False,
 ) -> ScaffoldResult:
@@ -190,7 +190,7 @@ def scaffold_e2e_repo(
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Target repository directory does not exist: {root}")
 
-    if _is_machine_absolute_spec(core_spec):
+    if core_spec is not None and _is_machine_absolute_spec(core_spec):
         raise ValueError(
             "Refusing to write a developer machine absolute path into committed package.json. "
             "Use a registry version range (e.g. '^0.1.0') and run `af e2e install-local` for Phase 1 dev."
@@ -218,7 +218,7 @@ def scaffold_e2e_repo(
 
     # 2. Update package.json scripts & devDependencies without overwriting existing entries
     pkg_path = root / "package.json"
-    if pkg_path.exists():
+    if core_spec is not None and pkg_path.exists():
         pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
         changed = False
 
@@ -255,7 +255,7 @@ def scaffold_e2e_repo(
             result.actions.append(
                 ScaffoldAction(path="package.json", action="skip", reason="already configured")
             )
-    else:
+    elif core_spec is not None:
         result.warnings.append("package.json not found; skipped scripts and @company/e2e-core injection.")
 
     # 3. Ensure .gitignore protects local env, reports, and cache
@@ -310,9 +310,9 @@ def scaffold_e2e_repo(
                 )
 
     result.next_steps = [
-        f"Ensure Node.js >=22.19.0 is active, then install {DEFAULT_CORE_PACKAGE_NAME} locally via `af e2e install-local --repo {root}` (or from your internal npm registry).",
-        f"Generate Node specifications: `{pm} run e2e:spec`",
-        "Install Playwright browser & ffmpeg if running UI cases: npx playwright-core install chromium-headless-shell ffmpeg",
-        f"Verify connectivity: E2E_BASE_URL=http://localhost:3000 {pm} run e2e:preflight",
+        "Install the AgentForge Runner in the AgentForge checkout with af e2e setup.",
+        "Register the business repository and run the E2E suite from the requirement console.",
     ]
+    if core_spec is not None:
+        result.next_steps.append(f"Optional direct Runner development: {pm} run e2e:spec")
     return result

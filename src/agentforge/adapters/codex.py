@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +19,7 @@ from agentforge.adapters.base import (
     UsageTelemetry,
 )
 from agentforge.config.roles import ResolvedMcp
-from agentforge.kernel.command_runner import run_shell_command
+from agentforge.kernel.command_runner import run_command
 
 
 def _toml_str(val: str) -> str:
@@ -73,11 +72,11 @@ async def _probe_bundled_sandbox(binary: Path) -> str | None:
         workspace = Path(directory)
         expected = "agentforge-sandbox-probe\n"
         (workspace / "probe.txt").write_text(expected, encoding="utf-8")
-        command = shlex.join([
+        command = [
             str(binary), "--sandbox", "read-only", "sandbox", "--", "/bin/cat", "probe.txt",
-        ])
+        ]
         try:
-            result = await run_shell_command(command, cwd=workspace, timeout_sec=5)
+            result = await run_command(command, cwd=workspace, timeout_sec=5)
         except OSError as exc:
             return f"Codex 文件沙箱无法启动：{exc}"
         if result.exit_code == 0 and result.stdout == expected:

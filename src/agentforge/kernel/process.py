@@ -13,12 +13,15 @@ if os.name == "nt":
     import pywintypes
     import win32api
     import win32job
+    import win32process
 
 _jobs: dict[int, object] = {}
 _workspaces: dict[int, Path] = {}
 
 
-def resolve_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str]:
+def resolve_argv(
+    argv: list[str], env: dict[str, str] | None = None, cwd: str | Path | None = None,
+) -> list[str]:
     """Resolve Windows executables and the Node distribution's npm shims."""
     if not argv or not argv[0]:
         raise ValueError("argv requires a program")
@@ -26,7 +29,12 @@ def resolve_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str
         return argv
 
     path = None if env is None else env.get("PATH") or env.get("Path")
-    program = shutil.which(argv[0], path=path)
+    name = argv[0]
+    if Path(name).parent != Path(".") or name.startswith(("./", ".\\")):
+        name = str((Path(cwd or Path.cwd()) / name).resolve())
+    if Path(name).name.lower() in {"npm", "npx"}:
+        name += ".cmd"
+    program = shutil.which(name, path=path)
     if program is None:
         raise FileNotFoundError(f"Program not found: {argv[0]}")
     executable = Path(program).absolute()
@@ -44,7 +52,7 @@ def resolve_argv(argv: list[str], env: dict[str, str] | None = None) -> list[str
 
 async def spawn(*argv: str, **kwargs) -> asyncio.subprocess.Process:
     """Start a new process group or a Windows Job Object with kill-on-close."""
-    command = resolve_argv(list(argv), kwargs.get("env"))
+    command = resolve_argv(list(argv), kwargs.get("env"), kwargs.get("cwd"))
     if os.name != "nt":
         return await asyncio.create_subprocess_exec(*command, start_new_session=True, **kwargs)
 
@@ -141,7 +149,7 @@ def windows_start_time(pid: int) -> str | None:
     try:
         handle = win32api.OpenProcess(0x1000, False, pid)
         try:
-            created = win32api.GetProcessTimes(handle)["CreationTime"]
+            created = win32process.GetProcessTimes(handle)["CreationTime"]
         finally:
             handle.Close()
     except pywintypes.error:

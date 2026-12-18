@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from agentforge.config.argv import Argv
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
 )
@@ -39,6 +40,13 @@ _SAFE_HOST_ENV_KEYS = (
     "LC_ALL",
     "TZ",
     "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "NODE_EXTRA_CA_CERTS",
     "TERM",
     "NODE_ENV",
     "PLAYWRIGHT_BROWSERS_PATH",
@@ -111,7 +119,7 @@ class E2eRunConfig(BaseModel):
     timeout_sec: float = Field(default=600.0, gt=0)
     env_overrides: dict[str, str] = Field(default_factory=dict)
     frontend_service_mode: Literal["external", "managed"] | None = None
-    dev_server_command: list[str] | None = None
+    dev_server_command: Argv | None = None
     dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
     dev_server_ready_timeout_sec: float = Field(default=30.0, gt=0)
@@ -179,28 +187,6 @@ class _ActiveProcess:
     worktree_path: Path
     canceled: bool = False
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-def _prepare_node_modules(repo_path: Path, worktree_path: Path) -> Callable[[], None]:
-    """Reuse main repo's node_modules via temporary symlink when worktree lacks one."""
-    wt_nm = worktree_path / "node_modules"
-    repo_nm = repo_path / "node_modules"
-    if wt_nm.exists() or wt_nm.is_symlink() or not repo_nm.is_dir():
-        return lambda: None
-    wt_nm.symlink_to(repo_nm, target_is_directory=True)
-
-    def _cleanup() -> None:
-        if wt_nm.is_symlink():
-            wt_nm.unlink(missing_ok=True)
-
-    return _cleanup
-
-
-def _resolve_af_e2e_cmd(worktree_path: Path) -> list[str]:
-    bin_path = worktree_path / "node_modules" / ".bin" / "af-e2e"
-    if bin_path.exists():
-        return [str(bin_path), "run"]
-    return ["yarn", "--silent", "af-e2e", "run"]
 
 
 def _build_child_env(config: E2eRunConfig, cache_dir: Path) -> dict[str, str]:

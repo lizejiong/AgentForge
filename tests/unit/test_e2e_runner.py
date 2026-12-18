@@ -52,6 +52,17 @@ from agentforge.requirements.models import (
 from agentforge.requirements.store import RequirementStore
 
 
+@pytest.fixture(autouse=True)
+def fake_runner_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolve():
+        scripts = list(tmp_path.rglob("af-e2e"))
+        if not scripts:
+            raise FileNotFoundError("Fixture Runner not installed")
+        return [sys.executable, str(scripts[0]), "run"], None
+
+    monkeypatch.setattr("agentforge.e2e.runner.resolve_runner", resolve)
+
+
 def _init_git_repo(path: Path) -> str:
     path.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
@@ -174,7 +185,7 @@ def _sample_summary_json(
 
 
 @pytest.mark.asyncio
-async def test_c01_cli_protocol_worktree_isolation_and_node_modules_reuse(tmp_path: Path) -> None:
+async def test_c01_cli_protocol_and_worktree_isolation(tmp_path: Path) -> None:
     """C01: Python Runner passes TS-compatible CLI flags (`--requirement`, etc.) and `E2E_*` env vars."""
     store, repo_path, worktree_path, sha = _setup_store_with_req(tmp_path)
     plan = store.get("req_run_1").plan

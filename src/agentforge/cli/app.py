@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import webbrowser
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Optional
 
@@ -99,11 +101,17 @@ def init(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径
 
 
 @app.command()
-def doctor(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径")) -> None:
-    """检查 Git 仓库健康度及 Claude Code / Codex / Antigravity (`agy`) 适配器能力矩阵。"""
-    ctrl = _controller(repo)
-    snap = asyncio.run(ctrl.doctor())
-    render_doctor(snap)
+def doctor(
+    repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径"),
+    json_output: bool = typer.Option(False, "--json", help="输出 JSON 诊断结果"),
+) -> None:
+    """检查 Git 仓库、运行环境及 Agent 适配器。"""
+    if json_output:
+        with redirect_stdout(sys.stderr):
+            snap = asyncio.run(_controller(repo).doctor())
+        typer.echo(snap.model_dump_json())
+    else:
+        render_doctor(asyncio.run(_controller(repo).doctor()))
 
 
 @app.command()

@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_serializer
 
+from agentforge.config.argv import Argv
 from agentforge.config.schema import AgentOverrideConfig
 from agentforge.e2e.config import ProjectE2eConfig
 from agentforge.e2e.models import E2eAcceptanceSnapshot, E2eAcceptanceSummary, E2eTestPlan
@@ -105,7 +106,7 @@ class AcceptanceItem(BaseModel):
     repo_ids: list[Identifier] = Field(min_length=1)
     scope: Literal["repository", "integration"]
     required: bool = True
-    command: str = ""
+    command: Argv | None = None
 
 
 class Contract(BaseModel):

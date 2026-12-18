@@ -76,7 +76,7 @@ def test_scaffold_is_idempotent_and_preserves_custom_scripts_and_files(tmp_path:
         encoding="utf-8",
     )
 
-    first = scaffold_e2e_repo(tmp_path)
+    first = scaffold_e2e_repo(tmp_path, core_spec=DEFAULT_CORE_PACKAGE_SPEC)
     assert first.package_manager == "yarn"
     assert (tmp_path / "e2e" / "nodes" / "index.mjs").exists()
     assert (tmp_path / "e2e" / "specs" / "regression" / "example.spec.yaml").exists()
@@ -91,12 +91,12 @@ def test_scaffold_is_idempotent_and_preserves_custom_scripts_and_files(tmp_path:
     # Modify a generated template file, then re-run without --force -> must skip
     readme = tmp_path / "e2e" / "README.md"
     readme.write_text("# Custom Team E2E Doc\n", encoding="utf-8")
-    second = scaffold_e2e_repo(tmp_path)
+    second = scaffold_e2e_repo(tmp_path, core_spec=DEFAULT_CORE_PACKAGE_SPEC)
     assert readme.read_text(encoding="utf-8") == "# Custom Team E2E Doc\n"
     assert all(act.action == "skip" for act in second.actions)
 
     # Re-run with --force -> overwrites template file, still preserves custom package.json script
-    forced = scaffold_e2e_repo(tmp_path, force=True)
+    forced = scaffold_e2e_repo(tmp_path, force=True, core_spec=DEFAULT_CORE_PACKAGE_SPEC)
     assert any(act.path == "e2e/README.md" and act.action == "update" for act in forced.actions)
     assert json.loads((tmp_path / "package.json").read_text(encoding="utf-8"))["scripts"][
         "test:e2e:req"
@@ -123,7 +123,7 @@ def test_scaffold_protects_existing_project_e2e_in_agentforge_config(tmp_path: P
     cfg_path.write_text(
         yaml.safe_dump(
             {
-                "project": {"e2e": "yarn custom:stage3:e2e"},
+                "project": {"e2e": ["yarn", "custom:stage3:e2e"]},
                 "test_file_patterns": ["tests/**"],
             }
         ),
@@ -133,7 +133,7 @@ def test_scaffold_protects_existing_project_e2e_in_agentforge_config(tmp_path: P
     res = scaffold_e2e_repo(tmp_path)
     assert any("project.e2e" in w for w in res.warnings)
     updated = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert updated["project"]["e2e"] == "yarn custom:stage3:e2e"
+    assert updated["project"]["e2e"] == ["yarn", "custom:stage3:e2e"]
     assert "e2e/**" in updated["test_file_patterns"]
 
 
@@ -143,3 +143,11 @@ def test_cli_af_e2e_init_invocation(tmp_path: Path) -> None:
     res = runner.invoke(app, ["e2e", "init", "--repo", str(tmp_path)])
     assert res.exit_code == 0, res.output
     assert (tmp_path / "e2e" / "nodes" / "index.mjs").exists()
+
+
+def test_default_scaffold_keeps_business_dependencies_unchanged(tmp_path: Path):
+    package = tmp_path / "package.json"
+    package.write_text('{"name": "business"}\n', encoding="utf-8")
+    scaffold_e2e_repo(tmp_path)
+    assert package.read_text(encoding="utf-8") == '{"name": "business"}\n'
+    assert (tmp_path / "e2e" / "nodes" / "index.mjs").is_file()

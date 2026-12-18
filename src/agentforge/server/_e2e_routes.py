@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Literal
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agentforge.config.argv import Argv
 from agentforge.e2e.config import ProjectE2eConfig
 from agentforge.e2e.models import E2eReportSummaryV1
 from agentforge.requirements.controller import RequirementController
@@ -37,7 +37,7 @@ class RunE2eRequest(BaseModel):
     backend_url: str | None = None
     environment_confirmed: bool = False
     frontend_service_mode: Literal["external", "managed"] | None = None
-    dev_server_command: list[str] | str | None = None
+    dev_server_command: Argv | None = None
     dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
     dev_server_ready_timeout_sec: float = Field(default=30.0, gt=0)
@@ -57,21 +57,6 @@ class RunE2eRequest(BaseModel):
     nodes_module: str | None = None
     parent_run_id: str | None = None
     sync: bool = False
-
-    @field_validator("dev_server_command")
-    @classmethod
-    def _normalize_dev_server_command(cls, v: list[str] | str | None) -> list[str] | None:
-        if v is None:
-            return None
-        if isinstance(v, str):
-            tokens = shlex.split(v)
-            if not tokens:
-                raise ValueError("dev_server_command cannot be blank")
-            return tokens
-        cleaned = [part.strip() for part in v if part.strip()]
-        if not cleaned:
-            raise ValueError("dev_server_command cannot be empty")
-        return cleaned
 
     @model_validator(mode="after")
     def _validate_managed_mode(self) -> "RunE2eRequest":

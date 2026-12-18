@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shlex
 import sys
 from pathlib import Path
 
@@ -215,14 +214,14 @@ async def test_explicit_report_ignores_stale_file_and_accepts_fresh_file(tmp_pat
     report_path.write_text(stale_xml, encoding="utf-8")
 
     # Stale untracked report is ignored when command does not regenerate it
-    rep_stale = await runner.run_tests_with_evidence("run_stale", "a" * 40, "echo ok", tmp_path, report_cfg=cfg)
+    rep_stale = await runner.run_tests_with_evidence("run_stale", "a" * 40, [sys.executable, "-c", "print('ok')"], tmp_path, report_cfg=cfg)
     assert rep_stale.exit_code == 0 and rep_stale.parse_mode == "raw_output" and rep_stale.cases == []
     assert "未检测到本轮新生成的测试报告文件" in rep_stale.redacted_excerpt
 
     # Fresh report written during this run is parsed as explicit_junit
     py_code = f"from pathlib import Path; Path({report_rel!r}).write_text({fresh_xml!r}, encoding='utf-8')"
     rep_fresh = await runner.run_tests_with_evidence(
-        "run_fresh", "b" * 40, f"{shlex.quote(sys.executable)} -c {shlex.quote(py_code)}", tmp_path, report_cfg=cfg
+        "run_fresh", "b" * 40, [sys.executable, "-c", py_code], tmp_path, report_cfg=cfg
     )
     assert rep_fresh.exit_code == 0 and rep_fresh.parse_mode == "explicit_junit"
     assert [c.name for c in rep_fresh.cases] == ["test_fresh_pass"]
@@ -237,7 +236,7 @@ async def test_explicit_report_ignores_stale_file_and_accepts_fresh_file(tmp_pat
     git_command(git_repo, "add", report_rel)
     git_command(git_repo, "commit", "-m", "commit tracked report")
 
-    rep_tracked = await runner.run_tests_with_evidence("run_tracked", "c" * 40, "echo ok", git_repo, report_cfg=cfg)
+    rep_tracked = await runner.run_tests_with_evidence("run_tracked", "c" * 40, [sys.executable, "-c", "print('ok')"], git_repo, report_cfg=cfg)
     assert tracked.is_file()
     assert rep_tracked.exit_code == 0 and rep_tracked.parse_mode == "raw_output" and rep_tracked.cases == []
 

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agentforge.config.schema import WorktreeBootstrapConfig
+from agentforge.kernel.bootstrap import bootstrap_commands
 from agentforge.kernel.filesystem import remove_tree
 from agentforge.kernel.lock import find_processes_using_dir
 
@@ -416,24 +417,10 @@ class GitManager:
         self._record_worktree_bootstrap_metadata(wt_dir, managed_paths, symlink_paths)
 
         if bootstrap.commands:
-            wt_git_dir = self._linked_worktree_git_dir(wt_dir)
-            cmd_digest = hashlib.sha256("\n".join(bootstrap.commands).encode("utf-8")).hexdigest()
-            marker = (wt_git_dir / "af-bootstrap-commands.sha256") if wt_git_dir is not None else None
-            if marker is not None and marker.is_file() and marker.read_text(encoding="utf-8").strip() == cmd_digest:
-                return
-            for cmd in bootstrap.commands:
-                res = subprocess.run(
-                    cmd,
-                    shell=True,
-                    cwd=str(wt_dir),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if res.returncode != 0:
-                    raise GitError(f"worktree_bootstrap command failed ({cmd}): {res.stderr.strip()}")
-            if marker is not None:
-                marker.write_text(cmd_digest + "\n", encoding="utf-8")
+            try:
+                bootstrap_commands(bootstrap.commands, wt_dir, self._linked_worktree_git_dir(wt_dir))
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                raise GitError(str(exc)) from exc
 
     def _unlink_bootstrap_symlinks(self, wt_dir: Path, symlinks: list[str] | None = None) -> None:
         """Unlink symlinks inside worktree before removal so host dependency dirs are never touched."""

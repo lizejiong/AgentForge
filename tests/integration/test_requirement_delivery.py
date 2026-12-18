@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shlex
 import sys
 from pathlib import Path
 
@@ -103,7 +102,7 @@ async def test_requirement_runs_use_unified_prd_images_and_check_observed_commit
                 "req_ids": ["REQ-REFUND"],
                 "repo_ids": ["payment", "orders"],
                 "scope": "integration",
-                "command": f"{sys.executable} -c {shlex.quote(integration_code)}",
+                "command": [sys.executable, "-c", integration_code],
             },
         ],
         "dependencies": [{"producer": "payment", "consumer": "orders"}],
@@ -226,7 +225,7 @@ async def test_requirement_runs_use_unified_prd_images_and_check_observed_commit
         assert analyzed.status_code == 200, analyzed.text
         body = analyzed.json()
         stored_plan = body["requirement"]["plan"]
-        assert stored_plan["acceptance"][2]["command"] == ""
+        assert stored_plan["acceptance"][2]["command"] is None
         assert stored_plan["dependencies"] == plan["dependencies"]
         assert stored_plan["clarifications"] == [
             {
