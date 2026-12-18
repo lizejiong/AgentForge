@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+AGENTFORGE_RUNTIME_ID=$(cat /proc/sys/kernel/random/uuid)
+export AGENTFORGE_RUNTIME_ID
+for directory in "${AGENTFORGE_REPO_ROOT:-/workspace}" "${AGENTFORGE_HUB:-/tmp/af-demo/hub}"; do
+    if ! mkdir -p "$directory" || [ ! -w "$directory" ]; then
+        printf 'AgentForge path must be writable by UID/GID 1000: %s\n' "$directory" >&2
+        exit 1
+    fi
+done
+exec "$@"

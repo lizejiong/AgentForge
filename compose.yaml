@@ -1,8 +1,10 @@
 services:
   agentforge:
-    build: .
+    build:
+      context: .
+      target: "${AGENTFORGE_IMAGE_TARGET:-e2e}"
     init: true
-    image: agentforge-console:local
+    image: "agentforge:${AGENTFORGE_IMAGE_TARGET:-e2e}"
     platform: linux/amd64
     ports:
       - "127.0.0.1:${AGENTFORGE_PORT:-8767}:8767"
@@ -10,12 +12,11 @@ services:
       AGENTFORGE_PORT: "${AGENTFORGE_PORT:-8767}"
       AGENTFORGE_REPO_ROOT: "${AGENTFORGE_REPO_ROOT:-/workspace}"
     volumes:
-      - type: bind
-        source: "${AGENTFORGE_WORKSPACE:-.}"
-        target: /workspace
+      - checkout:/workspace
       - delivery:/tmp/af-demo
       - codex:/home/agentforge/.codex
       - gemini:/home/agentforge/.gemini
+    shm_size: 512m
     cap_drop:
       - ALL
     security_opt:
@@ -23,6 +24,8 @@ services:
       - seccomp:./docker/seccomp.json
 
 volumes:
+  checkout:
+    name: "${AGENTFORGE_CHECKOUT_VOLUME:-agentforge-checkout}"
   delivery:
     name: "${AGENTFORGE_DATA_VOLUME:-agentforge-console-data}"
   codex:

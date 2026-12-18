@@ -1,0 +1,25 @@
+param(
+    [Parameter(Mandatory)][string]$Python,
+    [Parameter(Mandatory)][string]$Node,
+    [Parameter(Mandatory)][string]$Git
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Acceptance must run under an ordinary user'
+}
+Write-Output "Running acceptance under $($identity.Name)"
+Set-Location (Join-Path $PSScriptRoot '../..')
+$env:Path = "$(Split-Path $Node);$(Split-Path $Git);$env:Path"
+$env:PYTHONUTF8 = '1'
+$env:AGENTFORGE_PLATFORM_TEST = '1'
+$env:AGENTFORGE_HUB = Join-Path $PWD '.pytest_cache\hub'
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $PWD '.pytest_cache\browsers'
+& $Python -m venv .venv
+$venv = Join-Path $PWD '.venv\Scripts'
+& "$venv\python.exe" -m pip install -e '.[dev]'
+& "$venv\af.exe" doctor --json | ConvertFrom-Json | Out-Null
+& "$venv\af.exe" e2e setup
+& "$venv\python.exe" -m pytest -q --basetemp=.pytest_cache/platform tests/unit/test_platform_locks.py tests/integration/test_e2e_batch2c_cross_language.py

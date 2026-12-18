@@ -1,0 +1,87 @@
+name: Windows and Docker acceptance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows standard account
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+      - name: Run the public acceptance suite as a standard local user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $account = 'af-platform'
+          $password = [Guid]::NewGuid().ToString('N') + 'aA8!'
+          Write-Output "::add-mask::$password"
+          $secret = ConvertTo-SecureString $password -AsPlainText -Force
+          $user = New-LocalUser -Name $account -Password $secret
+          Add-LocalGroupMember -SID "S-1-5-32-545" -Member $user
+          $work = 'C:\Users\Public\AF 验收'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $grant = "*$($user.SID.Value):(OI)(CI)M"
+          icacls $work /grant $grant
+          if ($LASTEXITCODE -ne 0) { throw "Could not grant access to acceptance workspace" }
+          robocopy $env:GITHUB_WORKSPACE $work /E /XD .git .venv node_modules dist .pytest_cache /NFL /NDL /NJH /NJS
+          if ($LASTEXITCODE -ge 8) { throw "Could not copy acceptance sources" }
+          $credential = [pscredential]::new(".\$account", $secret)
+          $script = Join-Path $work 'tests\integration\run-windows-acceptance.ps1'
+          $python = (Get-Command python.exe).Source
+          $node = (Get-Command node.exe).Source
+          $git = (Get-Command git.exe).Source
+          $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Python "{1}" -Node "{2}" -Git "{3}"' -f $script, $python, $node, $git
+          $run = Start-Process (Get-Command pwsh.exe).Source -Credential $credential -LoadUserProfile -ArgumentList $arguments -WorkingDirectory $work -PassThru -Wait -RedirectStandardOutput "$work\stdout.txt" -RedirectStandardError "$work\stderr.txt"
+          Get-Content "$work\stdout.txt"
+          Get-Content "$work\stderr.txt"
+          exit $run.ExitCode
+
+  docker:
+    name: Docker linux/amd64
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the Compose deployment
+        run: |
+          docker compose up -d --build
+          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8767/api/doctor
+      - name: Run the public acceptance suite as the image user
+        run: |
+          docker run --rm --init --shm-size=512m \
+            --cap-drop=ALL --security-opt=no-new-privileges \
+            --security-opt=seccomp=./docker/seccomp.json \
+            -e AGENTFORGE_PLATFORM_TEST=1 \
+            -v "$PWD/tests:/opt/acceptance/tests:ro" \
+            agentforge:e2e python -m pytest -o asyncio_mode=auto -q \
+            -o cache_dir=/tmp/af-pytest-cache --basetemp=/tmp/af-acceptance \
+            /opt/acceptance/tests/integration/test_e2e_batch2c_cross_language.py
+      - name: Verify state storage survives a container replacement
+        run: |
+          docker compose exec -T agentforge sh -ec 'test "$(id -u)" = 1000 && test "$(id -g)" = 1000 && printf ok > /tmp/af-demo/restart-probe'
+          docker compose up -d --force-recreate --no-build
+          docker compose exec -T agentforge sh -ec 'test "$(cat /tmp/af-demo/restart-probe)" = ok'
+          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://127.0.0.1:8767/api/doctor
+      - name: Verify console-only image
+        run: |
+          docker build --target console -t agentforge:console .
+          docker run --rm agentforge:console python -c 'import os, agentforge.server; assert (os.getuid(), os.getgid()) == (1000, 1000)'
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
