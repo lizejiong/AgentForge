@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
     is_pgid_alive,
+    is_pid_matching,
     terminate_pgid_and_verify,
 )
 from agentforge.requirements.store import RequirementStore
@@ -151,6 +153,19 @@ def _build_summary_from_report(
     return summary, E2eRunDetail(summary=summary, cases=report.cases)
 
 
+def _owns_group(info: dict[str, Any], prefix: str) -> bool:
+    pid = info.get(prefix + "pid")
+    start = info.get(prefix + "start")
+    if type(pid) is not int or pid <= 1 or pid != info.get(prefix + "pgid"):
+        return False
+    if not isinstance(start, str) or not start or not is_pid_matching(pid, start):
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except (AttributeError, OSError):
+        return False
+
+
 async def recover_stale_e2e_runs(
     store: RequirementStore,
     output_root: Path,
@@ -178,29 +193,40 @@ async def recover_stale_e2e_runs(
             term_res: TerminationResult | None = None
             dev_term_res: TerminationResult | None = None
             pid_info = _read_pid_file(run_output_dir)
-            if pid_info is not None:
+            uncertain = pid_info is None and latest.status == "running"
+            if pid_info is not None and not hasattr(os, "killpg"):
+                uncertain = True
+            elif pid_info is not None:
                 pgid = pid_info.get("pgid")
                 wt_raw = pid_info.get("worktree_path")
                 wt_path = Path(wt_raw) if isinstance(wt_raw, str) and wt_raw else None
                 if isinstance(pgid, int) and pgid > 0 and is_pgid_alive(pgid):
-                    term_res = await terminate_pgid_and_verify(pgid, wt_path)
+                    if _owns_group(pid_info, ""):
+                        term_res = await terminate_pgid_and_verify(pgid, wt_path)
+                    else:
+                        uncertain = True
                 if pid_info.get("dev_server_managed") is True:
                     dev_pgid = pid_info.get("dev_server_pgid")
                     if isinstance(dev_pgid, int) and dev_pgid > 0 and is_pgid_alive(dev_pgid):
-                        dev_term_res = await terminate_pgid_and_verify(dev_pgid, wt_path)
+                        if _owns_group(pid_info, "dev_server_"):
+                            dev_term_res = await terminate_pgid_and_verify(dev_pgid, wt_path)
+                        else:
+                            uncertain = True
 
+            uncertain |= any(r is not None and not r.fully_clean for r in (term_res, dev_term_res))
             interrupted = latest.model_copy(
                 update={
                     "status": "interrupted",
                     "execution_complete": False,
                     "finished_at": max(datetime.now(timezone.utc), latest.started_at),
-                    "error_message": "Runner interrupted before completion; recovered via lease check.",
+                    "error_message": (
+                        "Runner interrupted. Cleanup pending: process ownership or exit unconfirmed."
+                        if uncertain else "Runner interrupted before completion; recovered via lease check."
+                    ),
                 }
             )
             saved = store.update_e2e_run_state(interrupted)
-            runner_clean = term_res is None or term_res.fully_clean
-            dev_clean = dev_term_res is None or dev_term_res.fully_clean
-            if runner_clean and dev_clean:
+            if not uncertain:
                 _remove_pid_file(run_output_dir)
             recovered.append(saved)
         finally:

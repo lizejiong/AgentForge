@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sqlite3
@@ -16,6 +15,7 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
+from agentforge.kernel import file_lock
 from agentforge.kernel.redactor import redact_obj
 
 
@@ -133,11 +133,9 @@ class EventLog:
         payload: dict[str, Any] | None = None,
         step_key: str | None = None,
     ) -> EventEntry:
-        with self._lock:
-            fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-            try:
-                # CLI and Web writers must allocate the sequence under the same lock.
-                fcntl.flock(fd, fcntl.LOCK_EX)
+        with self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
+            file_lock.acquire(lock.fileno(), blocking=True)
+            with self.path.open("ab") as stream:
                 entry = EventEntry(
                     seq=self._current_max_seq() + 1,
                     ts=utc_now_iso(),
@@ -147,10 +145,9 @@ class EventLog:
                     payload=redact_obj(payload or {}),
                 )
                 line = entry.model_dump_json() + "\n"
-                os.write(fd, line.encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+                stream.write(line.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
             return entry
 
     def read_since(self, after_seq: int = 0) -> list[EventEntry]:

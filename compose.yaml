@@ -1,6 +1,7 @@
 services:
   agentforge:
     build: .
+    init: true
     image: agentforge-console:local
     platform: linux/amd64
     ports:

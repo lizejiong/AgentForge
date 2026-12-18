@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 from agentforge.control.controller import WorkflowController
 from agentforge.control.models import FrozenRunSpec, RunRequest
+from agentforge.kernel import file_lock
 from agentforge.kernel.lock import RunLockBusyError
 from agentforge.requirements.models import (
     DeliveryPlan,
@@ -77,7 +77,7 @@ class RequirementDispatchMixin:
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "dispatch.lock").open("a") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.acquire(handle.fileno())
             except BlockingIOError as exc:
                 raise ValueError(
                     f"Requirement {requirement_id} already has an active scheduler."

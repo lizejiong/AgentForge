@@ -1,10 +1,9 @@
-"""POSIX file-lock based RunLock, process identity verification, and directory occupancy checks."""
+"""OS file-lock based RunLock, process identity verification, and directory occupancy checks."""
 
 from __future__ import annotations
 
 import asyncio
 import errno
-import fcntl
 import os
 import signal
 import subprocess
@@ -13,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agentforge.kernel import file_lock
 from agentforge.kernel.store import ActivePgidEntry, RunLockRecord, StateStore, utc_now_iso
 
 HEARTBEAT_INTERVAL_SEC = 5.0
@@ -20,7 +20,7 @@ HEARTBEAT_STALE_WARN_SEC = 15.0
 
 
 class RunLockBusyError(RuntimeError):
-    """Raised when another live executor holds the POSIX file lock for a run."""
+    """Raised when another live executor holds the OS file lock for a run."""
 
     def __init__(
         self,
@@ -58,9 +58,14 @@ def get_process_start_time(pid: int) -> str | None:
                 fields = content[rparen + 2 :].split()
                 # Field 3 is index 0; field 22 (starttime) is index 19.
                 if len(fields) > 19:
-                    return f"linux:{fields[19]}"
+                    domain = os.environ.get("AGENTFORGE_RUNTIME_ID")
+                    prefix = f"{domain}:" if domain else ""
+                    return f"{prefix}linux:{fields[19]}"
         except OSError:
             return None
+
+    if os.name == "nt" or Path("/proc/self/stat").is_file():
+        return None
 
     # Fallback for macOS / non-procfs POSIX
     try:
@@ -246,12 +251,12 @@ def inspect_run_lock(lock_file: Path, store: StateStore, run_id: str) -> LockIns
             residual_pgids=rec.active_pgids if rec else [],
         )
 
-    fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o644)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fd)
             # We got the lock immediately -> nobody holds it
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            file_lock.release(fd)
             return LockInspection(
                 locked=False,
                 owner_pid=rec.owner_pid if rec else None,
@@ -274,7 +279,7 @@ def inspect_run_lock(lock_file: Path, store: StateStore, run_id: str) -> LockIns
 
 
 class RunLock:
-    """Per-run exclusive POSIX file lock (fcntl.flock + FD_CLOEXEC).
+    """Per-run exclusive OS file lock.
 
     Ownership is arbitrated strictly by the OS file lock; heartbeat is informational only
     and NEVER causes takeover while the holding process is still alive.
@@ -303,13 +308,10 @@ class RunLock:
         Raises RunLockBusyError if another live process currently holds the lock.
         """
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        # Double-ensure FD_CLOEXEC so child processes never inherit this lock FD
-        flags = fcntl.fcntl(fd, fcntl.F_GETFD)
-        fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
+        fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT, 0o644)
 
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fd)
         except OSError as exc:
             os.close(fd)
             if exc.errno in (errno.EACCES, errno.EAGAIN):
@@ -407,7 +409,7 @@ class RunLock:
                     self.store.delete_run_lock(self.run_id)
             finally:
                 try:
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    file_lock.release(self._fd)
                 finally:
                     os.close(self._fd)
                     self._fd = None
