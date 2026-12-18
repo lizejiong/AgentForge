@@ -21,8 +21,9 @@ app = typer.Typer(name="e2e", help="管理业务仓 E2E 脚手架与 AgentForge 
 @app.command("init")
 def e2e_init(
     repo: Optional[Path] = typer.Option(None, help="目标业务 Web 仓库路径（默认当前目录）"),
-    core_spec: str = typer.Option(
-            "--core-spec",
+    core_spec: Optional[str] = typer.Option(
+        None,
+        "--core-spec",
         help="可选，直接开发 Runner 时写入 package.json 的版本范围",
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="仅预览将创建或修改的文件，不落盘"),

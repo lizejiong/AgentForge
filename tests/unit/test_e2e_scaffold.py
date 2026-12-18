@@ -138,11 +138,19 @@ def test_scaffold_protects_existing_project_e2e_in_agentforge_config(tmp_path: P
 
 
 def test_cli_af_e2e_init_invocation(tmp_path: Path) -> None:
-    (tmp_path / "package.json").write_text(json.dumps({"name": "cli-demo"}), encoding="utf-8")
+    package = tmp_path / "package.json"
+    original = b'{ "name": "cli-demo" }\n'
+    package.write_bytes(original)
     runner = CliRunner()
-    res = runner.invoke(app, ["e2e", "init", "--repo", str(tmp_path)])
+    args = ["e2e", "init", "--repo", str(tmp_path)]
+    res = runner.invoke(app, args)
     assert res.exit_code == 0, res.output
     assert (tmp_path / "e2e" / "nodes" / "index.mjs").exists()
+    assert package.read_bytes() == original
+
+    res = runner.invoke(app, [*args, "--core-spec", "^0.2.0"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(package.read_bytes())["devDependencies"][DEFAULT_CORE_PACKAGE_NAME] == "^0.2.0"
 
 
 def test_default_scaffold_keeps_business_dependencies_unchanged(tmp_path: Path):
