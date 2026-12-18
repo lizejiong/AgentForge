@@ -12,7 +12,7 @@ def main() -> int:
     msvcrt.setmode(0, os.O_BINARY)
     if os.read(0, 1) != b"1":
         return 1
-    return subprocess.call(sys.argv[1:])
+    return subprocess.call(sys.argv[1:], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
 
 
 if __name__ == "__main__":

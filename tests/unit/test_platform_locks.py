@@ -93,6 +93,9 @@ class WindowsProcessTree(unittest.TestCase):
         import json
         import sys
 
+        import win32api
+        import win32event
+
         from agentforge.kernel import process
 
         async def exercise(path):
@@ -113,16 +116,43 @@ class WindowsProcessTree(unittest.TestCase):
                 pid, actual = json.loads(await asyncio.wait_for(launched.stdout.readline(), 20))
                 self.assertEqual(actual, argv)
                 self.assertIsNotNone(get_process_start_time(pid))
-                process.signal_group(launched.pid, force=True)
-                await asyncio.wait_for(launched.wait(), 20)
-                for _ in range(100):
-                    if not process.group_alive(launched.pid):
-                        break
-                    await asyncio.sleep(0.02)
-                self.assertFalse(process.group_alive(launched.pid))
+                handle = win32api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                try:
+                    process.release(launched.pid)
+                    await asyncio.wait_for(launched.wait(), 20)
+                    exited = await asyncio.to_thread(win32event.WaitForSingleObject, handle, 20000)
+                    self.assertEqual(exited, win32event.WAIT_OBJECT_0)
+                finally:
+                    handle.Close()
             finally:
                 process.release(launched.pid)
                 await launched.wait()
 
         with tempfile.TemporaryDirectory(prefix="af 中文 ") as tmp:
             asyncio.run(exercise(Path(tmp)))
+
+
+class WindowsFilesystem(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "NTFS Junction")
+    def test_managed_tree_deletion_preserves_junction_target(self):
+        import subprocess
+
+        from agentforge.kernel.filesystem import remove_tree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            preserved = target / "preserve.txt"
+            preserved.write_text("keep", encoding="utf-8")
+            managed = root / "managed"
+            managed.mkdir()
+            link = managed / "link"
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True, check=True,
+            )
+            self.assertTrue(link.is_junction())
+            remove_tree(managed)
+            self.assertEqual(preserved.read_text(encoding="utf-8"), "keep")
+            self.assertFalse(managed.exists())

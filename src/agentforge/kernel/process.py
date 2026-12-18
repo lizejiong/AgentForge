@@ -7,6 +7,7 @@ import os
 import shutil
 import signal
 import sys
+import uuid
 from pathlib import Path
 
 if os.name == "nt":
@@ -57,7 +58,7 @@ async def spawn(*argv: str, **kwargs) -> asyncio.subprocess.Process:
         return await asyncio.create_subprocess_exec(*command, start_new_session=True, **kwargs)
 
     input_pipe = kwargs.pop("stdin", None) == asyncio.subprocess.PIPE
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, f"AgentForge-{uuid.uuid4().hex}")
     child = None
     try:
         limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
@@ -160,5 +161,5 @@ def windows_start_time(pid: int) -> str | None:
 def windows_workspace_pids(target: Path) -> list[int]:
     """Check this executor's live Job Objects before removing their workspaces."""
     root = target.resolve()
-    return [pid for pid, cwd in _workspaces.items() if cwd.is_relative_to(root) and group_alive(pid)]
+    return [pid for pid, cwd in tuple(_workspaces.items()) if cwd.is_relative_to(root) and group_alive(pid)]
 

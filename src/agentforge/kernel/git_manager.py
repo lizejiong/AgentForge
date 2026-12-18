@@ -451,7 +451,16 @@ class GitManager:
         if check_occupancy and find_processes_using_dir(wt_dir):
             return False
 
-        self._unlink_bootstrap_symlinks(wt_dir, symlinks=symlinks)
+        if wt_dir.resolve() == self.repo_root and not (wt_dir.is_symlink() or wt_dir.is_junction()):
+            return False
+        if os.name == "nt":
+            try:
+                # Python rmtree unlinks junctions without enumerating their targets.
+                remove_tree(wt_dir)
+            except OSError:
+                return False
+        else:
+            self._unlink_bootstrap_symlinks(wt_dir, symlinks=symlinks)
         res = self._run_git(["worktree", "remove", "--force", str(wt_dir)], check=False)
         if res.returncode != 0 and wt_dir.exists():
             try:
