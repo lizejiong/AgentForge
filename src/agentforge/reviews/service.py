@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
@@ -23,6 +22,7 @@ from agentforge.adapters.runner import InvocationRunner
 from agentforge.config.loader import build_role_resolver
 from agentforge.config.schema import AgentName
 from agentforge.control.resolver import make_project_id
+from agentforge.kernel import file_lock
 from agentforge.kernel.redactor import redact_obj, redact_text
 from agentforge.kernel.store import SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.assembler import extract_json_block
@@ -129,7 +129,7 @@ class ReviewService:
         path.mkdir(parents=True, exist_ok=True)
         with (path / name).open("a") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.acquire(handle.fileno())
             except BlockingIOError as exc:
                 raise JobBusyError("已有操作在执行，请稍后查看结果。") from exc
             yield

@@ -45,4 +45,5 @@ RUN git config --global --add safe.directory /workspace \
     && git config --global --add safe.directory '/workspace/*'
 WORKDIR /workspace
 EXPOSE 8767
+ENTRYPOINT ["sh", "-ec", "export AGENTFORGE_RUNTIME_ID=$(cat /proc/sys/kernel/random/uuid) && test -n \"$AGENTFORGE_RUNTIME_ID\" && exec \"$@\"", "agentforge"]
 CMD ["python", "-m", "agentforge.server"]

@@ -37,6 +37,7 @@ from agentforge.e2e.models import (
 )
 from agentforge.kernel.lock import (
     TerminationResult,
+    get_process_start_time,
     is_pgid_alive,
     terminate_pgid_and_verify,
 )
@@ -110,6 +111,7 @@ class E2eRunner:
         def _on_dev_server_started(dev_pid: int, dev_pgid: int) -> None:
             pid_payload["dev_server_managed"] = True
             pid_payload["dev_server_pid"] = dev_pid
+            pid_payload["dev_server_start"] = get_process_start_time(dev_pid)
             pid_payload["dev_server_pgid"] = dev_pgid
             _write_pid_file(config.output_dir, pid_payload)
 
@@ -222,6 +224,7 @@ class E2eRunner:
             )
             self._active[key] = active
             pid_payload["pid"] = proc.pid
+            pid_payload["start"] = get_process_start_time(proc.pid)
             pid_payload["pgid"] = pgid
             _write_pid_file(config.output_dir, pid_payload)
 
@@ -398,4 +401,3 @@ class E2eRunner:
         active.cancel_event.set()
         await terminate_pgid_and_verify(active.pgid, active.worktree_path)
         return True
-

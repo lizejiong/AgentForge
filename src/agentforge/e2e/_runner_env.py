@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
 import re
 import socket
@@ -20,6 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
 )
+from agentforge.kernel import file_lock
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
@@ -137,7 +137,7 @@ class E2eRunConfig(BaseModel):
 
 
 class E2eRunLease:
-    """Non-blocking POSIX flock lease protecting a single E2E run or worktree."""
+    """Non-blocking OS file lease protecting a single E2E run or worktree."""
 
     def __init__(self, lock_file: Path) -> None:
         self.lock_file = lock_file
@@ -147,16 +147,18 @@ class E2eRunLease:
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fd)
         except OSError as exc:
             os.close(fd)
+            if not isinstance(exc, BlockingIOError):
+                raise
             raise RunLockBusyError(run_id=self.lock_file.stem) from exc
         self._fd = fd
 
     def release(self) -> None:
         if self._fd is not None:
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                file_lock.release(self._fd)
             finally:
                 os.close(self._fd)
                 self._fd = None

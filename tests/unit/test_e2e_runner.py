@@ -36,7 +36,12 @@ from agentforge.e2e.runner import (
     redact_secrets,
 )
 from agentforge.e2e.snapshot import build_acceptance_snapshot
-from agentforge.kernel.lock import RunLockBusyError, TerminationResult, is_pgid_alive
+from agentforge.kernel.lock import (
+    RunLockBusyError,
+    TerminationResult,
+    get_process_start_time,
+    is_pgid_alive,
+)
 from agentforge.requirements.models import (
     AcceptanceItem,
     DeliveryPlan,
@@ -872,6 +877,7 @@ async def test_c11_lease_safe_startup_recovery_and_rolling_cleanup(tmp_path: Pat
         json.dumps(
             {
                 "pid": orphan_proc.pid,
+                "start": get_process_start_time(orphan_proc.pid),
                 "pgid": orphan_pgid,
                 "requirement_id": "req_run_1",
                 "e2e_run_id": "e2e_orphan",
@@ -1278,6 +1284,7 @@ async def test_c17_managed_dev_server_pid_persistence_and_crash_recovery(tmp_pat
                 "worktree_path": str(worktree_path),
                 "dev_server_managed": True,
                 "dev_server_pid": dev_proc.pid,
+                "dev_server_start": get_process_start_time(dev_proc.pid),
                 "dev_server_pgid": dev_pgid,
             }
         ),
