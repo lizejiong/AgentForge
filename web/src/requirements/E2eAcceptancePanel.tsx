@@ -4,34 +4,34 @@ import {
   type E2eAcceptanceSnapshot,
   type E2eAcceptanceStatus,
   type E2eOverviewResponse,
-  type E2eRunDetailResponse,
   type E2eRunStatus,
-  type E2eRunSummary,
   type ProjectE2eConfig,
   type RequirementStatus,
 } from "../api/requirements";
 import { formatDateTime, type Tone } from "../run/model";
+import { E2eConfigDrawer, type E2eConfigState } from "./E2eConfigDrawer";
+import { E2eRunDetailView, formatDuration } from "./E2eRunDetailView";
 
-const e2eStatusMeta: Record<E2eAcceptanceStatus, { label: string; tone: Tone }> = {
-  not_applicable: { label: "未启用 E2E", tone: "neutral" },
-  waiting_repos: { label: "等待各仓完成", tone: "active" },
-  pending: { label: "待执行正式验收", tone: "warning" },
-  running: { label: "E2E 执行中", tone: "active" },
-  passed: { label: "E2E 验收通过", tone: "good" },
-  failed: { label: "E2E 验收失败", tone: "danger" },
-  error: { label: "E2E 执行异常", tone: "danger" },
-  canceled: { label: "已取消", tone: "warning" },
-  timed_out: { label: "执行超时", tone: "danger" },
-  interrupted: { label: "执行中断", tone: "danger" },
-  waived: { label: "已受控豁免", tone: "warning" },
-  stale: { label: "代码已变更待复测", tone: "warning" },
+const e2eStatusMeta: Record<E2eAcceptanceStatus, { label: string; tone: Tone; hint: string }> = {
+  not_applicable: { label: "未启用", tone: "neutral", hint: "当前需求未启用 E2E 验收。" },
+  waiting_repos: { label: "等待开发完成", tone: "active", hint: "各业务仓完成交付后即可执行正式验收。" },
+  pending: { label: "待执行验收", tone: "warning", hint: "确认下方环境配置后，点击「运行正式验收」开始。" },
+  running: { label: "验收执行中", tone: "active", hint: "正在运行端到端用例，页面会自动更新结果。" },
+  passed: { label: "验收已通过", tone: "good", hint: "所有必跑用例已通过，满足 E2E 验收门禁。" },
+  failed: { label: "验收未通过", tone: "danger", hint: "存在失败用例，可直接查看下方现场并提交给 Agent 修复。" },
+  error: { label: "执行异常", tone: "danger", hint: "运行过程中发生异常，请查看下方报错与日志。" },
+  canceled: { label: "已取消", tone: "warning", hint: "上次执行已手动取消，可随时重新运行。" },
+  timed_out: { label: "执行超时", tone: "danger", hint: "上次执行超时，请检查被测服务响应后重试。" },
+  interrupted: { label: "执行中断", tone: "danger", hint: "上次执行意外中断，请重新发起正式验收。" },
+  waived: { label: "已受控豁免", tone: "warning", hint: "当前代码快照已豁免 E2E 门禁，代码变更后将自动失效。" },
+  stale: { label: "代码已更新待复测", tone: "warning", hint: "需求代码已发生变更，需重新运行正式验收。" },
 };
 
 const runStatusMeta: Record<E2eRunStatus, { label: string; tone: Tone }> = {
   queued: { label: "排队中", tone: "active" },
   running: { label: "运行中", tone: "active" },
   passed: { label: "通过", tone: "good" },
-  failed: { label: "失败", tone: "danger" },
+  failed: { label: "未通过", tone: "danger" },
   error: { label: "异常", tone: "danger" },
   canceled: { label: "已取消", tone: "warning" },
   timed_out: { label: "超时", tone: "danger" },
@@ -40,12 +40,23 @@ const runStatusMeta: Record<E2eRunStatus, { label: string; tone: Tone }> = {
 
 const SENSITIVE_KEY_RE = /(SECRET|TOKEN|PASSWORD|PASS|COOKIE|API_KEY)/i;
 
-function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0s";
-  if (ms < 1000) return `${ms}ms`;
-  const sec = ms / 1000;
-  return sec < 60 ? `${sec.toFixed(1)}s` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
-}
+const INITIAL_CONFIG: E2eConfigState = {
+  frontendMode: "external",
+  baseUrl: "http://127.0.0.1:5173",
+  backendUrl: "",
+  devServerCommand: "npm run dev",
+  devServerReadyUrl: "",
+  devServerEnvText: "",
+  authMode: "none",
+  authCookie: "",
+  loginUrl: "",
+  authUser: "",
+  authPass: "",
+  openaiBaseUrl: "",
+  midsceneModelName: "",
+  openaiApiKey: "",
+  e2eEnvText: "",
+};
 
 function parseKeyValueLines(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -69,10 +80,28 @@ function formatKeyValueLines(map?: Record<string, string> | null): string {
 }
 
 function parseCommandArgs(raw: string): string[] {
-  const args: unknown = JSON.parse(raw);
-  if (!Array.isArray(args) || typeof args[0] !== "string" || !args[0].trim()
-      || args.some((arg) => typeof arg !== "string" || arg.includes("\u0000"))) {
-    throw new Error("前端启动命令须填写 JSON 参数数组，例如 [\"npm\", \"run\", \"dev\"]。");
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every((item) => typeof item === "string" && item.trim().length > 0)
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Fall through to shell-style token parsing
+    }
+  }
+  const args: string[] = [];
+  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(trimmed)) !== null) {
+    const token = match[1] ?? match[2] ?? match[3] ?? "";
+    if (token) args.push(token);
   }
   return args;
 }
@@ -87,197 +116,6 @@ function snapshotsEqual(
   const bKeys = Object.keys(b.versions).sort();
   if (aKeys.length !== bKeys.length) return false;
   return aKeys.every((k, idx) => k === bKeys[idx] && a.versions[k] === b.versions[k]);
-}
-
-function E2eRunDetailBox({
-  requirementId,
-  run,
-}: {
-  requirementId: string;
-  run: E2eRunSummary;
-}) {
-  const [detailRes, setDetailRes] = useState<E2eRunDetailResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError("");
-    requirementsApi
-      .e2eRunDetail(requirementId, run.e2e_run_id, controller.signal)
-      .then((res) => setDetailRes(res))
-      .catch((cause) => {
-        if ((cause as Error).name !== "AbortError") {
-          setError((cause as Error).message);
-        }
-      })
-      .finally(() => setLoading(false));
-    return () => controller.abort();
-  }, [requirementId, run.e2e_run_id, run.status, run.finished_at]);
-
-  if (loading) return <p className="muted">正在加载用例明细...</p>;
-  if (error) return <p className="error">{error}</p>;
-
-  const cases = detailRes?.detail?.cases ?? [];
-  const artifacts = detailRes?.artifacts ?? [];
-  const artifactPaths = new Set(artifacts.map((a) => a.path));
-  const htmlArtifact = artifacts.find(
-    (a) => a.path === "report.html" || a.name.toLowerCase().endsWith(".html"),
-  );
-  const topArtifacts = artifacts.filter(
-    (a) => !a.path.includes("/") && a.path !== htmlArtifact?.path,
-  );
-
-  return (
-    <div
-      className="form-stack"
-      style={{
-        marginTop: "0.75rem",
-        paddingTop: "0.75rem",
-        borderTop: "1px solid var(--border-subtle, #e5e7eb)",
-      }}
-    >
-      <div
-        className="button-row"
-        style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}
-      >
-        <span className="muted">
-          运行 ID：<code>{run.e2e_run_id}</code> · 来源：
-          {run.origin === "local_run" ? "本机执行" : "报告导入"} · 范围：{run.scope}
-        </span>
-        <div className="button-row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
-          {htmlArtifact && (
-            <a
-              href={requirementsApi.e2eArtifactUrl(requirementId, run.e2e_run_id, htmlArtifact.path)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="button ghost"
-            >
-              打开 HTML 报告
-            </a>
-          )}
-          {topArtifacts.map((art) => (
-            <a
-              key={art.path}
-              href={requirementsApi.e2eArtifactUrl(requirementId, run.e2e_run_id, art.path)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="button ghost"
-            >
-              {art.name}
-            </a>
-          ))}
-        </div>
-      </div>
-
-      {run.error_message && (
-        <div className="error" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-          {run.error_message}
-        </div>
-      )}
-
-      {run.missing_required_case_ids.length > 0 && (
-        <p className="muted">缺失必跑用例：{run.missing_required_case_ids.join(", ")}</p>
-      )}
-
-      {cases.length === 0 ? (
-        <p className="muted">暂无用例明细记录。</p>
-      ) : (
-        <div className="form-stack">
-          {cases.map((c) => {
-            const cTone: Tone =
-              c.status === "passed"
-                ? "good"
-                : c.status === "skipped"
-                  ? "neutral"
-                  : "danger";
-            const cleanShot = c.screenshot_path?.replace(/^\/+/, "") ?? "";
-            const cleanVideo = c.video_path?.replace(/^\/+/, "") ?? "";
-            const screenshotUrl =
-              cleanShot && (artifacts.length === 0 || artifactPaths.has(cleanShot))
-                ? requirementsApi.e2eArtifactUrl(requirementId, run.e2e_run_id, cleanShot)
-                : "";
-            const videoUrl =
-              c.video_status === "playable" &&
-              cleanVideo &&
-              (artifacts.length === 0 || artifactPaths.has(cleanVideo))
-                ? requirementsApi.e2eArtifactUrl(requirementId, run.e2e_run_id, cleanVideo)
-                : "";
-            return (
-              <div
-                key={c.case_id}
-                style={{
-                  padding: "0.6rem 0.75rem",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border-subtle, #e5e7eb)",
-                }}
-              >
-                <div
-                  className="button-row"
-                  style={{ justifyContent: "space-between", alignItems: "center" }}
-                >
-                  <div>
-                    <strong>{c.case_id}</strong> · {c.name}{" "}
-                    <span className="muted">({formatDuration(c.duration_ms)})</span>
-                  </div>
-                  <span className={`pill ${cTone}`}>{c.status}</span>
-                </div>
-
-                {c.error_summary && (
-                  <p className="error" style={{ marginTop: "0.4rem", whiteSpace: "pre-wrap" }}>
-                    {c.error_summary}
-                  </p>
-                )}
-
-                {c.failed_requests.length > 0 && (
-                  <div className="muted" style={{ marginTop: "0.35rem", fontSize: "0.85rem" }}>
-                    失败请求：
-                    <ul style={{ margin: "0.25rem 0 0 1.2rem" }}>
-                      {c.failed_requests.slice(0, 5).map((req, idx) => (
-                        <li key={`${req.method}-${req.url}-${idx}`}>
-                          <code>
-                            {req.method} {req.url}
-                          </code>{" "}
-                          → HTTP {req.status ?? "ERR"}
-                          {req.trace_id ? ` (trace=${req.trace_id})` : ""}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {(screenshotUrl || videoUrl) && (
-                  <div className="button-row" style={{ marginTop: "0.5rem", gap: "0.5rem" }}>
-                    {screenshotUrl && (
-                      <a
-                        href={screenshotUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="button ghost"
-                      >
-                        查看失败截图
-                      </a>
-                    )}
-                    {videoUrl && (
-                      <a
-                        href={videoUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="button ghost"
-                      >
-                        查看录屏
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
 }
 
 export function E2eAcceptancePanel({
@@ -299,58 +137,44 @@ export function E2eAcceptancePanel({
   const [notice, setNotice] = useState("");
   const [busyKey, setBusyKey] = useState("");
 
-  // Run form state
-  const [purpose, setPurpose] = useState<"acceptance" | "diagnostic">("acceptance");
+  const [config, setConfig] = useState<E2eConfigState>(INITIAL_CONFIG);
   const [scope, setScope] = useState<"req" | "p0" | "all">("req");
-  const [frontendMode, setFrontendMode] = useState<"external" | "managed">("external");
-  const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:5173");
-  const [backendUrl, setBackendUrl] = useState("");
-  const [devServerCommand, setDevServerCommand] = useState('["npm", "run", "dev"]');
-  const [devServerReadyUrl, setDevServerReadyUrl] = useState("");
-  const [devServerEnvText, setDevServerEnvText] = useState("");
-
-  // Auth & Vision model & business env state (secrets are ephemeral in memory only)
-  const [authMode, setAuthMode] = useState<"none" | "cookie" | "password">("none");
-  const [authCookie, setAuthCookie] = useState("");
-  const [loginUrl, setLoginUrl] = useState("");
-  const [authUser, setAuthUser] = useState("");
-  const [authPass, setAuthPass] = useState("");
-  const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
-  const [midsceneModelName, setMidsceneModelName] = useState("");
-  const [openaiApiKey, setOpenaiApiKey] = useState("");
-  const [e2eEnvText, setE2eEnvText] = useState("");
-
   const [environmentConfirmed, setEnvironmentConfirmed] = useState(false);
-  const hydratedProjectCfgRef = useRef<string | null>(null);
-
-  // Expanded run detail & waiver form state
-  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
-  const [waiverReason, setWaiverReason] = useState("");
+  const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
+  const [showMoreActions, setShowMoreActions] = useState(false);
   const [showWaiverForm, setShowWaiverForm] = useState(false);
+  const [waiverReason, setWaiverReason] = useState("");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
+  const hydratedProjectCfgRef = useRef<string | null>(null);
   const pollInFlightRef = useRef(false);
 
-  // Any change to environment address or execution config resets environmentConfirmed (P1-4)
-  const resetConfirm = () => {
-    setEnvironmentConfirmed(false);
-    setNotice("");
-  };
+  const updateConfig = useCallback(
+    <K extends keyof E2eConfigState>(key: K, value: E2eConfigState[K]) => {
+      setConfig((prev) => ({ ...prev, [key]: value }));
+      setEnvironmentConfirmed(false);
+      setNotice("");
+    },
+    [],
+  );
 
   const applyProjectConfig = useCallback((cfg: ProjectE2eConfig) => {
-    if (cfg.base_url) setBaseUrl(cfg.base_url);
-    setBackendUrl(cfg.backend_url || "");
-    setFrontendMode(cfg.frontend_service_mode || "external");
-    if (cfg.dev_server_command.length > 0) {
-      setDevServerCommand(JSON.stringify(cfg.dev_server_command));
-    }
-    setDevServerReadyUrl(cfg.dev_server_ready_url || "");
-    setDevServerEnvText(formatKeyValueLines(cfg.dev_server_env));
-    setAuthMode(cfg.auth_mode || "none");
-    setLoginUrl(cfg.login_url || "");
-    setAuthUser(cfg.auth_user || "");
-    setOpenaiBaseUrl(cfg.openai_base_url || "");
-    setMidsceneModelName(cfg.midscene_model_name || "");
-    setE2eEnvText(formatKeyValueLines(cfg.e2e_env));
+    setConfig((prev) => ({
+      ...prev,
+      baseUrl: cfg.base_url || prev.baseUrl,
+      backendUrl: cfg.backend_url || "",
+      frontendMode: cfg.frontend_service_mode || "external",
+      devServerCommand:
+        cfg.dev_server_command.length > 0 ? cfg.dev_server_command.join(" ") : prev.devServerCommand,
+      devServerReadyUrl: cfg.dev_server_ready_url || "",
+      devServerEnvText: formatKeyValueLines(cfg.dev_server_env),
+      authMode: cfg.auth_mode || "none",
+      loginUrl: cfg.login_url || "",
+      authUser: cfg.auth_user || "",
+      openaiBaseUrl: cfg.openai_base_url || "",
+      midsceneModelName: cfg.midscene_model_name || "",
+      e2eEnvText: formatKeyValueLines(cfg.e2e_env),
+    }));
     setEnvironmentConfirmed(false);
   }, []);
 
@@ -390,7 +214,6 @@ export function E2eAcceptancePanel({
     snapshot.e2e_acceptance?.latest_run?.e2e_run_id,
   ]);
 
-  // Poll while any run is active (queued / running)
   const hasActiveRun = Boolean(
     overview?.runs.some((r) => r.status === "queued" || r.status === "running") ||
       acceptance?.status === "running",
@@ -426,12 +249,21 @@ export function E2eAcceptancePanel({
   const runs = overview?.runs ?? [];
   const activeWaiver = currentAcceptance?.waiver ?? null;
 
+  const activeRun =
+    runs.find((r) => r.e2e_run_id === selectedRunId) ?? runs[0] ?? null;
+  const isActiveRunStaleFormal = Boolean(
+    activeRun &&
+      activeRun.purpose === "acceptance" &&
+      currentAcceptance?.current_snapshot &&
+      !snapshotsEqual(activeRun.snapshot, currentAcceptance.current_snapshot),
+  );
+
   const handleSaveProjectDefaults = async () => {
-    const devEnv = parseKeyValueLines(devServerEnvText);
-    const e2eEnv = parseKeyValueLines(e2eEnvText);
+    const devEnv = parseKeyValueLines(config.devServerEnvText);
+    const e2eEnv = parseKeyValueLines(config.e2eEnvText);
     for (const k of [...Object.keys(devEnv), ...Object.keys(e2eEnv)]) {
       if (SENSITIVE_KEY_RE.test(k)) {
-        setError(`环境变量 ${k} 包含敏感凭证关键词，禁止保存到项目默认配置，请仅在单次运行时传入。`);
+        setError(`环境变量 ${k} 包含敏感凭证关键词，不能保存到项目默认配置，请仅在单次运行时填写。`);
         return;
       }
     }
@@ -440,21 +272,23 @@ export function E2eAcceptancePanel({
     setNotice("");
     try {
       await requirementsApi.saveProjectE2eConfig(projectId, {
-        base_url: baseUrl.trim(),
-        backend_url: backendUrl.trim(),
-        frontend_service_mode: frontendMode,
+        base_url: config.baseUrl.trim(),
+        backend_url: config.backendUrl.trim(),
+        frontend_service_mode: config.frontendMode,
         dev_server_command:
-          frontendMode === "managed" ? parseCommandArgs(devServerCommand) : [],
-        dev_server_ready_url: frontendMode === "managed" ? devServerReadyUrl.trim() : "",
-        dev_server_env: frontendMode === "managed" ? devEnv : {},
-        auth_mode: authMode,
-        login_url: authMode === "password" ? loginUrl.trim() : "",
-        auth_user: authMode === "password" ? authUser.trim() : "",
-        openai_base_url: openaiBaseUrl.trim(),
-        midscene_model_name: midsceneModelName.trim(),
+          config.frontendMode === "managed"
+            ? parseCommandArgs(config.devServerCommand.trim() || "npm run dev")
+            : [],
+        dev_server_ready_url: config.frontendMode === "managed" ? config.devServerReadyUrl.trim() : "",
+        dev_server_env: config.frontendMode === "managed" ? devEnv : {},
+        auth_mode: config.authMode,
+        login_url: config.authMode === "password" ? config.loginUrl.trim() : "",
+        auth_user: config.authMode === "password" ? config.authUser.trim() : "",
+        openai_base_url: config.openaiBaseUrl.trim(),
+        midscene_model_name: config.midsceneModelName.trim(),
         e2e_env: e2eEnv,
       });
-      setNotice("已保存非敏感环境配置为项目默认值（Cookie、密码与模型 API Key 不会持久化）。");
+      setNotice("已保存为项目默认配置（Cookie、密码与 API Key 不会持久化）。");
       await loadOverview({ silent: true });
     } catch (cause) {
       setError((cause as Error).message);
@@ -463,50 +297,59 @@ export function E2eAcceptancePanel({
     }
   };
 
-  const handleRunSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const cleanUrl = baseUrl.trim();
+  const launchRun = async (purpose: "acceptance" | "diagnostic") => {
+    const cleanUrl = config.baseUrl.trim();
     if (!cleanUrl) {
-      setError("请填写被测前端 Base URL（例如 http://127.0.0.1:5173）。");
+      setError("请先在「环境设置」中填写前端访问地址。");
+      setConfigDrawerOpen(true);
       return;
     }
-    setBusyKey("run");
+    setBusyKey(`run:${purpose}`);
     setError("");
     setNotice("");
+    setShowMoreActions(false);
     try {
-      const devEnv = frontendMode === "managed" ? parseKeyValueLines(devServerEnvText) : undefined;
-      const e2eEnv = parseKeyValueLines(e2eEnvText);
+      const devEnv =
+        config.frontendMode === "managed" ? parseKeyValueLines(config.devServerEnvText) : undefined;
+      const e2eEnv = parseKeyValueLines(config.e2eEnvText);
       const res = await requirementsApi.runE2e(requirementId, {
         base_url: cleanUrl,
-        ...(backendUrl.trim() ? { backend_url: backendUrl.trim() } : {}),
+        ...(config.backendUrl.trim() ? { backend_url: config.backendUrl.trim() } : {}),
         purpose,
         scope,
         environment_confirmed: environmentConfirmed,
-        frontend_service_mode: frontendMode,
-        ...(frontendMode === "managed"
+        frontend_service_mode: config.frontendMode,
+        ...(config.frontendMode === "managed"
           ? {
-              dev_server_command: parseCommandArgs(devServerCommand),
-              ...(devServerReadyUrl.trim()
-                ? { dev_server_ready_url: devServerReadyUrl.trim() }
+              dev_server_command: parseCommandArgs(
+                config.devServerCommand.trim() || "npm run dev",
+              ),
+              ...(config.devServerReadyUrl.trim()
+                ? { dev_server_ready_url: config.devServerReadyUrl.trim() }
                 : {}),
               ...(devEnv && Object.keys(devEnv).length > 0 ? { dev_server_env: devEnv } : {}),
             }
           : {}),
-        auth_mode: authMode,
-        ...(authMode === "cookie" && authCookie.trim() ? { auth_cookie: authCookie.trim() } : {}),
-        ...(authMode === "password"
+        auth_mode: config.authMode,
+        ...(config.authMode === "cookie" && config.authCookie.trim()
+          ? { auth_cookie: config.authCookie.trim() }
+          : {}),
+        ...(config.authMode === "password"
           ? {
-              ...(loginUrl.trim() ? { login_url: loginUrl.trim() } : {}),
-              ...(authUser.trim() ? { auth_user: authUser.trim() } : {}),
-              ...(authPass ? { auth_pass: authPass } : {}),
+              ...(config.loginUrl.trim() ? { login_url: config.loginUrl.trim() } : {}),
+              ...(config.authUser.trim() ? { auth_user: config.authUser.trim() } : {}),
+              ...(config.authPass ? { auth_pass: config.authPass } : {}),
             }
           : {}),
-        ...(openaiBaseUrl.trim() ? { openai_base_url: openaiBaseUrl.trim() } : {}),
-        ...(midsceneModelName.trim() ? { midscene_model_name: midsceneModelName.trim() } : {}),
-        ...(openaiApiKey.trim() ? { openai_api_key: openaiApiKey.trim() } : {}),
+        ...(config.openaiBaseUrl.trim() ? { openai_base_url: config.openaiBaseUrl.trim() } : {}),
+        ...(config.midsceneModelName.trim()
+          ? { midscene_model_name: config.midsceneModelName.trim() }
+          : {}),
+        ...(config.openaiApiKey.trim() ? { openai_api_key: config.openaiApiKey.trim() } : {}),
         ...(Object.keys(e2eEnv).length > 0 ? { env_overrides: e2eEnv } : {}),
         sync: false,
       });
+      setSelectedRunId(null); // Always switch to the newly launched run
       onUpdate(res.status);
       await loadOverview();
     } catch (cause) {
@@ -593,546 +436,263 @@ export function E2eAcceptancePanel({
     }
   };
 
+  const authSummary =
+    config.authMode === "cookie"
+      ? config.authCookie
+        ? "Cookie 已填写"
+        : "Cookie（待填写）"
+      : config.authMode === "password"
+        ? `账号登录${config.authUser ? ` (${config.authUser})` : ""}`
+        : "无需登录";
+
+  const modeSummary =
+    config.frontendMode === "managed"
+      ? `自动启动 (${config.devServerCommand.trim() || "npm run dev"})`
+      : "外部已启动";
+
   return (
-    <section className="panel form-stack" aria-label="E2E 端到端验收">
-      <div
-        className="section-heading"
-        style={{ justifyContent: "space-between", alignItems: "center" }}
-      >
-        <div className="button-row" style={{ alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-          <h3>E2E 端到端验收</h3>
-          <span className={`pill ${stMeta.tone}`}>{stMeta.label}</span>
-          {e2ePlan?.target_repo_id && (
-            <span className="muted">目标仓：{e2ePlan.target_repo_id}</span>
-          )}
-          {overview?.project_e2e_config && (
-            <span className="pill neutral">已加载项目级配置</span>
+    <section className="panel form-stack e2e-panel" aria-label="E2E 端到端验收">
+      {/* 1. Status Header + Primary Actions */}
+      <div className="e2e-header">
+        <div className="e2e-header-main">
+          <div className="e2e-title-row">
+            <h3>E2E 端到端验收</h3>
+            <span className={`pill ${stMeta.tone}`}>{stMeta.label}</span>
+            {e2ePlan?.target_repo_id && (
+              <span className="field-hint">目标仓：{e2ePlan.target_repo_id}</span>
+            )}
+          </div>
+          <p className="e2e-status-hint">
+            {currentAcceptance?.reasons?.length
+              ? currentAcceptance.reasons.join("；")
+              : stMeta.hint}
+          </p>
+          {currentAcceptance && currentAcceptance.required_case_ids.length > 0 && (
+            <div className="e2e-required-cases">
+              <span className="field-hint">必跑用例：</span>
+              {currentAcceptance.required_case_ids.map((id) => (
+                <code key={id} className="e2e-case-chip">
+                  {id}
+                </code>
+              ))}
+            </div>
           )}
         </div>
-        <button
-          type="button"
-          className="button ghost"
-          onClick={() => void loadOverview()}
-          disabled={loading}
-        >
-          {loading ? "刷新中..." : "刷新"}
-        </button>
+
+        <div className="e2e-header-actions">
+          <button
+            type="button"
+            className="button ghost"
+            onClick={() => void loadOverview()}
+            disabled={loading}
+          >
+            {loading ? "刷新中..." : "刷新"}
+          </button>
+          <button
+            type="button"
+            className="button ghost"
+            onClick={() => setConfigDrawerOpen(true)}
+          >
+            环境设置
+          </button>
+          <div className="e2e-more-wrap">
+            <button
+              type="button"
+              className="button ghost"
+              onClick={() => setShowMoreActions((v) => !v)}
+            >
+              更多 ▾
+            </button>
+            {showMoreActions && (
+              <div className="e2e-more-menu">
+                <div className="e2e-more-scope">
+                  <span className="field-hint">执行范围</span>
+                  <select
+                    value={scope}
+                    onChange={(e) => {
+                      setScope(e.target.value as "req" | "p0" | "all");
+                      setEnvironmentConfirmed(false);
+                    }}
+                  >
+                    <option value="req">本需求用例</option>
+                    <option value="p0">P0 核心回归</option>
+                    <option value="all">全量用例</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="e2e-more-item"
+                  disabled={busyKey === "run:diagnostic"}
+                  onClick={() => void launchRun("diagnostic")}
+                >
+                  运行诊断调试（不影响正式门禁）
+                </button>
+                {!activeWaiver && currentAcceptance?.ready && (
+                  <button
+                    type="button"
+                    className="e2e-more-item is-danger"
+                    onClick={() => {
+                      setShowMoreActions(false);
+                      setShowWaiverForm((v) => !v);
+                    }}
+                  >
+                    {showWaiverForm ? "收起受控豁免" : "申请受控豁免"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="button primary"
+            disabled={busyKey.startsWith("run:") || !currentAcceptance?.ready}
+            onClick={() => void launchRun("acceptance")}
+          >
+            {busyKey === "run:acceptance" ? "启动中..." : "运行正式验收"}
+          </button>
+        </div>
+      </div>
+
+      {/* 2. Compact Environment Strip */}
+      <div className="e2e-env-strip">
+        <div className="e2e-env-summary">
+          <span>
+            <strong>前端</strong> <code>{config.baseUrl || "未配置"}</code>
+          </span>
+          {config.backendUrl && (
+            <span>
+              <strong>后端</strong> <code>{config.backendUrl}</code>
+            </span>
+          )}
+          <span className="muted">{modeSummary}</span>
+          <span className="muted">{authSummary}</span>
+          <button
+            type="button"
+            className="e2e-link-btn"
+            onClick={() => setConfigDrawerOpen(true)}
+          >
+            修改配置
+          </button>
+        </div>
+
+        <label className="e2e-confirm-check">
+          <input
+            type="checkbox"
+            checked={environmentConfirmed}
+            onChange={(e) => setEnvironmentConfirmed(e.target.checked)}
+          />
+          <span>确认环境与当前需求版本一致</span>
+        </label>
       </div>
 
       {error && <p className="error">{error}</p>}
-      {notice && <p className="muted">{notice}</p>}
+      {notice && !configDrawerOpen && <p className="e2e-notice-banner">{notice}</p>}
 
-      {currentAcceptance && currentAcceptance.reasons.length > 0 && (
-        <div className="muted" style={{ fontSize: "0.9rem" }}>
-          {currentAcceptance.reasons.map((reason, idx) => (
-            <div key={idx}>• {reason}</div>
-          ))}
-        </div>
-      )}
-
-      {currentAcceptance && currentAcceptance.required_case_ids.length > 0 && (
-        <div className="muted" style={{ fontSize: "0.85rem" }}>
-          必跑用例（{currentAcceptance.required_case_ids.length}）：
-          {currentAcceptance.required_case_ids.join(", ")}
-          {currentAcceptance.current_snapshot && (
-            <> · 快照版本 rev #{currentAcceptance.current_snapshot.revision}</>
-          )}
-        </div>
-      )}
-
+      {/* Active Waiver Banner */}
       {activeWaiver && (
-        <div
-          style={{
-            padding: "0.75rem",
-            borderRadius: "8px",
-            border: "1px solid var(--border-warning, #f59e0b)",
-          }}
-        >
-          <div
-            className="button-row"
-            style={{ justifyContent: "space-between", alignItems: "center" }}
-          >
-            <div>
-              <strong>当前生效豁免</strong>：{activeWaiver.reason}{" "}
-              <span className="muted">({formatDateTime(activeWaiver.waived_at)})</span>
-            </div>
-            <button
-              type="button"
-              className="button danger"
-              disabled={busyKey === `revoke:${activeWaiver.waiver_id}`}
-              onClick={() => void handleRevokeWaiver(activeWaiver.waiver_id)}
-            >
-              {busyKey === `revoke:${activeWaiver.waiver_id}` ? "撤销中..." : "撤销豁免"}
-            </button>
+        <div className="e2e-waiver-banner">
+          <div>
+            <strong>当前生效豁免</strong>：{activeWaiver.reason}{" "}
+            <span className="muted">({formatDateTime(activeWaiver.waived_at)})</span>
           </div>
+          <button
+            type="button"
+            className="button danger"
+            disabled={busyKey === `revoke:${activeWaiver.waiver_id}`}
+            onClick={() => void handleRevokeWaiver(activeWaiver.waiver_id)}
+          >
+            {busyKey === `revoke:${activeWaiver.waiver_id}` ? "撤销中..." : "撤销豁免"}
+          </button>
         </div>
       )}
 
-      {/* Launch E2E Run Form */}
-      <form className="form-stack" onSubmit={(e) => void handleRunSubmit(e)}>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-            gap: "0.75rem",
-          }}
-        >
-          <label className="form-stack">
-            <span className="muted">运行类型</span>
-            <select
-              value={purpose}
-              onChange={(e) => {
-                setPurpose(e.target.value as "acceptance" | "diagnostic");
-                resetConfirm();
-              }}
-            >
-              <option value="acceptance">正式验收 (acceptance)</option>
-              <option value="diagnostic">诊断调试 (diagnostic)</option>
-            </select>
-          </label>
-
-          <label className="form-stack">
-            <span className="muted">执行范围</span>
-            <select
-              value={scope}
-              onChange={(e) => {
-                setScope(e.target.value as "req" | "p0" | "all");
-                resetConfirm();
-              }}
-            >
-              <option value="req">本需求用例 (req)</option>
-              <option value="p0">P0 核心回归 (p0)</option>
-              <option value="all">全量用例 (all)</option>
-            </select>
-          </label>
-
-          <label className="form-stack">
-            <span className="muted">前端服务模式</span>
-            <select
-              value={frontendMode}
-              onChange={(e) => {
-                setFrontendMode(e.target.value as "external" | "managed");
-                resetConfirm();
-              }}
-            >
-              <option value="external">外部已启动服务 (external)</option>
-              <option value="managed">托管本机 yarn dev (managed)</option>
-            </select>
-          </label>
-
-          <label className="form-stack">
-            <span className="muted">被测前端 Base URL</span>
-            <input
-              type="url"
-              value={baseUrl}
-              onChange={(e) => {
-                setBaseUrl(e.target.value);
-                resetConfirm();
-              }}
-              placeholder="http://127.0.0.1:5173"
-              required
-            />
-          </label>
-
-          <label className="form-stack">
-            <span className="muted">后端服务地址（本地或远端，可选）</span>
-            <input
-              type="url"
-              value={backendUrl}
-              onChange={(e) => {
-                setBackendUrl(e.target.value);
-                resetConfirm();
-              }}
-              placeholder="http://127.0.0.1:8000 或 https://staging-api.example.com"
-            />
-            <span className="muted" style={{ fontSize: "0.78rem" }}>
-              将以 <code>E2E_BACKEND_URL</code> 注入 E2E Runner 与托管前端 Dev Server，便于前端同源代理（如 Vite/Webpack proxy）转发 API 并保持登录态 Cookie 同源。
-            </span>
-          </label>
-        </div>
-
-        {frontendMode === "managed" && (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-              gap: "0.75rem",
-            }}
-          >
-            <label className="form-stack">
-              <span className="muted">前端启动参数（JSON 数组）</span>
-              <input
-                type="text"
-                value={devServerCommand}
-                onChange={(e) => {
-                  setDevServerCommand(e.target.value);
-                  resetConfirm();
-                }}
-                placeholder={'["npm", "run", "dev"]'}
-              />
-            </label>
-            <label className="form-stack">
-              <span className="muted">就绪探测 URL（可选，默认同 Base URL）</span>
-              <input
-                type="url"
-                value={devServerReadyUrl}
-                onChange={(e) => {
-                  setDevServerReadyUrl(e.target.value);
-                  resetConfirm();
-                }}
-                placeholder="http://127.0.0.1:5173"
-              />
-            </label>
-            <label className="form-stack">
-              <span className="muted">前端业务环境变量（每行 KEY=VALUE，不含凭证）</span>
-              <textarea
-                rows={2}
-                value={devServerEnvText}
-                onChange={(e) => {
-                  setDevServerEnvText(e.target.value);
-                  resetConfirm();
-                }}
-                placeholder="VITE_API_BASE=http://127.0.0.1:8000"
-              />
-            </label>
-          </div>
-        )}
-
-        {/* Auth, Vision Model & Business Env Config */}
-        <details className="req-details">
-          <summary>认证凭据、视觉模型与业务环境变量配置（凭证仅内存传递，不持久化）</summary>
-          <div className="form-stack" style={{ gap: "0.75rem", marginTop: "0.75rem" }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                gap: "0.75rem",
-              }}
-            >
-              <label className="form-stack">
-                <span className="muted">登录认证方式</span>
-                <select
-                  value={authMode}
-                  onChange={(e) => {
-                    setAuthMode(e.target.value as "none" | "cookie" | "password");
-                    resetConfirm();
-                  }}
-                >
-                  <option value="none">无需认证 (none)</option>
-                  <option value="cookie">Cookie 认证 (cookie)</option>
-                  <option value="password">账号密码登录 (password)</option>
-                </select>
-              </label>
-
-              {authMode === "cookie" && (
-                <label className="form-stack" style={{ gridColumn: "span 2" }}>
-                  <span className="muted">临时 Cookie（仅本次运行有效，不持久化）</span>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={authCookie}
-                    onChange={(e) => {
-                      setAuthCookie(e.target.value);
-                      resetConfirm();
-                    }}
-                    placeholder="session_id=xxx; csrf_token=yyy"
-                  />
-                </label>
-              )}
-
-              {authMode === "password" && (
-                <>
-                  <label className="form-stack">
-                    <span className="muted">登录接口 URL（同源）</span>
-                    <input
-                      type="text"
-                      value={loginUrl}
-                      onChange={(e) => {
-                        setLoginUrl(e.target.value);
-                        resetConfirm();
-                      }}
-                      placeholder="/api/login"
-                    />
-                  </label>
-                  <label className="form-stack">
-                    <span className="muted">测试账号</span>
-                    <input
-                      type="text"
-                      autoComplete="off"
-                      value={authUser}
-                      onChange={(e) => {
-                        setAuthUser(e.target.value);
-                        resetConfirm();
-                      }}
-                      placeholder="qa_user"
-                    />
-                  </label>
-                  <label className="form-stack">
-                    <span className="muted">测试密码（仅本次运行有效，不持久化）</span>
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      value={authPass}
-                      onChange={(e) => {
-                        setAuthPass(e.target.value);
-                        resetConfirm();
-                      }}
-                      placeholder="••••••••"
-                    />
-                  </label>
-                </>
-              )}
-            </div>
-
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                gap: "0.75rem",
-              }}
-            >
-              <label className="form-stack">
-                <span className="muted">视觉模型 Base URL（可选）</span>
-                <input
-                  type="url"
-                  value={openaiBaseUrl}
-                  onChange={(e) => {
-                    setOpenaiBaseUrl(e.target.value);
-                    resetConfirm();
-                  }}
-                  placeholder="https://api.openai.com/v1"
-                />
-              </label>
-              <label className="form-stack">
-                <span className="muted">视觉模型名称（MIDSCENE_MODEL_NAME）</span>
-                <input
-                  type="text"
-                  value={midsceneModelName}
-                  onChange={(e) => {
-                    setMidsceneModelName(e.target.value);
-                    resetConfirm();
-                  }}
-                  placeholder="gpt-4o / qwen-vl-max"
-                />
-              </label>
-              <label className="form-stack">
-                <span className="muted">视觉模型 API Key（仅本次运行有效，不持久化）</span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={openaiApiKey}
-                  onChange={(e) => {
-                    setOpenaiApiKey(e.target.value);
-                    resetConfirm();
-                  }}
-                  placeholder="sk-..."
-                />
-              </label>
-            </div>
-
-            <label className="form-stack">
-              <span className="muted">E2E 业务环境变量（每行 KEY=VALUE，仅传给 E2E 测试进程）</span>
-              <textarea
-                rows={2}
-                value={e2eEnvText}
-                onChange={(e) => {
-                  setE2eEnvText(e.target.value);
-                  resetConfirm();
-                }}
-                placeholder="E2E_TENANT_ID=demo&#10;E2E_FEATURE_FLAG=true"
-              />
-            </label>
-
-            <div className="button-row" style={{ gap: "0.5rem" }}>
-              <button
-                type="button"
-                className="button ghost"
-                disabled={busyKey === "save-project-cfg"}
-                onClick={() => void handleSaveProjectDefaults()}
-              >
-                {busyKey === "save-project-cfg" ? "保存中..." : "保存非敏感环境为项目默认配置"}
-              </button>
-            </div>
-          </div>
-        </details>
-
-        <div
-          className="button-row"
-          style={{
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: "0.75rem",
-          }}
-        >
-          <label
-            style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem", cursor: "pointer" }}
-          >
-            <input
-              type="checkbox"
-              checked={environmentConfirmed}
-              onChange={(e) => setEnvironmentConfirmed(e.target.checked)}
-            />
-            <span>确认被测前后端环境与当前需求版本一致（修改环境配置后需重新勾选）</span>
-          </label>
-
-          <div className="button-row" style={{ gap: "0.5rem" }}>
-            {!activeWaiver && currentAcceptance?.ready && (
-              <button
-                type="button"
-                className="button ghost"
-                onClick={() => setShowWaiverForm((prev) => !prev)}
-              >
-                {showWaiverForm ? "收起豁免" : "受控豁免"}
-              </button>
-            )}
-            <button
-              type="submit"
-              className="button primary"
-              disabled={busyKey === "run" || (purpose === "acceptance" && !currentAcceptance?.ready)}
-            >
-              {busyKey === "run" ? "启动中..." : "运行 E2E"}
-            </button>
-          </div>
-        </div>
-      </form>
-
+      {/* Controlled Waiver Form */}
       {showWaiverForm && !activeWaiver && (
-        <form
-          className="form-stack"
-          onSubmit={(e) => void handleWaive(e)}
-          style={{
-            padding: "0.75rem",
-            borderRadius: "8px",
-            border: "1px solid var(--border-subtle, #e5e7eb)",
-          }}
-        >
+        <form className="e2e-waiver-form form-stack" onSubmit={(e) => void handleWaive(e)}>
           <label className="form-stack">
-            <span className="muted">
-              受控豁免原因（仅针对当前快照版本生效，代码变更后自动失效）
-            </span>
+            <span className="field-label">受控豁免原因（仅对当前代码快照生效，代码变更后自动失效）</span>
             <textarea
               rows={2}
               value={waiverReason}
               onChange={(e) => setWaiverReason(e.target.value)}
-              placeholder="例如：第三方支付沙箱维护中，已在预发环境人工核验通过。"
+              placeholder="例如：第三方沙箱维护中，已在预发环境人工核验通过。"
               required
             />
           </label>
-          <div className="button-row">
+          <div className="button-row" style={{ gap: "0.5rem" }}>
             <button type="submit" className="button danger" disabled={busyKey === "waive"}>
-              {busyKey === "waive" ? "提交中..." : "确认豁免当前快照"}
+              {busyKey === "waive" ? "提交中..." : "确认豁免"}
+            </button>
+            <button
+              type="button"
+              className="button ghost"
+              onClick={() => setShowWaiverForm(false)}
+            >
+              取消
             </button>
           </div>
         </form>
       )}
 
-      {/* Run History */}
-      <div className="form-stack">
-        <h4>执行历史（{runs.length}）</h4>
-        {runs.length === 0 ? (
-          <p className="muted">尚无 E2E 执行记录。</p>
-        ) : (
-          runs.map((run) => {
-            const rMeta = runStatusMeta[run.status];
-            const isRunning = run.status === "queued" || run.status === "running";
-            const isFailed =
-              run.status === "failed" ||
-              run.status === "error" ||
-              run.status === "timed_out" ||
-              run.status === "interrupted";
-            const isStaleFormal =
-              run.purpose === "acceptance" &&
-              Boolean(currentAcceptance?.current_snapshot) &&
-              !snapshotsEqual(run.snapshot, currentAcceptance?.current_snapshot);
-            const canConfirmEnv =
-              !isRunning && run.purpose === "acceptance" && !run.environment_confirmed && !isStaleFormal;
-            const canSubmitFeedback = isFailed && !run.feedback_id && !isStaleFormal;
-            const isExpanded = expandedRunId === run.e2e_run_id;
+      {/* 3. Active / Latest Run Result (Directly Visible) */}
+      {activeRun ? (
+        <E2eRunDetailView
+          requirementId={requirementId}
+          run={activeRun}
+          isStaleFormal={isActiveRunStaleFormal}
+          busyKey={busyKey}
+          onCancel={(id) => void handleCancel(id)}
+          onConfirmEnv={(id) => void handleConfirmEnv(id)}
+          onSubmitFeedback={(id) => void handleSubmitFeedback(id)}
+        />
+      ) : (
+        <div className="e2e-empty-state">
+          <p className="muted">尚无 E2E 执行记录。确认上方环境后即可发起正式验收。</p>
+        </div>
+      )}
 
-            return (
-              <div
-                key={run.e2e_run_id}
-                style={{
-                  padding: "0.75rem",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border-subtle, #e5e7eb)",
-                }}
-              >
-                <div
-                  className="button-row"
-                  style={{
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "0.5rem",
-                  }}
+      {/* 4. Compact Run History Switcher (only when >1 runs) */}
+      {runs.length > 1 && (
+        <div className="e2e-history-section">
+          <div className="e2e-history-title">历史执行记录（{runs.length}）</div>
+          <div className="e2e-history-list">
+            {runs.map((run) => {
+              const rMeta = runStatusMeta[run.status];
+              const isSelected = activeRun?.e2e_run_id === run.e2e_run_id;
+              return (
+                <button
+                  key={run.e2e_run_id}
+                  type="button"
+                  className={`e2e-history-row ${isSelected ? "is-selected" : ""}`}
+                  onClick={() => setSelectedRunId(run.e2e_run_id)}
                 >
-                  <div
-                    className="button-row"
-                    style={{ alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}
-                  >
-                    <strong>#{run.sequence}</strong>
-                    <span className={`pill ${rMeta.tone}`}>{rMeta.label}</span>
-                    <span className="muted">
-                      {run.purpose === "acceptance" ? "正式验收" : "诊断"} · {run.counts.passed}/
-                      {run.counts.total} 通过 · {formatDuration(run.duration_ms)}
-                    </span>
-                    {isStaleFormal && <span className="pill neutral">历史快照</span>}
-                    {!run.environment_confirmed && run.purpose === "acceptance" && (
-                      <span className="pill warning">未确认环境</span>
-                    )}
-                    {run.feedback_id && <span className="pill active">已转修复反馈</span>}
-                    <span className="muted">{formatDateTime(run.started_at)}</span>
-                  </div>
+                  <span className="e2e-history-seq">#{run.sequence}</span>
+                  <span className={`pill ${rMeta.tone}`}>{rMeta.label}</span>
+                  <span>{run.purpose === "acceptance" ? "正式验收" : "诊断"}</span>
+                  <span className="muted">
+                    {run.counts.total > 0 ? `${run.counts.passed}/${run.counts.total} 通过` : "无用例"}
+                  </span>
+                  <span className="muted">{formatDuration(run.duration_ms)}</span>
+                  <span className="muted e2e-history-time">{formatDateTime(run.started_at)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
-                  <div className="button-row" style={{ gap: "0.4rem" }}>
-                    {isRunning && (
-                      <button
-                        type="button"
-                        className="button danger"
-                        disabled={busyKey === `cancel:${run.e2e_run_id}`}
-                        onClick={() => void handleCancel(run.e2e_run_id)}
-                      >
-                        {busyKey === `cancel:${run.e2e_run_id}` ? "终止中..." : "终止运行"}
-                      </button>
-                    )}
-                    {canConfirmEnv && (
-                      <button
-                        type="button"
-                        className="button ghost"
-                        disabled={busyKey === `confirm:${run.e2e_run_id}`}
-                        onClick={() => void handleConfirmEnv(run.e2e_run_id)}
-                      >
-                        {busyKey === `confirm:${run.e2e_run_id}` ? "确认中..." : "确认环境"}
-                      </button>
-                    )}
-                    {canSubmitFeedback && (
-                      <button
-                        type="button"
-                        className="button ghost"
-                        disabled={busyKey === `feedback:${run.e2e_run_id}`}
-                        onClick={() => void handleSubmitFeedback(run.e2e_run_id)}
-                      >
-                        {busyKey === `feedback:${run.e2e_run_id}` ? "提交中..." : "提交失败反馈"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="button ghost"
-                      onClick={() => setExpandedRunId(isExpanded ? null : run.e2e_run_id)}
-                    >
-                      {isExpanded ? "收起详情" : "查看详情"}
-                    </button>
-                  </div>
-                </div>
-
-                {isExpanded && <E2eRunDetailBox requirementId={requirementId} run={run} />}
-              </div>
-            );
-          })
-        )}
-      </div>
+      {/* Environment Config Drawer */}
+      <E2eConfigDrawer
+        open={configDrawerOpen}
+        config={config}
+        hasProjectDefaults={Boolean(overview?.project_e2e_config)}
+        savingDefaults={busyKey === "save-project-cfg"}
+        notice={notice}
+        error={error}
+        onChange={updateConfig}
+        onSaveDefaults={() => void handleSaveProjectDefaults()}
+        onClose={() => setConfigDrawerOpen(false)}
+      />
     </section>
   );
 }
