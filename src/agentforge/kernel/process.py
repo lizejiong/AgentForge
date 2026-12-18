@@ -64,8 +64,9 @@ async def spawn(*argv: str, **kwargs) -> asyncio.subprocess.Process:
         limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
         limits["BasicLimitInformation"]["LimitFlags"] = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+        # The Windows venv redirector can create a child before Job assignment.
         child = await asyncio.create_subprocess_exec(
-            sys.executable,
+            sys._base_executable,
             "-I",
             str(Path(__file__).with_name("_windows_launch.py")),
             *command,
