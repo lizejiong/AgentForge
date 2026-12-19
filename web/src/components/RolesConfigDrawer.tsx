@@ -15,6 +15,7 @@ import {
   type RoleName,
 } from "../api/client";
 import { requirementsApi, type BusinessProject } from "../api/requirements";
+import { unavailableAgentLabel } from "./agentLabels";
 import { Drawer } from "./Drawer";
 import { IconChevronDown, IconChevronRight } from "./Icons";
 import { ManagedHistoryInline } from "./ManagedHistoryInline";
@@ -612,9 +613,9 @@ export function RolesConfigDrawer({
   const adapterLabel = (cli: AgentName, baseLabel: string) => {
     const cap = adapters.find((a) => a.cli_name === cli);
     if (!cap) return baseLabel;
-    if (cap.installed && cap.authenticated && cap.read_only_enforced) return `${baseLabel} · 已就绪`;
-    if (!cap.installed) return `${baseLabel} · 未安装`;
-    return `${baseLabel} · 待认证`;
+    if (!cap.installed) return `${baseLabel} · ${unavailableAgentLabel(cap.cli_version)}`;
+    if (!cap.authenticated) return `${baseLabel} · 认证未通过`;
+    return `${baseLabel} · ${cap.read_only_enforced ? "已就绪" : "只读限权不可用"}`;
   };
 
   return (

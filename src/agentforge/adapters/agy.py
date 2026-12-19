@@ -19,8 +19,10 @@ from agentforge.adapters.base import (
     UsageTelemetry,
 )
 from agentforge.config.roles import ResolvedMcp
+from agentforge.kernel.command_runner import run_command
 from agentforge.kernel.process import resolve_argv
 
+_AUTH_PROBE_TIMEOUT_SEC = 15
 _READONLY_HOOK_KEY = "__agentforge_readonly_guard__"
 _READONLY_NON_MCP_DENY_MATCHER = (
     "write_file|edit_file|run_command|manage_task|schedule|"
@@ -253,30 +255,23 @@ class AgyAdapter(AgentAdapter):
             ([*executable, "usage", "--json"], "agy usage ok"),
             ([*executable, "models"], "agy models ok"),
         ]
-        last_detail = "unauthenticated"
         for idx, (cmd, ok_label) in enumerate(probes):
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    close_fds=True,
-                )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
-                out_text = out.decode("utf-8", errors="replace").strip()
-                err_text = err.decode("utf-8", errors="replace").strip()
-                combined = f"{out_text}\n{err_text}".lower()
-                if proc.returncode == 0 and "authentication required" not in combined:
-                    return True, ok_label
-                detail = (err_text or out_text).splitlines()[0][:120] if (err_text or out_text) else "unauthenticated"
-                last_detail = detail
-                if idx == 0 and ("unknown command" in combined or "unrecognized" in combined):
-                    continue
-                return False, last_detail
+                result = await run_command(cmd, cwd=Path.cwd(), timeout_sec=_AUTH_PROBE_TIMEOUT_SEC)
             except Exception as exc:
-                last_detail = f"auth status check failed: {exc}"
-                return False, last_detail
-        return False, last_detail
+                return False, f"auth status check failed: {exc}"
+            if result.timed_out:
+                return False, f"认证检查超时（{_AUTH_PROBE_TIMEOUT_SEC} 秒）"
+            out_text = result.stdout.strip()
+            err_text = result.stderr.strip()
+            combined = f"{out_text}\n{err_text}".lower()
+            if result.exit_code == 0 and "authentication required" not in combined:
+                return True, ok_label
+            if idx == 0 and ("unknown command" in combined or "unrecognized" in combined):
+                continue
+            detail = err_text or out_text
+            return False, detail.splitlines()[0][:120] if detail else "unauthenticated"
+        return False, "unauthenticated"
 
     def build_plan(self, delegation: TaskDelegation, work_tmp_dir: Path) -> AdapterPlan:
         work_tmp_dir.mkdir(parents=True, exist_ok=True)

@@ -120,7 +120,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\af.exe ui --repo C:\work\orders
 ~~~
 
-可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。 `af init` 会提示自动探测到的不可执行命令，`af doctor --json` 将缺失命令和无法直接执行的入口分别列出。遇到仅有 `.cmd` 或 `.bat` 的工具时，请使用可直接执行的工具入口，或将项目命令配置为 Node 与对应的 JS 文件。
+可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。`af init` 会提示自动探测到的不可执行命令，`af doctor --json` 将缺失命令和无法直接执行的入口分别列出。控制台将两种情况显示为「未找到」和「入口不支持」。遇到仅有 `.cmd` 或 `.bat` 的工具时，请使用可直接执行的工具入口，或将项目命令配置为 Node 与对应的 JS 文件。`agy` 认证查询超时时，预检会显示「认证检查超时」。
 
 ### Docker 本机控制台
 

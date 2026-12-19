@@ -14,6 +14,7 @@ import {
 } from "../api/requirements";
 import { Drawer } from "../components/Drawer";
 import { RolesConfigDrawer } from "../components/RolesConfigDrawer";
+import { unavailableAgentLabel } from "../components/agentLabels";
 import { appendUniqueFiles, extractPastedImages } from "../components/ImageAttachmentBar";
 import {
   IconCheck,
@@ -1344,7 +1345,9 @@ export function RequirementsPage({
                           <strong className="mono">{agent.cli_name}</strong>
                         </td>
                         <td className="mono">
-                          {agent.installed ? agent.cli_version : <span className="muted">未安装</span>}
+                          {agent.installed ? agent.cli_version : (
+                            <span className="muted">{unavailableAgentLabel(agent.cli_version)}</span>
+                          )}
                         </td>
                         <td>
                           {agent.authenticated ? (

@@ -572,7 +572,7 @@ def test_diagnose_roles_detects_missing_skill_and_unauthenticated_cli(
     assert diags["coder"].ready is True
     assert diags["reviewer"].ready is False
     assert any("missing-skill" in e for e in diags["reviewer"].errors)
-    assert any("未登录" in e for e in diags["reviewer"].errors)
+    assert any("认证未通过（not logged in）" in e for e in diags["reviewer"].errors)
 
 
 def test_step_state_session_fingerprint_downgrades_on_role_drift(tmp_path: Path) -> None:

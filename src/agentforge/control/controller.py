@@ -123,7 +123,7 @@ def diagnose_roles(
             errors.append(f"CLI '{resolved.cli}' 无法启动（{cap.auth_detail}）")
         else:
             if not cap.authenticated:
-                errors.append(f"CLI '{resolved.cli}' 未登录（{cap.auth_detail}）")
+                errors.append(f"CLI '{resolved.cli}' 认证未通过（{cap.auth_detail}）")
             if cap.sandbox_error:
                 errors.append(cap.sandbox_error)
             if role_name in READONLY_ROLES and not cap.read_only_enforced:

@@ -435,8 +435,12 @@ def test_agy_replay_readonly_hook_cleanup_and_config(tmp_path: Path) -> None:
     assert res_usage is not None and (res_usage.input_tokens, res_usage.output_tokens) == (2400, 420)
 
 
-async def test_agy_detect_capabilities_auth_and_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_agy_detect_capabilities_auth_and_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class _FakeProc:
+        pid = 0
+
         def __init__(self, rc: int, out: bytes = b"", err: bytes = b"") -> None:
             self.returncode = rc
             self._out = out
@@ -451,7 +455,7 @@ async def test_agy_detect_capabilities_auth_and_flags(monkeypatch: pytest.Monkey
     missing = await AgyAdapter().detect_capabilities()
     assert missing.installed is False and missing.read_only_enforced is False
 
-    monkeypatch.setattr("agentforge.kernel.process.shutil.which", lambda _, **kwargs: "/usr/local/bin/agy")
+    monkeypatch.setattr("agentforge.kernel.process.shutil.which", lambda _, **kwargs: str(tmp_path / "agy.exe"))
 
     async def _fake_exec(*args: str, **_: object) -> _FakeProc:
         sub = args[1:]
@@ -464,6 +468,7 @@ async def test_agy_detect_capabilities_auth_and_flags(monkeypatch: pytest.Monkey
         return _FakeProc(1, b"", b"unexpected")
 
     monkeypatch.setattr("agentforge.adapters.agy.asyncio.create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr("agentforge.kernel.process.spawn", _fake_exec)
     ready = await AgyAdapter().detect_capabilities()
     assert ready.installed is True
     assert ready.cli_version == "agy 1.5.24"
@@ -487,10 +492,43 @@ async def test_agy_detect_capabilities_auth_and_flags(monkeypatch: pytest.Monkey
         return _FakeProc(1)
 
     monkeypatch.setattr("agentforge.adapters.agy.asyncio.create_subprocess_exec", _fake_exec_fallback)
+    monkeypatch.setattr("agentforge.kernel.process.spawn", _fake_exec_fallback)
     unauth = await AgyAdapter().detect_capabilities()
     assert unauth.installed is True
     assert unauth.authenticated is False
     assert "authentication required" in unauth.auth_detail
+
+
+async def test_agy_auth_timeout_reaps_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _HangingProbe:
+        pid = 12345
+        killed = False
+        drained = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            if not self.killed:
+                await asyncio.Event().wait()
+            self.drained = True
+            return b"", b""
+
+    probe = _HangingProbe()
+
+    async def _spawn(*argv: str, **_: object) -> _HangingProbe:
+        assert argv == ("agy", "usage", "--json")
+        return probe
+
+    def _signal_group(pid: int, *, force: bool) -> None:
+        assert pid == probe.pid and force
+        probe.killed = True
+
+    monkeypatch.setattr("agentforge.kernel.process.spawn", _spawn)
+    monkeypatch.setattr("agentforge.kernel.process.signal_group", _signal_group)
+    monkeypatch.setattr("agentforge.adapters.agy._AUTH_PROBE_TIMEOUT_SEC", 0)
+
+    authenticated, detail = await asyncio.wait_for(AgyAdapter()._probe_auth(["agy"]), timeout=1)
+    assert not authenticated
+    assert "认证检查超时" in detail
+    assert probe.killed and probe.drained
 
 
 async def test_runner_invokes_agy_readonly_hook_and_cleans_up(tmp_path: Path) -> None:

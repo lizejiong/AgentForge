@@ -47,7 +47,7 @@ def render_doctor(snap: DoctorSnapshot) -> None:
     for a in snap.adapters:
         if a.installed:
             launch_status = Text("是", style="green")
-            auth_status = Text("已登录" if a.authenticated else "未登录", style="green" if a.authenticated else "red")
+            auth_status = Text("已登录" if a.authenticated else "认证未通过", style="green" if a.authenticated else "red")
             auth_status.append(f"（{a.auth_detail[:28]}）", style="default")
         else:
             launch_status = Text(a.auth_detail, style="red")
