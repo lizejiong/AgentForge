@@ -73,7 +73,7 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
             plan.e2e_test_plan,
             revision=record.e2e_snapshot_revision,
         )
-        return snapshot, True
+        return snapshot.model_copy(update=self._test_snapshot_fields(record)), True
 
     def _project_e2e_config(self, project_id: str) -> ProjectE2eConfig | None:
         try:
@@ -187,6 +187,9 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
         record = self.store.get(requirement_id)
         if not record.approved_at or record.plan is None:
             raise ValueError("当前需求尚未批准方案，无法导入 E2E 验收报告。")
+        project = next((item for item in self.store.projects() if item.project_id == record.project_id), None)
+        if purpose == "acceptance" and project and any(res.test for res in project.external_resources.resources.values()):
+            raise ValueError("Run formal E2E through AgentForge to capture the governed test environment")
         if report.requirement_id != requirement_id:
             raise ValueError(
                 f"报告归属需求（{report.requirement_id}）与目标需求（{requirement_id}）不一致。"

@@ -63,6 +63,12 @@ def compute_snapshot_digest(snapshot: E2eAcceptanceSnapshot) -> str:
         "plan_hash": snapshot.plan_hash,
         "revision": snapshot.revision,
     }
+    if snapshot.external_env_targets or snapshot.external_env_versions or snapshot.external_receipt_digests:
+        payload.update(
+            external_env_targets=snapshot.external_env_targets,
+            external_env_versions=snapshot.external_env_versions,
+            external_receipt_digests=snapshot.external_receipt_digests,
+        )
     digest = hashlib.sha256(canonical_json_dumps(payload).encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
 

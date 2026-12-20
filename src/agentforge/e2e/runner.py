@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agentforge.contracts.external import ExternalDriftEvidence
 from agentforge.e2e._runner_env import (
     E2eRunConfig,
     E2eRunLease,
@@ -81,7 +83,9 @@ class E2eRunner:
         self.store = store
         self._active: dict[tuple[str, str], _ActiveProcess] = {}
 
-    async def execute(self, config: E2eRunConfig) -> E2eRunSummary:
+    async def execute(
+        self, config: E2eRunConfig, *, check_environment: Callable[[], Awaitable[list[ExternalDriftEvidence]]] | None = None,
+    ) -> E2eRunSummary:
         config.output_dir.mkdir(parents=True, exist_ok=True)
         wt_hash = hashlib.sha256(str(config.worktree_path.resolve()).encode("utf-8")).hexdigest()[:16]
         worktree_lease = E2eRunLease(self.store.root / "e2e_locks" / f"wt_{wt_hash}.lock")
@@ -337,6 +341,11 @@ class E2eRunner:
                 final_summary, detail = _build_summary_from_report(
                     config, sequence=seq, report=report
                 )
+                if check_environment is not None and (drift := await check_environment()):
+                    final_summary = final_summary.model_copy(update={
+                        "status": "error", "external_drift": drift, "environment_confirmed": False,
+                        "required_all_passed": False, "error_message": "External evidence became stale during E2E",
+                    })
                 return self.store.update_e2e_run_state(final_summary, detail=detail)
 
             finished_at = max(datetime.now(timezone.utc), started_at)

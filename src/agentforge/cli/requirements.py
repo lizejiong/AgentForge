@@ -3,12 +3,15 @@
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from getpass import getuser
 from pathlib import Path
 
 import typer
 import yaml
 from pydantic import BaseModel
 
+from agentforge.cli.external import _secret_input
+from agentforge.cli.external import _show as _show_json
 from agentforge.control.controller import WorkflowController
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
@@ -85,6 +88,7 @@ def approve(requirement_id: str, plan: Path | None = typer.Option(None)) -> None
         if selected is None:
             raise ValueError("Generate the plan with `af requirement analyze` or provide --plan.")
         _show(controller.approve(requirement_id, selected))
+        asyncio.run(controller.flush_publications(requirement_id))
 
 
 @app.command()
@@ -93,6 +97,7 @@ def run(requirement_id: str) -> None:
     with _errors():
         controller = _controller()
         asyncio.run(controller.advance(requirement_id))
+        asyncio.run(controller.flush_publications(requirement_id))
         snapshot = controller.status(requirement_id)
         _show(snapshot)
         if snapshot.status == "blocked":
@@ -129,3 +134,57 @@ def evidence(requirement_id: str, manifest: Path) -> None:
     with _errors():
         result = IntegrationEvidence.model_validate(_read(manifest))
         _show(_controller().record_evidence(requirement_id, result))
+
+@app.command("confirm-clarification")
+def confirm_clarification(requirement_id: str, clarification_id: str, decision: str = typer.Option(..., "-m")) -> None:
+    with _errors():
+        _show(_controller().confirm_clarification(requirement_id, clarification_id, decision, getuser()))
+
+
+@app.command("prod-status")
+def prod_status(requirement_id: str) -> None:
+    with _errors():
+        _show_json(asyncio.run(_controller().production_status(requirement_id)))
+
+
+@app.command("prod-plan")
+def prod_plan(requirement_id: str, credential: list[str] = typer.Option([], "--credential")) -> None:
+    with _errors():
+        _show_json(asyncio.run(_controller().preview_production(
+            requirement_id, _secret_input(credential, "prod_ticket") if credential else {},
+        )))
+
+
+@app.command("prod-submit")
+def prod_submit(
+    requirement_id: str, plan_id: str, digest: str = typer.Option(..., "--digest"),
+    credential: list[str] = typer.Option([], "--credential"),
+) -> None:
+    async def submit():
+        controller = _controller()
+        result = await controller.submit_production(
+            requirement_id, plan_id, digest, getuser(), _secret_input(credential, "prod_ticket") if credential else {},
+        )
+        await controller.flush_publications(requirement_id)
+        return result
+
+    with _errors():
+        _show_json(asyncio.run(submit()))
+
+
+@app.command("prod-disposition")
+def prod_disposition(requirement_id: str, plan_id: str, disposition: str) -> None:
+    with _errors():
+        _controller().dispose_production_ticket(requirement_id, plan_id, disposition, getuser())
+
+
+@app.command("publish-status")
+def publish_status(requirement_id: str) -> None:
+    with _errors():
+        _show_json(_controller().publication_rows(requirement_id))
+
+
+@app.command("publish-retry")
+def publish_retry(requirement_id: str, pub_id: str | None = typer.Option(None)) -> None:
+    with _errors():
+        _show_json(asyncio.run(_controller().retry_publication(requirement_id, pub_id)))

@@ -275,6 +275,14 @@ def evaluate_e2e_acceptance(
     ]
     current_acceptance_run = select_latest_run(matching_acceptance_runs)
 
+    if current_acceptance_run is not None and current_acceptance_run.external_drift:
+        return E2eAcceptanceSummary(
+            enabled=True, ready=True, status="stale", current_snapshot=snapshot,
+            latest_run=latest_run, latest_acceptance_run=current_acceptance_run,
+            required_case_ids=required_ids, missing_case_ids=list(required_ids),
+            reasons=["external_environment_drift"],
+        )
+
     # Active waiver scoped strictly to validated current_snapshot
     active_waiver = find_active_waiver(waivers, snapshot)
     if active_waiver is not None:

@@ -85,7 +85,7 @@ function hasAnyRoleField(item?: RoleConfigItem): boolean {
       item.prompt?.trim() ||
       item.rules?.length ||
       item.skills?.length ||
-      item.mcps?.length ||
+      Object.keys(item.resource_overrides ?? {}).length ||
       item.inherit_skills === false ||
       item.timeout_sec,
   );
@@ -475,7 +475,7 @@ export function RolesConfigDrawer({
         if (item.rules?.length) cleaned.rules = item.rules;
         if (item.skills?.length) cleaned.skills = item.skills;
         if (item.inherit_skills === false) cleaned.inherit_skills = false;
-        if (item.mcps?.length) cleaned.mcps = item.mcps;
+        if (item.resource_overrides) cleaned.resource_overrides = item.resource_overrides;
         if (item.timeout_sec) cleaned.timeout_sec = item.timeout_sec;
         if (Object.keys(cleaned).length > 0) cleanedRoles[name] = cleaned;
       }
@@ -539,7 +539,7 @@ export function RolesConfigDrawer({
         if (item.prompt?.trim()) cleaned.prompt = item.prompt.trim();
         if (item.rules && item.rules.length > 0) cleaned.rules = item.rules;
         if (item.skills && item.skills.length > 0) cleaned.skills = item.skills;
-        if (item.mcps && item.mcps.length > 0) cleaned.mcps = item.mcps;
+        if (item.resource_overrides) cleaned.resource_overrides = item.resource_overrides;
         if (Object.keys(cleaned).length > 0) cleanedRoles[name] = cleaned;
       }
       const nextAgent: AgentOverrideConfig | null =

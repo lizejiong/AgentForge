@@ -88,8 +88,9 @@ class Reconciler:
                 for fdigest in cbundle.files:
                     fp = integration_dir / fdigest.path
                     if not fp.is_file() or sha256_file(fp) != fdigest.sha256:
-                        tampered.append(fdigest.path)
-
+                        if fdigest.path.startswith(".agentforge/runs/") or not cbundle.external_manifest_digest:
+                            tampered.append(fdigest.path)
+                        # Versioned external inputs are revalidated by the Stage 3 external gate.
         return tampered
 
     def reconcile(self, run: RunRecord) -> ReconcileReport:

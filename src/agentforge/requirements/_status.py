@@ -263,7 +263,7 @@ class RequirementStatusMixin:
             state = "ready"
         elif repo_states != {"COMPLETED"}:
             state = "running"
-        elif (multi_repo and cross_status == "stale") or "stale" in check_states or e2e_stale:
+        elif record.external_drift or (multi_repo and cross_status == "stale") or "stale" in check_states or e2e_stale:
             state = "retest"
         elif cross_status == "pending" or (check_states - {"passed"}) or e2e_pending:
             state = "integration"

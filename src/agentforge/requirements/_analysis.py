@@ -25,6 +25,7 @@ from agentforge.prompts.analyst import (
     build_requirement_plan_prompt,
 )
 from agentforge.prompts.assembler import AssembledPrompt
+from agentforge.requirements._external_sources import fetch_references, trusted_plan
 from agentforge.requirements.models import (
     DeliveryPlan,
     RepositoryDependency,
@@ -91,6 +92,7 @@ class RequirementAnalysisMixin:
         role_resolver = build_role_resolver(
             analysis_repo_root,
             project_agent_override=project_override,
+            external_resources=self.store.get_project(record.project_id).external_resources,
         )
         review_db = ReviewDatabase()
         if analysis_repo_root is not None:
@@ -100,7 +102,9 @@ class RequirementAnalysisMixin:
             analysis_scope = SHARED
         frozen_analysis_config = review_db.snapshot(role_resolver, analysis_scope)
         role_resolver = frozen_analysis_config.apply(role_resolver)
-        resolved_role = role_resolver.resolve("analyst")
+        resolved_role = role_resolver.resolve_for_step(
+            "analyst", entry_mode=record.entry_mode, step_key="R-Analyze", mode="read_only"
+        )
         adapter = self.workflow.adapter_factory(resolved_role.cli)
         analysis_cfg_path = self.analysis_configuration_path(requirement_id)
         analysis_cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +144,8 @@ class RequirementAnalysisMixin:
             event_log=event_log,
         )
         try:
+            external_context, observed = await fetch_references(record, resolved_role)
+            references = {(ref.resource_id, ref.doc_id): ref for ref in observed}
             with tempfile.TemporaryDirectory(prefix="af-requirement-") as temp:
                 workspace = Path(temp)
                 subprocess.run(["git", "-C", str(workspace), "init", "--quiet"], check=True)
@@ -196,6 +202,10 @@ class RequirementAnalysisMixin:
                     *,
                     trigger_reason: str = "initial",
                 ):
+                    step_role = role_resolver.resolve_for_step(
+                        "analyst", entry_mode=record.entry_mode,
+                        step_key="R-Analyze" if step == "R-Plan" else step, mode="read_only",
+                    )
                     result = await runner.invoke(
                         adapter,
                         TaskDelegation(
@@ -204,7 +214,7 @@ class RequirementAnalysisMixin:
                             step_key=step,
                             mode="read_only",
                             objective=step,
-                            prompt=assembled.render(),
+                            prompt=assembled.render() + (external_context if step in {"R-Plan", "R-RepairPlan"} else ""),
                             workspace_path=workspace,
                             workspace_commit_sha=record.candidates[0].base_commit_sha,
                             output_dir=workspace,
@@ -214,7 +224,9 @@ class RequirementAnalysisMixin:
                             model=resolved_role.model,
                             reasoning_effort=resolved_role.reasoning_effort,
                             skills_used=[s.name for s in resolved_role.skills],
-                            allowed_mcps=list(resolved_role.mcps),
+                            allowed_mcps=list(step_role.mcps),
+                            agent_env_allowlist=role_resolver.config.external_resources.agent_env_allowlist,
+                            mcp_governed=bool(role_resolver.config.external_resources.resources),
                             read_only_dirs=resolved_role.read_only_skill_dirs,
                             image_paths=image_paths,
                             output_schema=to_strict_json_schema(schema),
@@ -229,6 +241,7 @@ class RequirementAnalysisMixin:
                         raise ValueError(
                             result.record.error_summary or f"Requirement analysis failed at {step}."
                         )
+                    references.update({(ref.resource_id, ref.doc_id): ref for ref in result.external_references})
                     return schema.model_validate(result.structured_output)
 
                 if len(record.candidates) == 1:
@@ -367,7 +380,7 @@ class RequirementAnalysisMixin:
             self._require_draft(row)
             if pending_sources:
                 row.sources.extend(src for src, _ in pending_sources)
-            row.plan = sanitized_plan
+            row.plan = trusted_plan(row, sanitized_plan, references=list(references.values()))
 
         saved = self.store.update(requirement_id, _commit_analysis)
         event_log.append(

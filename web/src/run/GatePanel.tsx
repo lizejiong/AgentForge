@@ -7,6 +7,8 @@ import {
   extractPastedImages,
 } from "../components/ImageAttachmentBar";
 
+import { ExternalChangeApprovalCard } from "./ExternalChangeApprovalCard";
+
 interface Props {
   run: RunSnapshot;
   hasUnsavedDraft: boolean;
@@ -14,6 +16,13 @@ interface Props {
 }
 
 export function GatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
+  const kind = String(run.pause_context.kind ?? "");
+  return kind.startsWith("external_")
+    ? <ExternalChangeApprovalCard run={run} onRefresh={onRefresh} />
+    : <StandardGatePanel run={run} hasUnsavedDraft={hasUnsavedDraft} onRefresh={onRefresh} />;
+}
+
+function StandardGatePanel({ run, hasUnsavedDraft, onRefresh }: Props) {
   const kind = String(run.pause_context.kind ?? "");
   const clarifying = kind === "clarify";
   const confirmingDiffGate = kind === "confirm_diff_gate";

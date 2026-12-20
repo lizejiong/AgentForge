@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from agentforge.config.argv import Argv
+from agentforge.config.loader import without_provider_credentials
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
 )
@@ -202,7 +203,7 @@ def _build_child_env(config: E2eRunConfig, cache_dir: Path) -> dict[str, str]:
     env["E2E_REPO_ID"] = config.repo_id
     env["E2E_OUTPUT_DIR"] = str(config.output_dir)
     env["E2E_CACHE_DIR"] = str(cache_dir)
-    return env
+    return without_provider_credentials(env)
 
 
 def _build_dev_server_env(config: E2eRunConfig) -> dict[str, str]:
@@ -212,7 +213,7 @@ def _build_dev_server_env(config: E2eRunConfig) -> dict[str, str]:
         if key in os.environ:
             env[key] = os.environ[key]
     env.update(config.dev_server_env)
-    return env
+    return without_provider_credentials(env)
 
 
 def _is_port_open(url: str) -> bool:

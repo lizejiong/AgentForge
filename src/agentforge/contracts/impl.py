@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from agentforge.contracts.base import ArtifactHeader, FileDigest, validate_id_prefix
+from agentforge.contracts.external import ExternalChange
 
 
 class CommandCheckResult(BaseModel):
@@ -45,6 +46,7 @@ class TaskItem(BaseModel):
     ac_refs: list[str] = Field(default_factory=list)
     td_refs: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
+    external_change_targets: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     self_check_cmd: str | None = None
@@ -91,3 +93,6 @@ class ChangeBundleArtifact(BaseModel):
     tasks: list[TaskExecutionSummary] = Field(default_factory=list)
     changed_files: list[str] = Field(default_factory=list)
     files: list[FileDigest] = Field(default_factory=list)
+    external_changes: list[ExternalChange] = Field(default_factory=list)
+    external_manifest_digest: str = ""
+    external_payload_digests: dict[str, str] = Field(default_factory=dict)

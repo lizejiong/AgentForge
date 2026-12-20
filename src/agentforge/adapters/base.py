@@ -11,6 +11,8 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, Field
 
 from agentforge.config.roles import ResolvedMcp
+from agentforge.contracts.external import ExternalReference
+from agentforge.mcp_runtime.bridge import ProxyEndpoint
 
 
 class ReadOnlyCapabilityError(RuntimeError):
@@ -115,6 +117,9 @@ class TaskDelegation:
     reasoning_effort: str | None = None
     skills_used: list[str] = field(default_factory=list)
     allowed_mcps: list[ResolvedMcp] = field(default_factory=list)
+    mcp_endpoints: list[ProxyEndpoint] = field(default_factory=list)
+    agent_env_allowlist: list[str] = field(default_factory=list)
+    mcp_governed: bool = False
     context_files: list[str] = field(default_factory=list)
     read_only_dirs: list[Path] = field(default_factory=list)
     image_paths: list[Path] = field(default_factory=list)
@@ -155,6 +160,7 @@ class InvocationResult:
     structured_output: dict[str, Any] | None = None
     text_output: str = ""
     cleanup_confirmed: bool = True
+    external_references: list[ExternalReference] = field(default_factory=list)
     remaining_dir_pids: list[int] = field(default_factory=list)
 
 

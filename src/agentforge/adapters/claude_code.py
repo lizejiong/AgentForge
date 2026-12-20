@@ -16,35 +16,18 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
-from agentforge.config.roles import ResolvedMcp
+from agentforge.config.loader import without_provider_credentials
 from agentforge.kernel.process import resolve_argv
+from agentforge.mcp_runtime.bridge import ProxyEndpoint
 
 
-def _build_claude_mcp_config(mcps: list[ResolvedMcp], work_tmp_dir: Path) -> tuple[Path, list[str]]:
-    """Materialize isolated per-invocation Claude MCP config and compute allowed tool patterns."""
-    servers: dict[str, Any] = {}
-    allowed_patterns: list[str] = []
-    for mcp in mcps:
-        cfg = mcp.config
-        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
-        if cfg.transport == "stdio":
-            entry: dict[str, Any] = {"command": cfg.command, "args": list(cfg.args)}
-            if env_map:
-                entry["env"] = env_map
-        else:
-            entry = {"type": "http", "url": cfg.url}
-        servers[mcp.name] = entry
-
-        if cfg.allowed_tools:
-            for tool in cfg.allowed_tools:
-                allowed_patterns.append(f"mcp__{mcp.name}__{tool}")
-        else:
-            allowed_patterns.append(f"mcp__{mcp.name}__*")
-
+def _build_claude_mcp_config(mcps: list[ProxyEndpoint], work_tmp_dir: Path) -> tuple[Path, list[str]]:
+    servers = {mcp.name: mcp.stdio_config() for mcp in mcps}
+    allowed = [f"mcp__{mcp.name}__{tool}" for mcp in mcps for tool in mcp.allowed_tools]
     work_tmp_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = work_tmp_dir / "claude_mcp_config.json"
-    cfg_path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2), encoding="utf-8")
-    return cfg_path, allowed_patterns
+    path = work_tmp_dir / "claude_mcp_config.json"
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    return path, allowed
 
 
 class ClaudeCodeAdapter(AgentAdapter):
@@ -66,6 +49,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -88,6 +72,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                     "status",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    env=without_provider_credentials(os.environ.copy()),
                     close_fds=True,
                 )
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -116,6 +101,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -161,8 +147,8 @@ class ClaudeCodeAdapter(AgentAdapter):
             args.extend(["--effort", effort])
 
         mcp_allowed: list[str] = []
-        if delegation.allowed_mcps:
-            mcp_cfg_path, mcp_allowed = _build_claude_mcp_config(delegation.allowed_mcps, work_tmp_dir)
+        if delegation.mcp_governed or delegation.mcp_endpoints:
+            mcp_cfg_path, mcp_allowed = _build_claude_mcp_config(delegation.mcp_endpoints, work_tmp_dir)
             args.extend(["--mcp-config", str(mcp_cfg_path), "--strict-mcp-config"])
 
         if delegation.mode == "read_only":
@@ -171,7 +157,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                 allowed_tools.append("StructuredOutput")
             allowed_tools.extend(mcp_allowed)
             disallowed_tools = ["Edit", "Write", "NotebookEdit", "Bash"]
-            if not delegation.allowed_mcps:
+            if not delegation.mcp_endpoints:
                 disallowed_tools.append("mcp__*")
             args.extend(
                 [
@@ -186,7 +172,7 @@ class ClaudeCodeAdapter(AgentAdapter):
         else:
             allowed_tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash", *mcp_allowed]
             args.extend(["--allowedTools", ",".join(allowed_tools)])
-            if not delegation.allowed_mcps:
+            if not delegation.mcp_endpoints:
                 args.extend(["--disallowedTools", "mcp__*"])
 
         if delegation.max_budget_usd is not None:

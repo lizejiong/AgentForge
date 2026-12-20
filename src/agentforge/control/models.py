@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from agentforge.adapters.base import CapabilityMatrix
+from agentforge.config.external import ProjectExternalGovernanceConfig
 from agentforge.kernel.store import StepStateRecord
 
 
@@ -43,6 +44,10 @@ class FrozenRunSpec:
     reference_paths: dict[str, str] = field(default_factory=dict)
     image_paths: list[str] = field(default_factory=list)
     project_agent_override: dict[str, Any] | None = None
+    external_resources: ProjectExternalGovernanceConfig | None = None
+    external_hub_root: str = ""
+    external_req_ids: list[str] = field(default_factory=list)
+    external_ac_ids: list[str] = field(default_factory=list)
 
 
 class ClarifyAnswer(BaseModel):

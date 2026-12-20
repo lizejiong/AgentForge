@@ -33,6 +33,7 @@ interface Props {
   onChangeTd: (next: string) => void;
   onAnalyze: (feedback?: string, images?: File[]) => Promise<boolean> | void;
   onGenerateTd: (feedback?: string, images?: File[]) => Promise<boolean> | void;
+  onConfirmClarification: (id: string, decision: string) => void;
   onSaveDraft: () => void;
   onSaveTd: () => void;
   onApprove: () => void;
@@ -216,6 +217,7 @@ export function PlanSpecSection({
   onChangeTd,
   onAnalyze,
   onGenerateTd,
+  onConfirmClarification,
   onSaveDraft,
   onSaveTd,
   onApprove,
@@ -262,9 +264,9 @@ export function PlanSpecSection({
       plan
         ? plan.clarifications
             .map((item, idx) => ({ item, idx }))
-            .filter(({ item }) => !item.decision.trim())
+            .filter(({ item }) => !item.decision.trim() || item.decision_audit?.revision !== record.version)
         : [],
-    [plan],
+    [plan, record.version],
   );
 
   const writableCount = plan ? plan.repositories.filter((r) => r.role === "write").length : 0;
@@ -273,7 +275,7 @@ export function PlanSpecSection({
     if (!plan) return;
     onChangePlan({
       ...plan,
-      clarifications: plan.clarifications.map((c, i) => (i === idx ? { ...c, decision } : c)),
+      clarifications: plan.clarifications.map((c, i) => (i === idx ? { ...c, decision, decision_audit: null } : c)),
     });
   };
 
@@ -558,7 +560,7 @@ export function PlanSpecSection({
               )}
             </div>
             {plan.clarifications.map((item, idx) => {
-              const resolved = Boolean(item.decision.trim());
+              const resolved = Boolean(item.decision.trim() && item.decision_audit?.revision === record.version);
               const qid = item.id?.trim() || `Q-${idx + 1}`;
               return (
                 <div
@@ -568,6 +570,7 @@ export function PlanSpecSection({
                   <div className="clarify-quick-q">
                     <span className={`badge ${resolved ? "good" : "warning"}`}>{qid}</span>
                     <strong>{item.question}</strong>
+                    {item.category === "source_conflict" && <span className="badge warning">信源冲突</span>}
                   </div>
                   {item.recommended?.trim() && (
                     <div className="clarify-recommended-row">
@@ -589,6 +592,11 @@ export function PlanSpecSection({
                     placeholder="填写最终决策结论（批准前必填）…"
                     onChange={(event) => updateClarification(idx, event.target.value)}
                   />
+                  {item.conflict_sources?.length ? <p className="field-hint">{item.conflict_sources.join(" · ")}</p> : null}
+                  <div><button type="button" className="secondary compact" disabled={Boolean(pending) || !item.decision.trim() || resolved}
+                    onClick={() => onConfirmClarification(qid, item.decision)}>
+                    {resolved ? "已确认 · " + item.decision_audit?.actor : "确认决策"}
+                  </button></div>
                 </div>
               );
             })}

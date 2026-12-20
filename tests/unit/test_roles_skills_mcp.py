@@ -19,6 +19,7 @@ from agentforge.adapters.base import (
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.runner import InvocationRunner
+from agentforge.config.external import McpProviderConfig, ProjectExternalResource
 from agentforge.config.loader import (
     build_role_resolver,
     load_global_agent_config,
@@ -30,7 +31,6 @@ from agentforge.config.schema import (
     AgentDefaultsConfig,
     AgentForgeConfig,
     AgentOverrideConfig,
-    McpServerConfig,
     RoleConfig,
     RoleOverrideConfig,
     SkillSettingsConfig,
@@ -38,6 +38,7 @@ from agentforge.config.schema import (
 from agentforge.config.skills import SkillLoader, SkillLoadError
 from agentforge.control.controller import diagnose_roles
 from agentforge.kernel.store import EventLog, SqliteStateStore, StepStateRecord, utc_now_iso
+from agentforge.mcp_runtime.bridge import ProxyEndpoint
 from agentforge.prompts.stage3 import build_code_review_prompt
 from agentforge.requirements.models import BusinessProject, Repository
 from tests.mocks.mock_adapter import MockAgentAdapter, MockResponse
@@ -50,27 +51,21 @@ def test_schema_forbids_legacy_fields_and_blocks_write_mcp_on_readonly_roles() -
     with pytest.raises(ValidationError):
         AgentConfig.model_validate({"review_agent": "codex"})
 
-    with pytest.raises(ValidationError, match="undeclared MCP"):
-        AgentConfig(roles={"coder": RoleConfig(mcps=["missing-mcp"])})
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        AgentConfig.model_validate({"mcps": {
+            "old": {"command": "python", "access": "read_only", "categories": ["wiki"],
+                    "operations": {"af_kb_fetch": {"kind": "read"}}},
+        }})
 
-    with pytest.raises(ValidationError, match="write-capable MCP"):
-        AgentConfig(
-            roles={"reviewer": RoleConfig(mcps=["db-writer"])},
-            mcps={"db-writer": McpServerConfig(access="write", transport="stdio", command="npx")},
-        )
-
-    # Write role may mount write MCP; read-only role may mount read_only MCP
-    valid = AgentConfig(
-        roles={
-            "reviewer": RoleConfig(mcps=["docs-ro"]),
-            "coder": RoleConfig(mcps=["db-writer"]),
-        },
-        mcps={
-            "docs-ro": McpServerConfig(access="read_only", transport="http", url="http://localhost:8080/mcp"),
-            "db-writer": McpServerConfig(access="write", transport="stdio", command="npx", args=["-y", "mcp"]),
-        },
-    )
-    assert valid.roles["reviewer"].mcps == ["docs-ro"]
+    for role in ("reviewer", "coder"):
+        with pytest.raises(ValidationError, match="kernel-only"):
+            AgentForgeConfig(agent=AgentConfig(roles={
+                role: RoleConfig(resource_overrides={"docs": ["af_apply"]})
+            }))
+    with pytest.raises(ValidationError, match="Read-only role"):
+        AgentForgeConfig(agent=AgentConfig(roles={
+            "reviewer": RoleConfig(resource_overrides={"texts": ["af_translate"]})
+        }))
 
 
 def test_four_layer_config_inheritance_and_cross_cli_model_guard(
@@ -327,16 +322,9 @@ def test_adapters_model_effort_and_mcp_scoping_plans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DOCS_TOKEN", "secret-docs-tok")
-    ro_mcp = ResolvedMcp(
-        name="docs-ro",
-        config=McpServerConfig(
-            access="read_only",
-            transport="stdio",
-            command="npx",
-            args=["-y", "docs-mcp"],
-            env_passthrough=["DOCS_TOKEN"],
-            allowed_tools=["search_docs"],
-        ),
+    ro_mcp = ProxyEndpoint(
+        name="af_docs", command="python", args=["-I", "-m", "agentforge.mcp_runtime.proxy", "docs"],
+        allowed_tools=("af_kb_search",),
     )
 
     base_delegation = TaskDelegation(
@@ -363,13 +351,14 @@ def test_adapters_model_effort_and_mcp_scoping_plans(
     assert "mcp__*" in p_cc_no_mcp.args[p_cc_no_mcp.args.index("--disallowedTools") + 1]
 
     # Claude with scoped MCP -> --strict-mcp-config + explicit tool allowlist
-    deleg_with_mcp = TaskDelegation(**{**base_delegation.__dict__, "allowed_mcps": [ro_mcp]})
+    deleg_with_mcp = TaskDelegation(**{**base_delegation.__dict__, "mcp_endpoints": [ro_mcp]})
     p_cc_mcp = cc.build_plan(deleg_with_mcp, tmp_path / "cc_mcp")
     assert "--strict-mcp-config" in p_cc_mcp.args
     cfg_file = Path(p_cc_mcp.args[p_cc_mcp.args.index("--mcp-config") + 1])
     mcp_json = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert mcp_json["mcpServers"]["docs-ro"]["env"] == {"DOCS_TOKEN": "secret-docs-tok"}
-    assert "mcp__docs-ro__search_docs" in p_cc_mcp.args[p_cc_mcp.args.index("--allowedTools") + 1]
+    assert "secret-docs-tok" not in json.dumps(mcp_json)
+    assert mcp_json["mcpServers"]["af_docs"]["command"] == "python"
+    assert "mcp__af_docs__af_kb_search" in p_cc_mcp.args[p_cc_mcp.args.index("--allowedTools") + 1]
     assert "mcp__*" not in p_cc_mcp.args[p_cc_mcp.args.index("--disallowedTools") + 1]
 
     # 2. Codex blocks global MCP in BOTH read_only and workspace_write when no MCPs configured
@@ -382,7 +371,8 @@ def test_adapters_model_effort_and_mcp_scoping_plans(
 
     p_cx_mcp = cx.build_plan(deleg_with_mcp, tmp_path / "cx_mcp")
     mcp_arg = next(a for a in p_cx_mcp.args if a.startswith("mcp_servers="))
-    assert "docs-ro" in mcp_arg and "search_docs" in mcp_arg
+    assert "af_docs" in mcp_arg and "af_kb_search" in mcp_arg
+    assert "secret-docs-tok" not in mcp_arg
 
     # 3. Agy passes --model and writes scoped mcpServers + allow rules
     agy = AgyAdapter()
@@ -391,24 +381,31 @@ def test_adapters_model_effort_and_mcp_scoping_plans(
         assert "--model" in p_agy.args and "claude-opus-4-6" in p_agy.args
         s_path = Path(p_agy.args[p_agy.args.index("--settings") + 1])
         s_data = json.loads(s_path.read_text(encoding="utf-8"))
-        assert "docs-ro" in s_data["mcpServers"]
-        assert "mcp(docs-ro/search_docs)" in s_data["permissions"]["allow"]
+        assert "af_docs" in s_data["mcpServers"]
+        assert "mcp(af_docs/af_kb_search)" in s_data["permissions"]["allow"]
     finally:
         agy.cleanup_plan(p_agy)
 
 
 @pytest.mark.asyncio
-async def test_runner_capability_guards_and_invocation_telemetry(tmp_path: Path) -> None:
+async def test_runner_capability_guards_and_invocation_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = SqliteStateStore(tmp_path / "state.db")
     runner = InvocationRunner(store=store, state_root=tmp_path, run_slug="run_test")
 
     # Guard: read_only step cannot mount write MCP even if manually constructed
-    write_mcp = ResolvedMcp(
-        name="db-write",
-        config=McpServerConfig(access="write", transport="stdio", command="npx"),
+    provider = McpProviderConfig(
+        command="python", categories=["database"], operations={"af_apply": {"kind": "mutation"}},
     )
+    write_mcp = ResolvedMcp(
+        "db-write", provider, ProjectExternalResource(
+            resource_id="db-write", provider_id="mock", category="database"
+        ), ("af_apply",),
+    )
+    config_path = tmp_path / "org.yaml"
+    config_path.write_text(yaml.safe_dump({"agent": {"mcps": {"mock": provider.model_dump(mode="json")}}}), encoding="utf-8")
+    monkeypatch.setenv("AGENTFORGE_ORG_CONFIG", str(config_path))
     adapter = MockAgentAdapter(cli_name="claude-code")
-    with pytest.raises(ReadOnlyCapabilityError, match="write-capable MCP"):
+    with pytest.raises(ReadOnlyCapabilityError, match="outside its mode"):
         await runner.invoke(
             adapter,
             TaskDelegation(

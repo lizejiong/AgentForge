@@ -13,7 +13,9 @@ import typer
 import uvicorn
 import yaml
 
+from agentforge.adapters.mcp_doctor import mcp_matrix
 from agentforge.cli.e2e import app as e2e_app
+from agentforge.cli.external import app as external_app
 from agentforge.cli.interactive import prompt_clarification_questions, prompt_hitl_decision
 from agentforge.cli.requirements import app as requirement_app
 from agentforge.cli.views import (
@@ -36,6 +38,7 @@ from agentforge.server.app import create_app
 
 app = typer.Typer(name="agentforge", help="AgentForge：协议驱动的 AI 原生软件工程平台（外部 Coding Agent + 确定性工程内核）。")
 app.add_typer(requirement_app, name="requirement")
+app.add_typer(external_app, name="external")
 app.add_typer(e2e_app, name="e2e")
 
 
@@ -108,8 +111,15 @@ def init(repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径
 def doctor(
     repo: Optional[Path] = typer.Option(None, help="目标 Git 仓库路径"),
     json_output: bool = typer.Option(False, "--json", help="输出 JSON 诊断结果"),
+    check_mcp: bool = typer.Option(False, "--mcp-matrix", help="运行离线 MCP 隔离探针"),
+    codex_binary: Path | None = typer.Option(None, "--codex-binary", help="MCP 探针使用的 Codex 原生入口"),
 ) -> None:
     """检查 Git 仓库、运行环境及 Agent 适配器。"""
+    if check_mcp:
+        from agentforge.cli.external import _show
+
+        _show(asyncio.run(mcp_matrix(codex_binary)))
+        return
     if json_output:
         with redirect_stdout(sys.stderr):
             snap = asyncio.run(_controller(repo).doctor())

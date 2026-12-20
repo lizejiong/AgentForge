@@ -17,9 +17,10 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
-from agentforge.config.roles import ResolvedMcp
+from agentforge.config.loader import without_provider_credentials
 from agentforge.kernel.command_runner import run_command
 from agentforge.kernel.process import resolve_argv
+from agentforge.mcp_runtime.bridge import BRIDGE_KEY, BRIDGE_PORT, ProxyEndpoint
 
 
 def _toml_str(val: str) -> str:
@@ -41,25 +42,16 @@ def _toml_value(val: Any) -> str:
     return _toml_str(str(val))
 
 
-def _build_codex_mcp_override(mcps: list[ResolvedMcp]) -> str:
-    """Build exact TOML inline-table override for Codex `mcp_servers` (replaces global ~/.codex/config.toml)."""
-    if not mcps:
-        return "mcp_servers={}"
-    table: dict[str, Any] = {}
-    for mcp in mcps:
-        cfg = mcp.config
-        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
-        entry: dict[str, Any] = {}
-        if cfg.transport == "stdio":
-            entry["command"] = cfg.command
-            entry["args"] = list(cfg.args)
-            if env_map:
-                entry["env"] = env_map
-        else:
-            entry["url"] = cfg.url
-        if cfg.allowed_tools:
-            entry["enabled_tools"] = list(cfg.allowed_tools)
-        table[mcp.name] = entry
+def _build_codex_mcp_override(mcps: list[ProxyEndpoint]) -> str:
+    table = {
+        mcp.name: {
+            **mcp.stdio_config(),
+            "enabled_tools": list(mcp.allowed_tools),
+            "env_vars": [BRIDGE_PORT, BRIDGE_KEY],
+            "required": True,
+        }
+        for mcp in mcps
+    }
     return f"mcp_servers={_toml_value(table)}"
 
 
@@ -106,6 +98,7 @@ class CodexAdapter(AgentAdapter):
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -128,6 +121,7 @@ class CodexAdapter(AgentAdapter):
                     "status",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    env=without_provider_credentials(os.environ.copy()),
                     close_fds=True,
                 )
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -150,6 +144,7 @@ class CodexAdapter(AgentAdapter):
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -201,7 +196,7 @@ class CodexAdapter(AgentAdapter):
         sandbox = "read-only" if delegation.mode == "read_only" else "workspace-write"
         args: list[str] = ["-a", "never"]
         # Deny-by-default MCP isolation across BOTH read_only and workspace_write modes
-        args.extend(["-c", _build_codex_mcp_override(delegation.allowed_mcps)])
+        args.extend(["-c", _build_codex_mcp_override(delegation.mcp_endpoints)])
 
         if delegation.model:
             args.extend(["-m", delegation.model])

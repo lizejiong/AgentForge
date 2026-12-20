@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agentforge.config.loader import without_provider_credentials
 from agentforge.config.schema import WorktreeBootstrapConfig
 from agentforge.kernel.bootstrap import bootstrap_commands
 from agentforge.kernel.filesystem import remove_tree
@@ -20,7 +21,6 @@ from agentforge.kernel.lock import find_processes_using_dir
 
 class GitError(RuntimeError):
     """Raised when a git command fails unexpectedly."""
-
 
 class MergeConflictError(GitError):
     """Raised when a squash merge hits conflicts on the integration branch."""
@@ -112,7 +112,7 @@ class GitManager:
         env_extra: dict[str, str] | None = None,
         use_bootstrap_exclude: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        env = os.environ.copy()
+        env = without_provider_credentials(os.environ.copy())
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
         env.setdefault("GIT_AUTHOR_NAME", "AgentForge")
         env.setdefault("GIT_AUTHOR_EMAIL", "agentforge@local")
@@ -133,7 +133,7 @@ class GitManager:
             cmd,
             cwd=str(effective_cwd),
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             env=env,
             check=False,
         )

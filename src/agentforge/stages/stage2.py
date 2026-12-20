@@ -26,12 +26,9 @@ from agentforge.contracts.spec import (
     QuestionsArtifact,
     SpecBundleArtifact,
 )
+from agentforge.external_gate.manifest import touched_task_declarations
 from agentforge.kernel.gates import (
-    run_diff_secret_scan,
-    run_placeholder_check,
     run_plan_gate,
-    run_scope_guard,
-    run_test_regression_guard,
 )
 from agentforge.kernel.git_manager import MergeConflictError
 from agentforge.kernel.store import new_id
@@ -40,14 +37,15 @@ from agentforge.prompts.stage2 import (
     build_merge_conflict_prompt,
     build_plan_dag_prompt,
     build_req_context_prompt,
-    build_rework_prompt,
     build_task_coding_prompt,
 )
+from agentforge.stages._external import has_test_governance, plan_target_errors
+from agentforge.stages._stage2_gates import _run_basic_and_diff_gates
+from agentforge.stages._structured import invoke_structured_with_self_heal
 from agentforge.stages.context import (
     StageContext,
     StagePauseSignal,
     invoke_readonly_isolated,
-    invoke_structured_with_self_heal,
 )
 
 
@@ -273,12 +271,12 @@ async def _run_baseline(ctx: StageContext) -> RepoBaselineArtifact:
 
     ctx.upsert_step("S2-Baseline", "stage2", status="RUNNING")
     checks: list[CommandCheckResult] = []
-    # Ensure dependency bootstrap is applied on integration worktree before running baseline commands
+    # Test-bound targets are verified after the declared external changes have been applied.
     ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
     for name, cmd in (
         ("build", ctx.config.project.build),
         ("lint", ctx.config.project.lint),
-        ("test", ctx.config.project.test),
+        ("offline_test", ctx.config.project.offline_test) if has_test_governance(ctx) else ("test", ctx.config.project.test),
     ):
         if cmd:
             res = await ctx.cmd_runner.run_check(name, cmd, cwd=ctx.integration_dir)
@@ -353,7 +351,7 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
 
     require_tasks_acs = bundle.ac_source == "tasks.yaml"
     plan_feedback = ctx.extra_state.pop("plan_reject_feedback", "")
-    adapter, resolved_role = ctx.resolve_role("planner")
+    adapter, resolved_role = ctx.resolve_role("planner", step_key="S2-Plan")
 
     # Generate tasks.yaml if not yet drafted, from an earlier cycle, OR explicitly rejected with feedback
     stale_cycle_plan = False
@@ -424,8 +422,9 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
                 required_acs=bundle.required_acs,
                 require_tasks_acs=require_tasks_acs,
             )
+            gate_res.errors.extend(plan_target_errors(ctx, dag))
             ctx.artifacts.write_yaml("impl", "tasks.yaml", dag)
-            if gate_res.passed:
+            if gate_res.passed and not gate_res.errors:
                 ctx.upsert_step(
                     "S2-Plan",
                     "stage2",
@@ -448,7 +447,8 @@ async def _plan_and_gate(ctx: StageContext, bundle: SpecBundleArtifact, spec_sum
         ctx.escalate("S2-PlanGate", "ESCALATED_CHECK_FAILED", f"tasks.yaml schema error: {exc}")
 
     gate_res = run_plan_gate(dag, required_acs=bundle.required_acs, require_tasks_acs=require_tasks_acs)
-    if not gate_res.passed:
+    gate_res.errors.extend(plan_target_errors(ctx, dag))
+    if not gate_res.passed or gate_res.errors:
         err_msg = "; ".join(gate_res.errors)
         ctx.escalate("S2-PlanGate", "ESCALATED_CHECK_FAILED", f"Plan Gate failed: {err_msg}")
 
@@ -490,7 +490,7 @@ async def _execute_single_task(
 ) -> TaskExecutionSummary:
     """Execute one Stage 2 task in an isolated worktree, self-check, and immediately squash-merge on pass."""
     step_key = f"S2-Task:{task.id}"
-    adapter, resolved_role = ctx.resolve_role("coder")
+    adapter, resolved_role = ctx.resolve_role("coder", step_key=step_key, mode="workspace_write")
     existing = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, step_key)
 
     # Already completed (e.g. from prior wave execution or crash recovery) -> skip!
@@ -638,7 +638,7 @@ async def _execute_single_task(
 
 async def _run_task_self_check(ctx: StageContext, task: TaskItem, wt_dir: Path) -> tuple[bool, str]:
     # Deterministic engineering rule: always use repository/org configured test entry, never AI-suggested overrides.
-    cmd = ctx.config.project.effective_self_check()
+    cmd = ctx.config.project.offline_test if has_test_governance(ctx) else ctx.config.project.effective_self_check()
     if not cmd:
         return True, ""
     res = await ctx.cmd_runner.run_check(f"self_check:{task.id}", cmd, cwd=wt_dir)
@@ -664,6 +664,14 @@ async def _merge_task_into_integration(
     3. SQLite COMPLETED + commit_sha + clear pending_merge_id + remove task worktree
     """
     async with merge_lock:
+        if ctx.config.external_resources.resources:
+            task_head = ctx.git.get_head_sha(wt_dir)
+            integration_head = ctx.git.get_head_sha(ctx.integration_dir)
+            touched = touched_task_declarations(wt_dir, integration_head, task_head)
+            owned = f".agentforge/external-changes/{task.id}.yaml"
+            if touched - {owned}:
+                ctx.upsert_step(step_key, "stage2", status="FAILED")
+                raise _TaskFailure(task.id, f"Task can edit only its own external declaration {owned}")
         merge_id = new_id("mrg")
         ctx.upsert_step(step_key, "stage2", status="MERGING", pending_merge_id=merge_id)
 
@@ -822,194 +830,6 @@ class _TaskFailure(RuntimeError):
         self.reason = reason
 
 
-async def _run_basic_and_diff_gates(ctx: StageContext, dag: TaskDAGArtifact, spec_summary: str) -> None:
-    """FR-S2-06 (BASIC check + Rework) and FR-S2-07 (Diff Gate)."""
-    max_rework = ctx.config.guardrails.max_task_self_heal
-
-    for round_idx in range(max_rework + 1):
-        ctx.check_cancel()
-        failures: list[str] = []
-
-        # 1. Verify all tasks COMPLETED
-        for t in dag.tasks:
-            st = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, f"S2-Task:{t.id}")
-            if not st or st.status != "COMPLETED":
-                failures.append(f"Task {t.id} is not COMPLETED (status={st.status if st else 'missing'})")
-
-        # 2. Placeholder check on added lines
-        diff_u0 = ctx.git.unified_diff(ctx.run.base_commit_sha, "HEAD", ctx.integration_dir, context=0)
-        ph = run_placeholder_check(diff_u0, ctx.run.run_slug)
-        if not ph.passed:
-            failures.extend(ph.errors)
-
-        # 3. Full build / lint / test on integration
-        ctx.git.ensure_worktree_bootstrap(ctx.integration_dir, ctx.config.project.worktree_bootstrap)
-        for name, cmd in (
-            ("build", ctx.config.project.build),
-            ("lint", ctx.config.project.lint),
-            ("test", ctx.config.project.test),
-        ):
-            if cmd:
-                chk = await ctx.cmd_runner.run_check(name, cmd, cwd=ctx.integration_dir)
-                if not chk.passed:
-                    failures.append(f"BASIC {name} failed (exit {chk.exit_code}): {chk.excerpt[:400]}")
-
-        if failures:
-            failure_text = "\n".join(failures)
-            ctx.upsert_step("S2-BasicCheck", "stage2", status="FAILED")
-            # If this was a PENDING_REVERIFY after manual rescue commit and STILL failed, escalate immediately!
-            if ctx.extra_state.pop("is_manual_reverify", False):
-                ctx.escalate(
-                    "S2-BasicCheck",
-                    "ESCALATED_CHECK_FAILED",
-                    f"Re-verification after manual commit failed BASIC check:\n{failure_text[:800]}",
-                )
-            _, tripped = ctx.record_step_error("S2-BasicCheck", "stage2", failure_text, category="basic_check")
-            if tripped or round_idx >= max_rework:
-                ctx.escalate("S2-BasicCheck", "ESCALATED_CHECK_FAILED", f"BASIC check failed:\n{failure_text[:800]}")
-            await _run_rework_round(ctx, round_idx + 1, failure_text, spec_summary)
-            continue
-
-        ctx.upsert_step("S2-BasicCheck", "stage2", status="COMPLETED")
-
-        # 4. Diff Gate (Scope Guard + Diff Secret Scan + Test Regression Guard)
-        changed_all = ctx.git.changed_files(ctx.run.base_commit_sha, "HEAD", ctx.integration_dir)
-        # Check protected_paths across the entire base..HEAD range
-        scope_protected = run_scope_guard(
-            changed_all, ctx.config.project.protected_paths, ctx.run.run_slug, allow_spec_edit=True
-        )
-        # Check spec/* immutability strictly on downstream commits after plan-freeze/spec-freeze + SHA-256 verification
-        plan_step = ctx.store.get_step(ctx.run.run_id, ctx.run.current_cycle, "S2-PlanGate")
-        downstream_base = (plan_step.commit_sha if plan_step and plan_step.commit_sha else ctx.run.base_commit_sha)
-        changed_downstream = ctx.git.changed_files(downstream_base, "HEAD", ctx.integration_dir)
-        scope_spec = run_scope_guard(
-            changed_downstream, [], ctx.run.run_slug, allow_spec_edit=False
-        )
-        spec_tamper_errors: list[str] = []
-        if ctx.artifacts.abs_path("spec", "spec-bundle.yaml").is_file():
-            sb = ctx.artifacts.read_yaml("spec", "spec-bundle.yaml", SpecBundleArtifact)
-            mismatched = ctx.artifacts.verify_digests(sb.files)
-            if mismatched:
-                spec_tamper_errors.append(f"Frozen spec SHA-256 mismatch: {', '.join(mismatched)}")
-
-        secrets = run_diff_secret_scan(diff_u0)
-        regression = run_test_regression_guard(diff_u0, ctx.config.project.test_file_patterns)
-
-        diff_gate_reject = ctx.extra_state.pop("diff_gate_reject_feedback", "")
-        if diff_gate_reject:
-            await _run_rework_round(ctx, round_idx + 1, diff_gate_reject, spec_summary)
-            continue
-
-        current_head = ctx.git.get_head_sha(ctx.integration_dir)
-        approved_diff_head = ctx.extra_state.get("approved_diff_gate_head")
-        regression_errors = (
-            []
-            if (approved_diff_head and approved_diff_head == current_head)
-            else list(regression.errors)
-        )
-        if regression.warnings:
-            ctx.event_log.append(
-                "step.updated",
-                step_key="S2-DiffGate",
-                payload={
-                    "stage": "stage2",
-                    "status": "RUNNING",
-                    "message": "；".join(regression.warnings),
-                },
-            )
-
-        diff_errors = scope_protected.errors + scope_spec.errors + spec_tamper_errors + secrets.errors + regression_errors
-        if diff_errors:
-            err_text = "\n".join(diff_errors)
-            ctx.upsert_step("S2-DiffGate", "stage2", status="FAILED")
-            _, tripped = ctx.record_step_error("S2-DiffGate", "stage2", err_text, category="diff_gate")
-            if tripped or round_idx >= max_rework:
-                only_regression = bool(regression_errors) and not (
-                    scope_protected.errors or scope_spec.errors or spec_tamper_errors or secrets.errors
-                )
-                if only_regression and ctx.run.hitl_mode == "standard":
-                    ctx.pause_hitl(
-                        "S2-DiffGate",
-                        [],
-                        (
-                            "检测到测试防退化告警（自动修复未能消除），请人工确认是否为合理调整：\n"
-                            f"{err_text[:800]}"
-                        ),
-                        extra={
-                            "kind": "confirm_diff_gate",
-                            "diff_gate_errors": regression_errors,
-                            "head_sha": current_head,
-                        },
-                    )
-                ctx.escalate(
-                    "S2-DiffGate",
-                    "ESCALATED_CHECK_FAILED",
-                    f"改动范围与安全检查未通过：\n{err_text[:800]}",
-                )
-            await _run_rework_round(ctx, round_idx + 1, err_text, spec_summary)
-            continue
-
-        ctx.extra_state.pop("approved_diff_gate_head", None)
-        ctx.upsert_step("S2-DiffGate", "stage2", status="COMPLETED")
-        return
-
-
-async def _run_rework_round(ctx: StageContext, round_num: int, failure_text: str, spec_summary: str) -> None:
-    step_key = f"S2-Rework:{round_num}"
-    try:
-        adapter, resolved_role = ctx.resolve_role("coder")
-    except (RoleResolutionError, SkillLoadError, ValueError) as exc:
-        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
-        raise  # unreachable
-    from_sha = ctx.git.get_head_sha(ctx.integration_dir)
-    branch, wt_dir = ctx.git.create_task_worktree(
-        ctx.run.run_slug,
-        f"rework-{round_num}",
-        from_sha=from_sha,
-        bootstrap=ctx.config.project.worktree_bootstrap,
-    )
-    delegation = ctx.build_write_delegation(
-        resolved_role=resolved_role,
-        step_key=step_key,
-        objective="Fix BASIC / Diff Gate failure",
-        assembled=build_rework_prompt(failure_text, spec_summary, role=resolved_role),
-        workspace_path=wt_dir,
-        workspace_commit_sha=from_sha,
-        attempt=round_num,
-        trigger_reason="rework",
-    )
-    try:
-        res = await ctx.runner.invoke(adapter, delegation)
-    except (ReadOnlyCapabilityError, AdapterCapabilityError) as exc:
-        ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
-        ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
-        raise  # unreachable
-    if res.record.exit_reason != ExitReason.SUCCEEDED:
-        ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
-        ctx.escalate(step_key, "ESCALATED_OTHER", f"S2-Rework failed: {res.record.error_summary}")
-
-    ctx.git.commit_all(wt_dir, subject=f"fix(af): rework round {round_num}", allow_empty=True)
-    merge_id = new_id("mrg")
-    ctx.upsert_step(step_key, "stage2", status="MERGING", pending_merge_id=merge_id)
-    sha = ctx.git.squash_merge_to_integration(
-        integration_dir=ctx.integration_dir,
-        task_branch=branch,
-        subject=f"fix(af): Stage 2 rework round {round_num}",
-        trailers={
-            "AgentForge-Run": ctx.run.run_id,
-            "AgentForge-Cycle": str(ctx.run.current_cycle),
-            "AgentForge-Merge-Id": merge_id,
-            "AgentForge-Commit-Kind": "rework-squash",
-            "AgentForge-Stage": "stage2",
-            "AgentForge-Step": step_key,
-            "AgentForge-Invocation": res.record.invocation_id,
-            "AgentForge-Agent": adapter.cli_name,
-        },
-    )
-    ctx.upsert_step(step_key, "stage2", status="COMPLETED", commit_sha=sha, pending_merge_id=None)
-    ctx.git.remove_worktree(wt_dir, branch=branch, symlinks=ctx.config.project.worktree_bootstrap.symlinks)
-
-
 async def run_stage2(ctx: StageContext) -> ChangeBundleArtifact:
     """Execute Stage 2: IngestSpec -> Baseline -> PlanDAG -> PlanGate -> WaveCoding/Merge -> BASIC -> DiffGate -> PublishChange."""
     ctx.run = ctx.store.update_run(ctx.run.run_id, current_stage="stage2")
@@ -1083,7 +903,7 @@ async def run_stage2(ctx: StageContext) -> ChangeBundleArtifact:
         ctx.event_log.append("wave.completed", payload={"wave": wave_num})
 
     # FR-S2-06 & FR-S2-07: BASIC check + Diff Gate
-    await _run_basic_and_diff_gates(ctx, dag, spec_summary)
+    manifest = await _run_basic_and_diff_gates(ctx, dag, spec_summary)
 
     # FR-S2-08: Freeze submitted_commit_sha & publish ChangeBundle
     submitted_sha = ctx.git.get_head_sha(ctx.integration_dir)
@@ -1109,7 +929,10 @@ async def run_stage2(ctx: StageContext) -> ChangeBundleArtifact:
         integration_branch=ctx.run.integration_branch,
         tasks=summaries,
         changed_files=changed_files,
-        files=ctx.artifacts.compute_digests(impl_files),
+        files=ctx.artifacts.compute_digests([*impl_files, *manifest.files]),
+        external_changes=[entry.change for entry in manifest.entries],
+        external_manifest_digest=manifest.digest,
+        external_payload_digests=manifest.payload_digests,
     )
     ctx.artifacts.write_yaml("impl", "change-bundle.yaml", change_bundle)
     ctx.artifacts.write_text("impl", "diff-summary.md", ctx.artifacts.render_diff_summary_md(change_bundle))

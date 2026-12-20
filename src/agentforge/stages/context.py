@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from agentforge.adapters.base import (
     AdapterCapabilityError,
@@ -27,10 +27,9 @@ from agentforge.kernel.error_signature import compute_error_signature, update_er
 from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.store import EventLog, RunRecord, StateStore, StepStateRecord, utc_now_iso
-from agentforge.prompts.assembler import AssembledPrompt, extract_json_block
+from agentforge.prompts.assembler import AssembledPrompt
+from agentforge.prompts.external import external_authoring_guidance
 from agentforge.reviews.versions import ConfigurationSnapshot
-
-T = TypeVar("T", bound=BaseModel)
 
 
 class StagePauseSignal(Exception):
@@ -95,9 +94,9 @@ class StageContext:
         self.ro_seq += 1
         return self.ro_seq
 
-    def resolve_role(self, role: RoleName) -> tuple[AgentAdapter, ResolvedRole]:
+    def resolve_role(self, role: RoleName, *, step_key: str = "", mode: Literal["read_only", "workspace_write"] = "read_only") -> tuple[AgentAdapter, ResolvedRole]:
         assert self.role_resolver is not None
-        resolved = self.role_resolver.resolve(role)
+        resolved = self.role_resolver.resolve_for_step(role, entry_mode=self.run.entry_mode, step_key=step_key, mode=mode)
         adapter = self.adapter_factory(resolved.cli)
         return adapter, resolved
 
@@ -106,8 +105,7 @@ class StageContext:
             guidance = self.review_configuration.values.get(f"prompts.{assembled.prompt_id}")
             if guidance and isinstance(guidance.value, str):
                 assembled = replace(assembled, guidance_block=guidance.value)
-        return assembled.render()
-
+        return assembled.render() + external_authoring_guidance(self.config, assembled.prompt_id)
     def check_session_resume(
         self,
         step_key: str,
@@ -149,6 +147,7 @@ class StageContext:
         trigger_reason: str = "initial",
         include_references: bool = True,
     ) -> TaskDelegation:
+        _, resolved_role = self.resolve_role(resolved_role.role_name, step_key=step_key, mode="workspace_write")
         effective_sid, _ = self.check_session_resume(step_key, resolved_role, session_id_to_resume)
         ro_dirs: list[Path] = [Path(p) for p in self.reference_paths.values()] if include_references else []
         for skill_dir in resolved_role.read_only_skill_dirs:
@@ -174,6 +173,8 @@ class StageContext:
             reasoning_effort=resolved_role.reasoning_effort,
             skills_used=[s.name for s in resolved_role.skills],
             allowed_mcps=list(resolved_role.mcps),
+            agent_env_allowlist=self.config.external_resources.agent_env_allowlist,
+            mcp_governed=bool(self.config.external_resources.resources),
             read_only_dirs=ro_dirs,
             image_paths=imgs,
             session_id_to_resume=effective_sid,
@@ -304,7 +305,8 @@ async def invoke_readonly_isolated(
     """Execute a read-only agent step in a disposable detached worktree with 2-layer verification (TD §5.2)."""
     ctx.check_cancel()
     try:
-        adapter, resolved_role = resolved_pair or ctx.resolve_role(role)
+        step_adapter, resolved_role = ctx.resolve_role(role, step_key=step_key)
+        adapter = resolved_pair[0] if resolved_pair else step_adapter
     except (RoleResolutionError, SkillLoadError, ValueError) as exc:
         ctx.escalate(step_key, "ESCALATED_OTHER", str(exc))
         raise  # unreachable
@@ -344,6 +346,8 @@ async def invoke_readonly_isolated(
         reasoning_effort=resolved_role.reasoning_effort,
         skills_used=[s.name for s in resolved_role.skills],
         allowed_mcps=list(resolved_role.mcps),
+        agent_env_allowlist=ctx.config.external_resources.agent_env_allowlist,
+        mcp_governed=bool(ctx.config.external_resources.resources),
         read_only_dirs=read_only_dirs,
         image_paths=[Path(p) for p in ctx.image_paths if Path(p).is_file()],
         session_id_to_resume=effective_sid,
@@ -415,85 +419,3 @@ async def invoke_readonly_isolated(
         raise StagePauseSignal("CANCELED", "USER_CANCELED", "Run canceled.")
 
     return res
-
-
-async def invoke_structured_with_self_heal(
-    ctx: StageContext,
-    role: RoleName,
-    step_key: str,
-    stage: str,
-    objective: str,
-    assembled: AssembledPrompt,
-    payload_model: type[T],
-    session_id: str | None = None,
-    allow_main_repo_change: bool = False,
-    trigger_reason: str = "initial",
-    resolved_pair: tuple[AgentAdapter, ResolvedRole] | None = None,
-) -> tuple[T, InvocationResult]:
-    """Run a read-only structured output step with schema validation and self-heal (max 2 retries)."""
-    max_retries = ctx.config.guardrails.max_schema_self_heal
-    current_assembled = assembled
-    current_sid = session_id
-
-    for attempt_idx in range(max_retries + 1):
-        current_trigger = trigger_reason if attempt_idx == 0 else "schema_retry"
-        res = await invoke_readonly_isolated(
-            ctx=ctx,
-            role=role,
-            step_key=step_key,
-            stage=stage,
-            objective=objective,
-            assembled=current_assembled,
-            output_model=payload_model,
-            session_id_to_resume=current_sid,
-            allow_main_repo_change=allow_main_repo_change,
-            attempt=attempt_idx + 1,
-            trigger_reason=current_trigger,
-            resolved_pair=resolved_pair,
-        )
-        current_sid = res.record.session_id or current_sid
-        if res.record.exit_reason != ExitReason.SUCCEEDED:
-            err_msg = res.record.error_summary or f"Agent failed ({res.record.exit_reason.value})"
-            _, tripped = ctx.record_step_error(step_key, stage, err_msg, category="agent_exec")
-            if tripped or attempt_idx >= max_retries:
-                ctx.escalate(step_key, "ESCALATED_OTHER", f"Step {step_key} failed: {err_msg}")
-            current_assembled = replace(
-                assembled,
-                task_payload=(
-                    f"上一次调用执行失败：\n{err_msg}\n\n请重新完成本次任务：\n{assembled.task_payload}"
-                ),
-            )
-            continue
-
-        raw_data = res.structured_output
-        if raw_data is None and res.text_output:
-            raw_data = extract_json_block(res.text_output)
-
-        if raw_data is not None:
-            try:
-                parsed = payload_model.model_validate(raw_data)
-                return parsed, res
-            except ValidationError as exc:
-                err_summary = "; ".join(
-                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()[:8]
-                )
-        else:
-            err_summary = "No valid JSON structured output returned."
-
-        _, tripped = ctx.record_step_error(step_key, stage, err_summary, category="schema_validation")
-        if tripped or attempt_idx >= max_retries:
-            ctx.escalate(
-                step_key,
-                "ESCALATED_CHECK_FAILED",
-                f"Schema validation failed after {attempt_idx + 1} attempt(s) in {step_key}: {err_summary}",
-            )
-        current_assembled = replace(
-            assembled,
-            task_payload=(
-                f"你上一次的输出未通过严格 Schema 校验，具体错误如下：\n{err_summary}\n\n"
-                f"请精准修复上述字段问题，并返回符合 Schema 的合法 JSON 对象。\n\n"
-                f"原始任务数据：\n{assembled.task_payload}"
-            ),
-        )
-
-    raise RuntimeError("Unreachable")

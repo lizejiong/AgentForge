@@ -230,9 +230,12 @@ async def test_requirement_runs_use_unified_prd_images_and_check_observed_commit
         assert stored_plan["clarifications"] == [
             {
                 "id": "Q-1",
+                "category": "ambiguity",
+                "conflict_sources": [],
                 "question": "Confirm refund approval",
                 "recommended": "Auto approve under 100",
                 "decision": "",
+                "decision_audit": None,
             }
         ]
         # Unified enterprise PRD markdown is rendered deterministically
@@ -247,6 +250,11 @@ async def test_requirement_runs_use_unified_prd_images_and_check_observed_commit
         assert "30 天超时限制" in revised_draft.json()["prd_markdown"]
 
         git_command(payment, "commit", "--allow-empty", "-m", "advance main independently")
+        assert (await api.post(f"{req}/approve", json=plan)).status_code == 422
+        confirmed = await api.post(
+            f"{req}/clarifications/Q-1/confirm", json={"decision": "Auto approve under 100"},
+        )
+        assert confirmed.status_code == 200, confirmed.text
         assert (await api.post(f"{req}/approve", json=plan)).status_code == 200
         dispatched = await api.post(f"{req}/run?sync=true")
         assert dispatched.status_code == 200, dispatched.text

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,6 +27,7 @@ from agentforge.contracts.spec import (
     validate_prd_markdown,
 )
 from agentforge.contracts.verify import FindingsArtifact
+from agentforge.control._external_actions import ExternalRunActionsMixin
 from agentforge.control.doctor import git_diagnostic, runtime_diagnostic
 from agentforge.control.models import (
     ArtifactContentResponse,
@@ -135,13 +135,6 @@ def diagnose_roles(
             if resolved.mcps and not cap.mcp_scoping:
                 errors.append(f"CLI '{resolved.cli}' 不支持按调用隔离挂载 MCP")
 
-        for mcp in resolved.mcps:
-            if role_name in READONLY_ROLES and mcp.config.access != "read_only":
-                errors.append(f"只读岗位 '{role_name}' 禁止挂载可写 MCP '{mcp.name}'")
-            for env_var in mcp.config.env_passthrough:
-                if env_var not in os.environ:
-                    warnings.append(f"MCP '{mcp.name}' 所需环境变量 {env_var} 当前未设置")
-
         diagnostics.append(
             RoleDiagnosticDTO(
                 role_name=role_name,
@@ -166,7 +159,7 @@ class ArtifactPathError(ValueError):
     """Raised on path traversal or editing frozen/non-draft artifacts."""
 
 
-class WorkflowController:
+class WorkflowController(ExternalRunActionsMixin):
     """Single control plane for both CLI and Web UI using purely logical IDs."""
 
     def __init__(
@@ -197,6 +190,7 @@ class WorkflowController:
             adapter_factory=self.adapter_factory,
             surface=self.surface,
             post_merge_commit_hook=self.post_merge_commit_hook,
+            external_policy_loader=self.load_external_policy,
         )
 
     async def doctor(self, project_id: str | None = None) -> DoctorSnapshot:
@@ -301,7 +295,8 @@ class WorkflowController:
                 "requirement_text": req.requirement_text,
                 "manual_spec_text": req.manual_spec_text,
                 "include_stage3": req.include_stage3,
-                **({"requirement_id": frozen.requirement_id} if frozen else {}),
+                **({"requirement_id": frozen.requirement_id, "requirement_revision": frozen.version} if frozen else {}),
+                **(self.external_run_metadata(frozen) if frozen else {}),
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
                 **({"image_paths": frozen.image_paths} if frozen and frozen.image_paths else {}),
                 **(
@@ -682,6 +677,8 @@ class WorkflowController:
 
         kind = run.pause_context.get("kind", "")
         extra: dict[str, Any] = {}
+        if kind.startswith("external_"):
+            return ControlResult(ok=False, run_id=run_id, status=run.status, message="Use the version-bound external gate action.")
         if kind == "confirm_diff_gate":
             extra["approved_diff_gate_head"] = (
                 run.pause_context.get("head_sha") or run.paused_head_sha or ""

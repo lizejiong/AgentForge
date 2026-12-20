@@ -100,6 +100,9 @@ function emptyProject(): BusinessProject {
   };
 }
 
+import { ExternalResourcesDrawer } from "../components/ExternalResourcesDrawer";
+import { parseDocRefs, type Classification } from "../api/external";
+
 function ProjectManager({
   projects,
   repoReadiness,
@@ -113,6 +116,7 @@ function ProjectManager({
   onCreateRequirement: (projectId: string) => void;
   onClose: () => void;
 }) {
+  const [externalProject, setExternalProject] = useState<BusinessProject | null>(null);
   const [editing, setEditing] = useState<{ isExisting: boolean; draft: BusinessProject } | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -177,6 +181,7 @@ function ProjectManager({
     }
   }
 
+  if (externalProject) return <ExternalResourcesDrawer project={externalProject} close={() => setExternalProject(null)} onSaved={onSaved} />;
   if (!editing) {
     return (
       <Drawer
@@ -232,6 +237,7 @@ function ProjectManager({
                       >
                         编辑
                       </button>
+                      <button type="button" className="secondary compact" onClick={() => setExternalProject(project)}>外部资源</button>
                       <button
                         type="button"
                         className="primary compact"
@@ -454,6 +460,8 @@ function NewRequirementDrawer({
   );
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [externalLinks, setExternalLinks] = useState("");
+  const [classification, setClassification] = useState<Classification>("internal");
   const [hitl, setHitl] = useState<RequirementRequest["hitl_mode"]>("standard");
   const [files, setFiles] = useState<File[]>([]);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -589,7 +597,7 @@ function NewRequirementDrawer({
         return;
       }
 
-      if (entryMode !== "verify" && !files.length && !description.trim()) {
+      if (entryMode !== "verify" && !files.length && !description.trim() && !(entryMode === "standard" && externalLinks.trim())) {
         setError("请填写需求说明、上传文档或直接 Ctrl+V 粘贴截图。");
         setSaving(false);
         return;
@@ -603,6 +611,8 @@ function NewRequirementDrawer({
           entry_mode: entryMode,
           candidates,
           hitl_mode: hitl,
+          external_doc_refs: entryMode === "standard" ? parseDocRefs(externalLinks) : [],
+          data_classification: classification,
         },
         files,
       );
@@ -679,6 +689,21 @@ function NewRequirementDrawer({
           onSubmit={submitRequirement}
           onPaste={handlePaste}
         >
+          {entryMode === "standard" && project?.external_resources && Object.keys(project.external_resources.resources).length > 0 && (
+            <div className="req-input-grid">
+            <label className="field-label">
+              <span>外部参考文档</span>
+              <textarea rows={2} value={externalLinks} onChange={(event) => setExternalLinks(event.target.value)} />
+              <span className="field-hint">每行一个链接或 ID。多个资源时，用空格分隔资源标识与链接。</span>
+            </label>
+            <label className="field-label">
+              <span>需求密级</span>
+              <select value={classification} onChange={(event) => setClassification(event.target.value as Classification)}>
+                <option value="public">公开</option><option value="internal">内部</option><option value="restricted">受限</option>
+              </select>
+            </label>
+            </div>
+          )}
           <div className="field-label">
             <span>启动方式</span>
             <div className="mode-grid" role="group" aria-label="启动方式">
