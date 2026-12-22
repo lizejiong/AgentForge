@@ -14,6 +14,7 @@ from pathlib import Path
 
 from junitparser import Error, Failure, JUnitXml, Skipped
 
+from agentforge.config.loader import without_provider_credentials
 from agentforge.config.schema import TestReportConfig
 from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import CommandCheckResult
@@ -49,7 +50,7 @@ async def run_command(
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
+        env=without_provider_credentials(env),
         close_fds=True,
     )
 

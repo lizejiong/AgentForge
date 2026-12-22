@@ -101,6 +101,13 @@ class RequirementE2eExecMixin:
             if not required_case_ids:
                 raise ValueError("正式 E2E 验收必须配置非空必跑用例集合（required_case_ids）。")
 
+        if purpose == "acceptance":
+            record = await self._prepare_external_e2e(record)
+            snapshot, _ = self._resolve_e2e_snapshot(record, status_snap.repositories)
+        governed = purpose == "acceptance" and snapshot is not None and bool(snapshot.external_env_targets)
+        if governed and await self._observe_external_test(record, "R-E2EBefore"):
+            raise ValueError("Test environment no longer matches the approved external evidence")
+
         repositories = self._frozen_repositories(record)
         if target_repo_id not in repositories:
             raise KeyError(f"Target E2E repository not found: {target_repo_id}")
@@ -220,7 +227,12 @@ class RequirementE2eExecMixin:
             try:
                 await asyncio.to_thread(_create_e2e_worktree, repo_path, worktree_path, commit_sha)
                 worktree_created = True
-                summary = await self.e2e_runner.execute(config)
+                async def check_environment():
+                    return await self._observe_external_test(record, "R-E2EAfter")
+
+                summary = await self.e2e_runner.execute(config, check_environment=check_environment) if governed else await self.e2e_runner.execute(config)
+                if governed and not summary.external_drift:
+                    self.store.update(requirement_id, lambda row: setattr(row, "external_drift", []))
                 event_log.append(
                     "requirement.e2e_run_completed",
                     step_key=f"R-E2ERun:{e2e_run_id}",

@@ -299,6 +299,8 @@ class RequirementAcceptanceMixin:
             raise ValueError(
                 f"No automated command was approved for {ac_id}. Submit evidence from the integration environment."
             )
+        if await self._observe_external_test(snapshot.requirement, "R-IntegrationBefore"):
+            raise ValueError("Test environment does not match approved external evidence")
         repositories = self._frozen_repositories(snapshot.requirement)
         timeout = load_config(repositories[ac.repo_ids[0]].path).guardrails.command_timeout_sec
         with tempfile.TemporaryDirectory(prefix="af-integration-") as temp:
@@ -311,6 +313,8 @@ class RequirementAcceptanceMixin:
             result = await CommandRunner(timeout_sec=timeout).run_check(
                 ac_id, ac.command, workspace
             )
+        if await self._observe_external_test(snapshot.requirement, "R-IntegrationAfter"):
+            raise ValueError("Test environment changed during the integration check")
         details = redact_text(f"{result.command}\n{result.excerpt}").strip()
         self._save_evidence(
             requirement_id,

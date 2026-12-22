@@ -30,6 +30,9 @@ export const E2eAcceptanceSnapshotSchema = z.object({
   versions: z.record(z.string(), z.string().min(1)),
   plan_hash: z.string().min(1),
   revision: z.number().int().min(1),
+  external_env_targets: z.record(z.string(), z.string().min(1)).optional(),
+  external_env_versions: z.record(z.string(), z.string().min(1)).optional(),
+  external_receipt_digests: z.record(z.string(), z.string().min(1)).optional(),
 }).strict();
 export type E2eAcceptanceSnapshot = z.infer<typeof E2eAcceptanceSnapshotSchema>;
 

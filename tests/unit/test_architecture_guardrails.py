@@ -29,12 +29,18 @@ LEGACY_SIZE_BUDGETS: dict[str, int] = {
 
 WEB_AND_CLI_FRAMEWORKS = frozenset({"fastapi", "starlette", "uvicorn", "typer", "rich", "click"})
 
+EXTERNAL_RUNTIME_CALLERS = frozenset(
+    {"adapters", "stages", "engine", "control", "requirements", "reviews", "server", "cli"}
+)
+
 FORBIDDEN_TOP_LEVEL_IMPORTS: dict[str, frozenset[str]] = {
     "contracts": WEB_AND_CLI_FRAMEWORKS,
     "config": WEB_AND_CLI_FRAMEWORKS,
     "kernel": WEB_AND_CLI_FRAMEWORKS,
     "prompts": WEB_AND_CLI_FRAMEWORKS,
     "adapters": WEB_AND_CLI_FRAMEWORKS,
+    "mcp_runtime": WEB_AND_CLI_FRAMEWORKS,
+    "external_gate": WEB_AND_CLI_FRAMEWORKS,
     "stages": WEB_AND_CLI_FRAMEWORKS,
     "engine": WEB_AND_CLI_FRAMEWORKS,
     "control": WEB_AND_CLI_FRAMEWORKS,
@@ -49,6 +55,8 @@ FORBIDDEN_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "kernel",
             "prompts",
             "adapters",
+            "mcp_runtime",
+            "external_gate",
             "stages",
             "engine",
             "control",
@@ -64,6 +72,8 @@ FORBIDDEN_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "kernel",
             "prompts",
             "adapters",
+            "mcp_runtime",
+            "external_gate",
             "stages",
             "engine",
             "control",
@@ -73,15 +83,13 @@ FORBIDDEN_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "cli",
         }
     ),
-    "kernel": frozenset(
-        {"adapters", "stages", "engine", "control", "requirements", "reviews", "server", "cli"}
-    ),
-    "prompts": frozenset(
-        {"adapters", "stages", "engine", "control", "requirements", "reviews", "server", "cli"}
-    ),
+    "kernel": EXTERNAL_RUNTIME_CALLERS | {"mcp_runtime", "external_gate"},
+    "prompts": EXTERNAL_RUNTIME_CALLERS | {"mcp_runtime", "external_gate"},
     "adapters": frozenset(
-        {"stages", "engine", "control", "requirements", "reviews", "server", "cli"}
+        {"stages", "engine", "control", "requirements", "reviews", "external_gate", "server", "cli"}
     ),
+    "mcp_runtime": EXTERNAL_RUNTIME_CALLERS | {"external_gate"},
+    "external_gate": EXTERNAL_RUNTIME_CALLERS,
     "stages": frozenset({"server", "cli"}),
     "engine": frozenset({"server", "cli"}),
     "control": frozenset({"server", "cli"}),
@@ -160,6 +168,9 @@ def test_architecture_guardrail_catches_relative_and_root_imports() -> None:
     assert _check_source_layer_violations("from agentforge import server\n", rel)
     assert not _check_source_layer_violations("from .models import DeliveryPlan\n", rel)
     assert not _check_source_layer_violations("from ..kernel.store import EventLog\n", rel)
+    assert _check_source_layer_violations("from ..requirements import controller\n", Path("mcp_runtime/client.py"))
+    assert _check_source_layer_violations("from ..external_gate import gate\n", Path("kernel/run.py"))
+    assert not _check_source_layer_violations("from ..mcp_runtime import client\n", Path("external_gate/gate.py"))
 
 
 def test_production_python_modules_respect_size_guardrails() -> None:

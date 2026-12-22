@@ -9,17 +9,20 @@ from typing import Any, Callable
 
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
+from agentforge.config.external import ProjectExternalGovernanceConfig
 from agentforge.config.loader import build_role_resolver, load_config
 from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
+from agentforge.kernel.external_store import ExternalStore
 from agentforge.kernel.git_manager import GitManager
 from agentforge.kernel.lock import RunLock
 from agentforge.kernel.reconciler import Reconciler
 from agentforge.kernel.store import EventLog, RunRecord, StateStore
 from agentforge.reviews.report import source_revision
 from agentforge.reviews.versions import ConfigurationSnapshot, ReviewDatabase
+from agentforge.stages._external import make_gate
 from agentforge.stages.context import CrossStageRollbackSignal, StageContext, StagePauseSignal
 from agentforge.stages.stage2 import run_stage2
 from agentforge.stages.stage3 import run_stage3
@@ -42,6 +45,7 @@ class WorkflowEngine:
         adapter_factory: Callable[[str], AgentAdapter] = get_adapter,
         surface: str = "cli",
         post_merge_commit_hook: Callable[[str, str], None] | None = None,
+        external_policy_loader: Callable[[Path, str], ProjectExternalGovernanceConfig] | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.store = store
@@ -51,6 +55,7 @@ class WorkflowEngine:
         self.adapter_factory = adapter_factory
         self.surface = surface
         self.post_merge_commit_hook = post_merge_commit_hook
+        self.external_policy_loader = external_policy_loader
 
     @property
     def state_root(self) -> Path:
@@ -140,13 +145,21 @@ class WorkflowEngine:
                     event_log.append("run.cancel_pending_cleanup", payload={"remaining": [p.model_dump() for p in still_active]})
                     return run
 
-            # 2. Handle pending cancel request before doing any work
             run = self.store.get_run(run_id) or run
-            if run.cancel_requested_at is not None and run.status not in ("CANCELED", "COMPLETED"):
-                return await self._finalize_cancel(run, lock, event_log)
-
-            # 3. Run pause-reason-routed Reconciler (when resuming or non-INIT)
+            meta = self.load_run_meta(run.run_slug)
+            role_resolver = self._role_resolver(meta)
             extra = dict(extra_state or {})
+            credentials = extra.get("external_credentials", {})
+            active_external = ExternalStore(self.store.db_path).executions(run_id)
+            if any(row["pending_apply_id"] or row["status"] == "ROLLING_BACK" for row in active_external):
+                gate = make_gate(self.store, role_resolver.config, event_log, meta.get("external_hub_root"))
+                blocked = await gate.reconciler.reconcile_pending(run_id, credentials)
+                if blocked:
+                    return self._pause_external(run, event_log, "external_reconcile_auth", blocked)
+            if run.cancel_requested_at is not None and run.status not in ("CANCELED", "COMPLETED"):
+                return await self._finalize_cancel(run, lock, event_log, credentials=credentials)
+
+            # 3. Run pause-reason-routed Git Reconciler (when resuming or non-INIT)
             if run.status != "INIT" and not proceed_from_hitl:
                 reconciler = Reconciler(self.store, self.git, event_log=event_log)
                 rec_report = reconciler.reconcile(run)
@@ -191,13 +204,6 @@ class WorkflowEngine:
             else:
                 self.git.ensure_worktree_bootstrap(integ_dir, self.config.project.worktree_bootstrap)
 
-            meta = self.load_run_meta(run.run_slug)
-            project_agent_override = meta.get("project_agent_override")
-            role_resolver = build_role_resolver(
-                self.repo_root,
-                project_agent_override=project_agent_override if isinstance(project_agent_override, dict) else None,
-                config_override=self._explicit_config,
-            )
             frozen_configuration = self._freeze_review_configuration(run, role_resolver)
             role_resolver = frozen_configuration.apply(role_resolver)
             effective_config = role_resolver.config
@@ -240,7 +246,13 @@ class WorkflowEngine:
                 reference_paths=meta.get("reference_paths", {}),
                 image_paths=[str(p) for p in meta.get("image_paths", [])],
                 post_merge_commit_hook=self.post_merge_commit_hook,
-                extra_state=extra,
+                extra_state={
+                    **{key: meta[key] for key in (
+                        "external_hub_root", "external_req_ids", "external_ac_ids",
+                        "requirement_id", "requirement_revision", "include_stage3",
+                    ) if key in meta},
+                    **extra,
+                },
             )
 
             # 5. Drive stage loop with cross-stage rollback support
@@ -248,6 +260,27 @@ class WorkflowEngine:
 
         finally:
             lock.release(keep_record_if_residual=True)
+
+    def _role_resolver(self, meta: dict[str, Any]) -> RoleResolver:
+        external = meta.get("external_resources")
+        governance = ProjectExternalGovernanceConfig.model_validate(external) if external is not None else None
+        if meta.get("external_hub_root") and meta.get("requirement_id") and governance and governance.resources:
+            if self.external_policy_loader is None:
+                raise ValueError("The requirement's current external policy is unavailable")
+            governance = self.external_policy_loader(Path(meta["external_hub_root"]), meta["requirement_id"])
+            if not governance.resources:
+                raise ValueError("The project revoked its external resource bindings")
+        return build_role_resolver(
+            self.repo_root,
+            project_agent_override=meta.get("project_agent_override"),
+            config_override=self._explicit_config,
+            external_resources=governance,
+        )
+
+    def _pause_external(self, run: RunRecord, events: EventLog, kind: str, blocked: list[str]) -> RunRecord:
+        context = {"kind": kind, "message": "External changes require recovery", "resources": blocked}
+        events.append("external.recovery_paused", payload=context)
+        return self.store.update_run(run.run_id, status="PAUSED_HITL", pause_reason="HITL_APPROVAL", pause_context=context)
 
     async def _drive_stages(
         self,
@@ -291,6 +324,12 @@ class WorkflowEngine:
                     )
                     return ctx.run
 
+                if ctx.config.external_resources.resources:
+                    gate = make_gate(self.store, ctx.config, event_log, meta.get("external_hub_root"))
+                    blocked = await gate.reconciler.compensate(ctx.run.run_id, ctx.extra_state.get("external_credentials", {}))
+                    if blocked:
+                        return self._pause_external(ctx.run, event_log, "external_rollback_blocked", blocked)
+
                 new_cycle = ctx.run.current_cycle + 1
                 ctx.run = self.store.update_run(
                     ctx.run.run_id,
@@ -316,7 +355,9 @@ class WorkflowEngine:
                     idx = 0
             except StagePauseSignal as pause:
                 if pause.status in ("CANCELING", "CANCELED"):
-                    return await self._finalize_cancel(ctx.refresh_run(), lock, event_log)
+                    return await self._finalize_cancel(
+                        ctx.refresh_run(), lock, event_log, credentials=ctx.extra_state.get("external_credentials", {}),
+                    )
                 return self.store.get_run(ctx.run.run_id) or ctx.run
 
         # All stages finished!
@@ -335,6 +376,8 @@ class WorkflowEngine:
         run: RunRecord,
         lock: RunLock,
         event_log: EventLog,
+        *,
+        credentials: dict[str, dict[str, str]] | None = None,
     ) -> RunRecord:
         self.store.update_run(run.run_id, status="CANCELING")
         all_clean, remaining = await lock.cleanup_residual_pgids()
@@ -351,6 +394,20 @@ class WorkflowEngine:
             )
             event_log.append("run.cancel_pending_cleanup", payload={"message": msg, "remaining": [p.model_dump() for p in remaining]})
             return updated
+
+        if ExternalStore(self.store.db_path).executions(run.run_id):
+            meta = self.load_run_meta(run.run_slug)
+            cfg = self._role_resolver(meta).config
+            gate = make_gate(self.store, cfg, event_log, meta.get("external_hub_root"))
+            blocked = await gate.reconciler.compensate(run.run_id, credentials or {})
+            if blocked:
+                return self._pause_external(run, event_log, "external_rollback_blocked", blocked)
+            if not meta.get("requirement_id"):
+                for resource in cfg.external_resources.resources.values():
+                    try:
+                        await gate.leases.release(gate.client, resource, run.run_id)
+                    except RuntimeError:
+                        event_log.append("external.lease_release_pending", payload={"resource_id": resource.resource_id})
 
         # Clean up temporary task/ro worktrees (preserve integration branch/worktree for inspection unless clean)
         wt_base = self.git.worktrees_base(run.run_slug)

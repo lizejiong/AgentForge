@@ -26,6 +26,10 @@ import {
   Tone,
 } from "../run/model";
 import { RunActivity } from "../run/RunActivity";
+import { externalApi } from "../api/external";
+import { ExternalReferencesCard } from "../requirements/ExternalReferencesCard";
+import { PublicationStatusBar } from "../requirements/PublicationStatusBar";
+import { ProdTicketsPanel } from "../requirements/ProdTicketsPanel";
 import { EmbeddedRunStageView } from "../run/RunStageView";
 import { StageNav, type StageNavItem } from "../run/StageNav";
 
@@ -666,6 +670,7 @@ export function RequirementWorkspace({
           )}
         </div>
       </header>
+      <PublicationStatusBar id={id} revision={snapshot.status} />
 
       {(error || requirement.dispatch_error) && (
         <p className="notice danger" role="alert">
@@ -692,6 +697,8 @@ export function RequirementWorkspace({
           </div>
           <div className={`run-columns ${railOpen ? "" : "rail-hidden"}`.trim()}>
             {entryMode === "standard" ? (
+              <div className="form-stack">
+              <ExternalReferencesCard key={id} record={requirement} onSaved={setSnapshot} />
               <PlanSpecSection
                 key={requirement.requirement_id}
                 record={requirement}
@@ -737,6 +744,14 @@ export function RequirementWorkspace({
                     true,
                   )
                 }
+                onConfirmClarification={(cid, decision) => void act(
+                  "正在确认决策…",
+                  async () => {
+                    if (dirty && plan) await requirementsApi.savePlan(id, plan);
+                    return externalApi.confirm(id, cid, decision);
+                  },
+                  true,
+                )}
                 onSaveDraft={() => {
                   if (!plan) return;
                   void act("正在保存…", () => requirementsApi.savePlan(id, plan), true);
@@ -758,6 +773,7 @@ export function RequirementWorkspace({
                   );
                 }}
               />
+              </div>
             ) : (
               <section className="panel form-stack" aria-label="启动输入概览">
                 <div className="section-heading">
@@ -900,6 +916,18 @@ export function RequirementWorkspace({
 
       {stage === "stage3" && (
         approved ? (
+          <>
+          {Boolean(requirement.external_drift?.length) && (
+            <section className="panel form-stack">
+              <h3>测试环境证据已过期</h3>
+              {requirement.external_drift?.map((item) => (
+                <p className="notice warning" key={item.resource_id}>
+                  {item.resource_id} · 预期 {item.expected_version ?? "—"} · 实测 {item.observed_version ?? "待确认"}
+                </p>
+              ))}
+            </section>
+          )}
+          <ProdTicketsPanel id={id} status={snapshot.status} />
           <AcceptanceStageView
             snapshot={snapshot}
             plan={plan}
@@ -911,6 +939,7 @@ export function RequirementWorkspace({
               renderSelectedRepoBody("stage3", initialArtifact)
             }
           />
+          </>
         ) : (
           renderSelectedRepoBody("stage3")
         )

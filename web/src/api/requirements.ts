@@ -7,6 +7,8 @@ import {
   type StreamStatus,
 } from "./client";
 
+import type { Classification, DocRef, ExternalGovernance, ExternalReference, ExternalRun } from "./external";
+
 export interface Repository {
   repo_id: string;
   path: string;
@@ -56,6 +58,7 @@ export interface BusinessProject {
   integration_presets?: IntegrationPreset[];
   agent?: AgentOverrideConfig | null;
   e2e_config?: ProjectE2eConfig | null;
+  external_resources?: ExternalGovernance;
 }
 
 export interface BusinessProjectRolesResponse {
@@ -102,6 +105,8 @@ export interface RequirementRequest {
   hitl_mode: "standard" | "auto";
   candidates: CandidateRequest[];
   integration_preset_ids?: string[];
+  external_doc_refs?: DocRef[];
+  data_classification?: Classification;
 }
 
 export type RequirementLifecycleStatus =
@@ -157,6 +162,9 @@ export interface Clarification {
   question: string;
   recommended: string;
   decision: string;
+  category?: "ambiguity" | "source_conflict";
+  conflict_sources?: string[];
+  decision_audit?: { actor: string; confirmed_at: string; revision: number; evidence_refs: string[] } | null;
 }
 
 export interface DeliveryPlan {
@@ -169,6 +177,7 @@ export interface DeliveryPlan {
   dependencies: { producer: string; consumer: string }[];
   clarifications: Clarification[];
   e2e_test_plan?: E2eTestPlan | null;
+  external_references?: ExternalReference[];
 }
 
 export interface RepositoryDelivery {
@@ -201,6 +210,8 @@ export interface RequirementRecord {
   run_ids: Record<string, string>;
   deliveries?: Record<string, RepositoryDelivery>;
   dispatch_error: string | null;
+  external_doc_refs?: DocRef[];
+  external_drift?: ExternalRun["observations"];
 }
 
 export interface RepositoryProgress {
@@ -369,6 +380,9 @@ export interface RequirementAcceptanceOverview {
 }
 
 export interface E2eAcceptanceSnapshot {
+  external_env_targets?: Record<string, string>;
+  external_env_versions?: Record<string, string>;
+  external_receipt_digests?: Record<string, string>;
   versions: Record<string, string>;
   plan_hash: string;
   revision: number;

@@ -32,7 +32,7 @@ class Redactor:
     """Redacts known secrets and sensitive tokens with [REDACTED]."""
 
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
-        self._extra_secrets = [s for s in (extra_secrets or []) if len(s) >= 8]
+        self._extra_secrets = sorted({s for s in (extra_secrets or []) if s}, key=len, reverse=True)
 
     def redact_text(self, text: str) -> str:
         if not text:

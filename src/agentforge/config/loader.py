@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from agentforge.config.detector import detect_project_config
+from agentforge.config.external import ProjectExternalGovernanceConfig
 from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentConfig, AgentForgeConfig
 
@@ -113,6 +114,16 @@ def load_global_agent_config() -> AgentConfig:
     return AgentConfig.model_validate(base)
 
 
+def without_provider_credentials(values: dict[str, str]) -> dict[str, str]:
+    if resolve_org_config_path() is None:
+        return values
+    excluded = {
+        name.upper() for provider in load_global_agent_config().mcps.values()
+        for binding in provider.credentials.values() for name in binding.env_vars
+    }
+    return {key: value for key, value in values.items() if key.upper() not in excluded}
+
+
 def save_global_agent_config(agent_config: AgentConfig) -> Path:
     """Persist global agent role configuration to org-config.yaml while preserving other top-level keys."""
     path = resolve_org_config_path() or default_global_config_path()
@@ -130,11 +141,32 @@ def save_global_agent_config(agent_config: AgentConfig) -> Path:
     return path
 
 
+class ConfigPrivilegeEscalationError(ValueError):
+    """A non-organization layer attempted to expand external resource privileges."""
+
+
+def _enforce_org_mcp_ceiling(layer: dict[str, Any], name: str) -> None:
+    agent = layer.get("agent")
+    if "external_resources" in layer or (isinstance(agent, dict) and agent.get("mcps", {}) != {}):
+        raise ConfigPrivilegeEscalationError(f"{name} cannot register MCP providers or external targets")
+
+
+def _restrict_role_resources(base: dict[str, Any], overlay: dict[str, Any]) -> None:
+    for role, cfg in (overlay.get("roles") or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        inherited = ((base.get("roles") or {}).get(role) or {}).get("resource_overrides") or {}
+        for key, names in (cfg.get("resource_overrides") or {}).items():
+            if key in inherited and not set(names) <= set(inherited[key]):
+                raise ConfigPrivilegeEscalationError(f"Role {role} cannot expand operations for {key}")
+
+
 def load_config_with_layers(
     repo_root: Path | None = None,
     *,
     project_agent_override: dict[str, Any] | None = None,
     organization_only: bool = False,
+    external_resources: ProjectExternalGovernanceConfig | None = None,
 ) -> tuple[AgentForgeConfig, dict[str, dict[str, Any]], Path | None]:
     """Load 4-layer config and return (config, per-layer agent dicts, org_config_path).
 
@@ -175,6 +207,7 @@ def load_config_with_layers(
         if effective_profile and isinstance(profiles, dict):
             profile_cfg = profiles.get(effective_profile)
             if isinstance(profile_cfg, dict):
+                _enforce_org_mcp_ceiling(profile_cfg, "Organization profile")
                 if isinstance(profile_cfg.get("agent"), dict):
                     _validate_agent_cli_switches(merged.get("agent") or {}, profile_cfg["agent"])
                     global_agent_acc = _deep_merge(global_agent_acc, profile_cfg["agent"])
@@ -185,13 +218,27 @@ def load_config_with_layers(
     if organization_only:
         return AgentForgeConfig.model_validate(merged), layer_agent_dicts, org_path
 
+    if external_resources is not None:
+        merged["external_resources"] = external_resources.model_dump(mode="python")
+
     if project_agent_override:
+        _enforce_org_mcp_ceiling({"agent": project_agent_override}, "Project")
+        _restrict_role_resources(merged.get("agent") or {}, project_agent_override)
         _validate_agent_cli_switches(merged.get("agent") or {}, project_agent_override)
         merged = _deep_merge(merged, {"agent": project_agent_override})
         layer_agent_dicts["project"] = dict(project_agent_override)
 
     if repo_raw:
+        _enforce_org_mcp_ceiling(repo_raw, "Repository")
         if isinstance(repo_raw.get("agent"), dict):
+            base_roles = (merged.get("agent") or {}).get("roles") or {}
+            for role_name, settings in (repo_raw["agent"].get("roles") or {}).items():
+                if role_name in {"coder", "fixer", "testgen"} and isinstance(settings, dict):
+                    inherited = (base_roles.get(role_name) or {}).get("resource_overrides") or {}
+                    for target, tools in (settings.get("resource_overrides") or {}).items():
+                        if "af_inspect" in tools and "af_inspect" not in inherited.get(target, []):
+                            raise ConfigPrivilegeEscalationError("Repository cannot grant a writing role new read operations")
+            _restrict_role_resources(merged.get("agent") or {}, repo_raw["agent"])
             _validate_agent_cli_switches(merged.get("agent") or {}, repo_raw["agent"])
             layer_agent_dicts["repo"] = dict(repo_raw["agent"])
         merged = _deep_merge(merged, repo_raw)
@@ -222,10 +269,11 @@ def build_role_resolver(
     *,
     project_agent_override: dict[str, Any] | None = None,
     config_override: AgentForgeConfig | None = None,
+    external_resources: ProjectExternalGovernanceConfig | None = None,
 ) -> RoleResolver:
     """Build a RoleResolver with accurate 4-layer provenance tracking."""
     cfg, layers, org_path = load_config_with_layers(
-        repo_root, project_agent_override=project_agent_override
+        repo_root, project_agent_override=project_agent_override, external_resources=external_resources
     )
     if config_override is not None:
         cfg = config_override
@@ -300,7 +348,7 @@ def save_config(repo_root: Path, config: AgentForgeConfig) -> Path:
     cfg_path = repo_root / CONFIG_REL_PATH
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     content = yaml.safe_dump(
-        config.model_dump(mode="json", exclude_none=False),
+        config.model_dump(mode="json", exclude={"external_resources": True, "agent": {"mcps"}}),
         sort_keys=False,
         allow_unicode=True,
     )

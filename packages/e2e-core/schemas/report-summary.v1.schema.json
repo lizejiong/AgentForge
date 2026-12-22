@@ -110,7 +110,10 @@
         "revision": {
           "type": "integer",
           "minimum": 1
-        }
+        },
+        "external_env_targets": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+        "external_env_versions": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+        "external_receipt_digests": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } }
       }
     },
     "execution_status": {

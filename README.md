@@ -270,6 +270,53 @@ project:
 
 ---
 
+## 外部资源治理与产物发布
+
+组织在 `org-config.yaml` 的 `agent.mcps` 注册 MCP Provider。每个工具显式声明 `read`、`stateless` 或 `mutation`，凭证填环境变量名。业务项目从「外部资源」面板绑定目标和发布策略，也可在 `af requirement project` 的清单中填 `external_resources`。单仓可通过 `project.external_resource_ids` 缩小绑定范围。旧版 `access` 字段会触发配置错误。
+
+```yaml
+# org-config.yaml
+agent:
+  mcps:
+    team-wiki:
+      transport: http
+      url: https://wiki.example.org/mcp
+      categories: [wiki]
+      operations:
+        af_kb_search: {kind: read}
+        af_kb_fetch: {kind: read}
+        af_inspect: {kind: read}
+        af_publish: {kind: mutation}
+      credentials:
+        read:
+          env_vars: [WIKI_READ_TOKEN]
+          http_headers:
+            Authorization: "Bearer ${WIKI_READ_TOKEN}"
+        publish:
+          env_vars: [WIKI_PUBLISH_TOKEN]
+          http_headers:
+            Authorization: "Bearer ${WIKI_PUBLISH_TOKEN}"
+```
+
+规格分析可贴 Wiki 链接或文档 ID。人工确认需要写入澄清记录，CLI 可用 `af requirement confirm-clarification <req-id> <clarification-id> -m "<结论>"`。
+
+编码 Task 把变更写入 `.agentforge/external-changes/<task-id>.yaml`，并在计划的 `external_change_targets` 中声明 `资源标识:对象标识`。载荷使用 `payload_or_path: {value: ...}` 或 `payload_or_path: {path: migrations/...}`。测试环境先跑 Build、Lint 和已配置的 `project.offline_test`，审批生效后执行 `project.test`。同一需求中的跨仓写入按物理目标和对象登记唯一责任 Run。启用正式 E2E 时，新版 Runner 会将外部环境版本随验收快照回传。
+
+```text
+af doctor --mcp-matrix
+af external diff <run-id> --repo <仓库路径>
+af external approve <run-id> --repo <仓库路径> --digest <审批摘要>
+af external reject <run-id> --repo <仓库路径> --digest <审批摘要> -m "<返工意见>"
+af requirement prod-plan <req-id>
+af requirement prod-submit <req-id> <plan-id> --digest <审批摘要>
+af requirement publish-status <req-id>
+af requirement publish-retry <req-id>
+```
+
+生产提单需要当前验收证据与必需仓的远端非草稿 PR 回执，默认在 PR 合并后放行。带临时凭证的命令用 `--credential <资源标识>:<环境变量名>` 触发隐藏输入。Wiki 与 Git-Docs 可在冻结时发布批准过的摘要，正式交付后的 RAG 更新使用目的地 ACL 与谱系版本保护。同一谱系始终定位到同一发布资产。
+
+Agent 工具由本地受信 stdio 代理提供，上游凭证留在内核侧。启用外部治理时，Codex 和 agy 使用独立临时配置目录，并通过 CLI 自身允许的认证环境变量启动新会话。生产、Wiki 与 RAG 的实际权限边界由 Team Provider 实现并接受 AgentForge 二次校验。协议、字段和设计见 [PRD-AF-004](./docs/PRD-external-resources.md) 与 [TD-AF-004](./docs/TD-external-resources.md)。
+
 ## 开发与测试
 
 ```bash

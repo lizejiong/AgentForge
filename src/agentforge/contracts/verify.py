@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from agentforge.contracts.base import ArtifactHeader, FileDigest, validate_id_prefix
+from agentforge.contracts.external import ExternalDriftEvidence
 
 
 class RootCause(str, Enum):
@@ -129,6 +130,7 @@ class TestReportArtifact(BaseModel):
 
 
 class TriageResult(BaseModel):
+    external_drift: list[ExternalDriftEvidence] = Field(default_factory=list)
     """Short structured payload emitted by S3-Triage."""
 
     root_cause: RootCause

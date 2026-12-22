@@ -40,6 +40,20 @@ test('golden report summaries validate cleanly against E2eSummaryReportV1Schema'
   }
 });
 
+test('governed acceptance snapshots preserve target versions and receipt digests', () => {
+  const manifest = loadAcceptanceManifest(path.join(goldenDir, 'acceptance-manifest.v1.json'));
+  const expected = {
+    ...manifest.snapshot,
+    external_env_targets: { orders: 'config://test/orders' },
+    external_env_versions: { orders: 'v12' },
+    external_receipt_digests: { orders: 'sha256:approved-receipt' },
+  };
+  const parsed = AcceptanceManifestV1Schema.parse({ ...manifest, snapshot: expected });
+  assert.deepEqual(parsed.snapshot, expected);
+  const report = JSON.parse(fs.readFileSync(path.join(goldenDir, 'summary-passed.v1.json'), 'utf-8'));
+  assert.deepEqual(E2eSummaryReportV1Schema.parse({ ...report, snapshot: expected }).snapshot, expected);
+});
+
 test('schema rejects mismatched counts.total, invalid slug, duplicate case_id, and missing tz', () => {
   const base = JSON.parse(fs.readFileSync(path.join(goldenDir, 'summary-passed.v1.json'), 'utf-8'));
 

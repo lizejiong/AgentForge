@@ -70,6 +70,7 @@ def verify_plan_structure(record: RequirementRecord, plan: DeliveryPlan) -> None
         if not any(ac.required for ac in repository_acceptance(plan, repo_id)):
             raise ValueError(f"Repository {repo_id} needs a required local acceptance criterion.")
 
+    _unique([item.id for item in plan.clarifications if item.id], "clarification ID")
     _unique([contract.id for contract in plan.contracts], "contract ID")
     if any(not set(contract.repo_ids) <= roles.keys() for contract in plan.contracts):
         raise ValueError("A shared contract references a repository outside the plan.")
@@ -90,7 +91,11 @@ def verify_plan_structure(record: RequirementRecord, plan: DeliveryPlan) -> None
 def verify_plan(record: RequirementRecord, plan: DeliveryPlan) -> None:
     verify_plan_structure(record, plan)
     for clarification in plan.clarifications:
-        if not clarification.decision.strip():
+        if (
+            not clarification.decision.strip()
+            or clarification.decision_audit is None
+            or clarification.decision_audit.revision != record.version
+        ):
             raise ValueError(
                 f"Resolve the clarification before approving: {clarification.question}"
             )

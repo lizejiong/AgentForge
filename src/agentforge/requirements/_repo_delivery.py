@@ -30,6 +30,8 @@ class RequirementRepoDeliveryMixin:
 
         def _bump_e2e_revision(row: RequirementRecord) -> None:
             row.e2e_snapshot_revision += 1
+            row.external_test_baseline = {}
+            row.external_drift = []
 
         self.store.update(requirement_id, _bump_e2e_revision)
         return self.status(requirement_id)

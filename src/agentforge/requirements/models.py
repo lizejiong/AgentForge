@@ -3,10 +3,18 @@
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
 
 from agentforge.config.argv import Argv
+from agentforge.config.external import DataClassification, ProjectExternalGovernanceConfig
 from agentforge.config.schema import AgentOverrideConfig
+from agentforge.contracts.external import (
+    ClarificationDecisionAudit,
+    ExternalDocRefInput,
+    ExternalDriftEvidence,
+    ExternalReference,
+    ExternalStateObservation,
+)
 from agentforge.e2e.config import ProjectE2eConfig
 from agentforge.e2e.models import E2eAcceptanceSnapshot, E2eAcceptanceSummary, E2eTestPlan
 
@@ -38,6 +46,7 @@ class BusinessProject(BaseModel):
     integration_presets: list[IntegrationPreset] = Field(default_factory=list)
     agent: AgentOverrideConfig | None = None
     e2e_config: ProjectE2eConfig | None = None
+    external_resources: ProjectExternalGovernanceConfig = Field(default_factory=ProjectExternalGovernanceConfig)
 
     @field_serializer("agent")
     def _serialize_agent(self, value: AgentOverrideConfig | None) -> dict[str, Any] | None:
@@ -74,6 +83,8 @@ class RequirementRequest(BaseModel):
     hitl_mode: Literal["standard", "auto"] = "standard"
     candidates: list[CandidateRequest] = Field(default_factory=list)
     integration_preset_ids: list[Identifier] = Field(default_factory=list)
+    external_doc_refs: list[ExternalDocRefInput] = Field(default_factory=list, max_length=12)
+    data_classification: DataClassification = "internal"
 
 
 class SourceDocument(BaseModel):
@@ -123,10 +134,15 @@ class RepositoryDependency(BaseModel):
 
 
 class Clarification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str = ""
+    category: Literal["ambiguity", "source_conflict"] = "ambiguity"
+    conflict_sources: list[str] = Field(default_factory=list)
     question: Text
     recommended: str = ""
     decision: str = ""
+    decision_audit: ClarificationDecisionAudit | None = None
 
 
 class DeliveryPlan(BaseModel):
@@ -141,6 +157,7 @@ class DeliveryPlan(BaseModel):
     dependencies: list[RepositoryDependency] = Field(default_factory=list)
     clarifications: list[Clarification] = Field(default_factory=list)
     e2e_test_plan: E2eTestPlan | None = None
+    external_references: list[ExternalReference] = Field(default_factory=list)
 
 
 class EvidenceAttachment(BaseModel):
@@ -171,6 +188,7 @@ class IntegrationRepoFixPlan(BaseModel):
 
 
 class IntegrationTriagePayload(BaseModel):
+    external_drift: list[ExternalDriftEvidence] = Field(default_factory=list)
     """Structured cross-repo root-cause diagnosis produced from user integration feedback."""
 
     root_cause_summary: Text
@@ -239,6 +257,7 @@ class RepositoryDelivery(BaseModel):
 
 
 class RequirementRecord(RequirementRequest):
+    lineage_id: str = ""
     requirement_id: str
     created_at: str
     candidates: list[Candidate]
@@ -254,6 +273,8 @@ class RequirementRecord(RequirementRequest):
     deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
     dispatch_error: str | None = None
     e2e_snapshot_revision: int = Field(default=1, ge=1)
+    external_test_baseline: dict[str, ExternalStateObservation] = Field(default_factory=dict)
+    external_drift: list[ExternalDriftEvidence] = Field(default_factory=list)
 
 
 class RepositoryProgress(BaseModel):

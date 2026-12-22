@@ -18,6 +18,9 @@ from agentforge.kernel.store import SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.analyst import (
     build_requirement_td_prompt,
 )
+from agentforge.requirements._external_prod import supersede_production
+from agentforge.requirements._external_sources import fetch_references, trusted_plan
+from agentforge.requirements._publisher import enqueue_publications
 from agentforge.requirements.models import (
     Candidate,
     DeliveryPlan,
@@ -38,7 +41,7 @@ class RequirementSpecLifecycleMixin:
     def save_plan(self, requirement_id: str, plan: DeliveryPlan) -> RequirementRecord:
         def save(record: RequirementRecord) -> None:
             self._require_draft(record)
-            record.plan = plan
+            record.plan = trusted_plan(record, plan)
 
         return self.store.update(requirement_id, save)
 
@@ -86,6 +89,7 @@ class RequirementSpecLifecycleMixin:
         role_resolver = build_role_resolver(
             analysis_repo_root,
             project_agent_override=project_override,
+            external_resources=self.store.get_project(record.project_id).external_resources,
         )
         review_db = ReviewDatabase()
         if analysis_repo_root is not None:
@@ -95,7 +99,10 @@ class RequirementSpecLifecycleMixin:
             analysis_scope = SHARED
         frozen_analysis_config = review_db.snapshot(role_resolver, analysis_scope)
         role_resolver = frozen_analysis_config.apply(role_resolver)
-        resolved_role = role_resolver.resolve("planner")
+        resolved_role = role_resolver.resolve_for_step(
+            "planner", entry_mode=record.entry_mode, step_key="R-TD", mode="read_only"
+        )
+        external_context, _ = await fetch_references(record, resolved_role)
         adapter = self.workflow.adapter_factory(resolved_role.cli)
 
         plan_store = SqliteStateStore(self.store.db_path)
@@ -208,7 +215,7 @@ class RequirementSpecLifecycleMixin:
                         step_key="R-TD",
                         mode="read_only",
                         objective="Author Stage 1 technical design document (td.md)",
-                        prompt=assembled.render(),
+                        prompt=assembled.render() + external_context,
                         workspace_path=workspace,
                         workspace_commit_sha=record.candidates[0].base_commit_sha,
                         output_dir=workspace,
@@ -219,6 +226,8 @@ class RequirementSpecLifecycleMixin:
                         reasoning_effort=resolved_role.reasoning_effort,
                         skills_used=[s.name for s in resolved_role.skills],
                         allowed_mcps=list(resolved_role.mcps),
+                        agent_env_allowlist=role_resolver.config.external_resources.agent_env_allowlist,
+                        mcp_governed=bool(role_resolver.config.external_resources.resources),
                         read_only_dirs=resolved_role.read_only_skill_dirs,
                         image_paths=image_paths,
                         timeout_sec=resolved_role.timeout_sec,
@@ -266,18 +275,20 @@ class RequirementSpecLifecycleMixin:
     def approve(self, requirement_id: str, plan: DeliveryPlan) -> RequirementRecord:
         def freeze(record: RequirementRecord) -> None:
             self._require_draft(record)
-            verify_plan(record, plan)
+            approved_plan = trusted_plan(record, plan, freezing=True)
+            verify_plan(record, approved_plan)
             repositories = self._frozen_repositories(record)
             for repo in record.candidates:
                 if any(item.repo_id == repo.repo_id for item in plan.repositories):
                     self._resolve_commit(repositories[repo.repo_id].path, repo.base_commit_sha)
-            record.plan = plan
+            record.plan = approved_plan
             record.approved_at = utc_now_iso()
             record.run_ids = {
                 repo.repo_id: new_id("run") for repo in plan.repositories if repo.role == "write"
             }
 
-        approved = self.store.update(requirement_id, freeze)
+        project = self.store.get_project(self.store.get(requirement_id).project_id)
+        approved = self.store.update(requirement_id, freeze, side_effect=lambda conn, row: enqueue_publications(conn, row, project, "on_spec_frozen"))
         writable = [repo.repo_id for repo in plan.repositories if repo.role == "write"]
         self._event_log(requirement_id).append(
             "requirement.plan_approved",
@@ -332,6 +343,7 @@ class RequirementSpecLifecycleMixin:
                 update={
                     "requirement_id": new_id("req"),
                     "previous_requirement_id": requirement_id,
+                    "lineage_id": record.lineage_id or requirement_id,
                     "version": record.version + 1,
                     "created_at": utc_now_iso(),
                     "td_markdown": "",
@@ -342,8 +354,11 @@ class RequirementSpecLifecycleMixin:
                     "deliveries": {},
                     "dispatch_error": None,
                     "e2e_snapshot_revision": record.e2e_snapshot_revision + 1,
+                    "external_drift": [],
+                    "external_test_baseline": {},
                 }
-            )
+            ),
+            side_effect=lambda conn, _row: supersede_production(conn, requirement_id),
         )
         self._event_log(revised.requirement_id).append(
             "requirement.created",

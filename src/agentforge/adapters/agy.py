@@ -18,9 +18,10 @@ from agentforge.adapters.base import (
     TaskDelegation,
     UsageTelemetry,
 )
-from agentforge.config.roles import ResolvedMcp
+from agentforge.config.loader import without_provider_credentials
 from agentforge.kernel.command_runner import run_command
 from agentforge.kernel.process import resolve_argv
+from agentforge.mcp_runtime.bridge import ProxyEndpoint
 
 _AUTH_PROBE_TIMEOUT_SEC = 15
 _READONLY_HOOK_KEY = "__agentforge_readonly_guard__"
@@ -32,31 +33,19 @@ _READONLY_NON_MCP_DENY_MATCHER = (
 _READONLY_DENY_TOOL_MATCHER = f"{_READONLY_NON_MCP_DENY_MATCHER}|call_mcp_tool|mcp_.*"
 
 
-def _build_agy_mcp_settings(mcps: list[ResolvedMcp]) -> tuple[dict[str, Any], list[str]]:
-    servers: dict[str, Any] = {}
-    allows: list[str] = []
-    for mcp in mcps:
-        cfg = mcp.config
-        env_map = {k: os.environ[k] for k in cfg.env_passthrough if k in os.environ}
-        if cfg.transport == "stdio":
-            entry: dict[str, Any] = {"command": cfg.command, "args": list(cfg.args)}
-            if env_map:
-                entry["env"] = env_map
-        else:
-            entry = {"url": cfg.url}
-        servers[mcp.name] = entry
-        if cfg.allowed_tools:
-            for tool in cfg.allowed_tools:
-                allows.append(f"mcp({mcp.name}/{tool})")
-        else:
-            allows.append(f"mcp({mcp.name}/*)")
+def _build_agy_mcp_settings(mcps: list[ProxyEndpoint]) -> tuple[dict[str, Any], list[str]]:
+    servers = {
+        mcp.name: {**mcp.stdio_config(), "includeTools": list(mcp.allowed_tools)}
+        for mcp in mcps
+    }
+    allows = [f"mcp({mcp.name}/{tool})" for mcp in mcps for tool in mcp.allowed_tools]
     return servers, allows
 
 
 def _install_readonly_hook(
     workspace_path: Path,
     work_tmp_dir: Path,
-    allowed_mcps: list[ResolvedMcp] | None = None,
+    allowed_mcps: list[ProxyEndpoint] | None = None,
 ) -> Callable[[], None]:
     """Inject a temporary PreToolUse deny hook into workspace `.agents/hooks.json`.
 
@@ -72,7 +61,7 @@ def _install_readonly_hook(
         )
         matcher = _READONLY_DENY_TOOL_MATCHER
     else:
-        allowed_spec = {m.name: list(m.config.allowed_tools) for m in allowed_mcps}
+        allowed_spec = {m.name: list(m.allowed_tools) for m in allowed_mcps}
         hook_script.write_text(
             "import json, sys\n"
             f"ALLOWED = {json.dumps(allowed_spec, ensure_ascii=False)}\n"
@@ -86,14 +75,14 @@ def _install_readonly_hook(
             "if tool == 'call_mcp_tool' and isinstance(inp, dict):\n"
             "    srv = str(inp.get('server') or inp.get('server_name') or '')\n"
             "    tname = str(inp.get('tool') or inp.get('tool_name') or '')\n"
-            "    if srv in ALLOWED and (not ALLOWED[srv] or tname in ALLOWED[srv]):\n"
+            "    if srv in ALLOWED and (tname in ALLOWED[srv]):\n"
             "        print(json.dumps({'decision': 'allow'}))\n"
             "        sys.exit(0)\n"
             "for srv, tools in ALLOWED.items():\n"
             "    for prefix in (f'mcp__{srv}__', f'mcp_{srv}_'):\n"
             "        if tool.startswith(prefix):\n"
             "            tname = tool[len(prefix):]\n"
-            "            if not tools or tname in tools:\n"
+            "            if tname in tools:\n"
             "                print(json.dumps({'decision': 'allow'}))\n"
             "                sys.exit(0)\n"
             "print(json.dumps({'decision': 'deny', 'reason': 'AgentForge read-only step denies this tool'}))\n",
@@ -170,6 +159,7 @@ class AgyAdapter(AgentAdapter):
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -202,6 +192,7 @@ class AgyAdapter(AgentAdapter):
                 "--help",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=without_provider_credentials(os.environ.copy()),
                 close_fds=True,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
@@ -286,13 +277,16 @@ class AgyAdapter(AgentAdapter):
             "--disable-slash-commands",
         ]
 
+        if delegation.mcp_endpoints or delegation.mcp_governed:
+            args.append("--no-server")
+
         if delegation.model:
             args.extend(["--model", delegation.model])
 
         mcp_servers: dict[str, Any] = {}
         mcp_allows: list[str] = []
-        if delegation.allowed_mcps:
-            mcp_servers, mcp_allows = _build_agy_mcp_settings(delegation.allowed_mcps)
+        if delegation.mcp_endpoints:
+            mcp_servers, mcp_allows = _build_agy_mcp_settings(delegation.mcp_endpoints)
 
         if delegation.mode == "read_only":
             readonly_settings = work_tmp_dir / "agy_readonly_settings.json"
@@ -311,6 +305,7 @@ class AgyAdapter(AgentAdapter):
                 "permissions": perms,
             }
             if mcp_servers:
+                perms["deny"].remove("mcp(*)")
                 perms["allow"] = mcp_allows
                 settings_obj["mcpServers"] = mcp_servers
             readonly_settings.write_text(
@@ -322,7 +317,7 @@ class AgyAdapter(AgentAdapter):
                 _install_readonly_hook(
                     delegation.workspace_path,
                     work_tmp_dir,
-                    allowed_mcps=delegation.allowed_mcps,
+                    allowed_mcps=delegation.mcp_endpoints,
                 )
             )
             if delegation.output_schema is not None:
@@ -337,6 +332,7 @@ class AgyAdapter(AgentAdapter):
             write_perms: dict[str, Any] = {"deny": ["mcp(*)"]}
             write_obj: dict[str, Any] = {"permissions": write_perms}
             if mcp_servers:
+                write_perms["deny"] = []
                 write_perms["allow"] = mcp_allows
                 write_obj["mcpServers"] = mcp_servers
             write_settings.write_text(

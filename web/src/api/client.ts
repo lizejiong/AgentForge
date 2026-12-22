@@ -36,19 +36,15 @@ export interface RoleConfigItem {
   rules?: string[];
   skills?: string[];
   inherit_skills?: boolean;
-  mcps?: string[];
+  resource_overrides?: Record<string, string[]>;
   timeout_sec?: number | null;
   max_budget_usd?: number | null;
 }
 
-export interface McpServerConfigItem {
-  access: "read_only" | "write";
+export interface McpProviderConfigItem {
   transport: "stdio" | "http";
-  command?: string | null;
-  args?: string[];
-  url?: string | null;
-  env_passthrough?: string[];
-  allowed_tools?: string[];
+  categories: string[];
+  operations: Record<string, { kind: "read" | "stateless" | "mutation" }>;
 }
 
 export interface AgentConfig {
@@ -64,7 +60,7 @@ export interface AgentConfig {
     max_chars_per_skill: number;
     max_total_chars: number;
   };
-  mcps?: Record<string, McpServerConfigItem>;
+  mcps?: Record<string, McpProviderConfigItem>;
 }
 
 export interface AgentOverrideConfig {
@@ -75,7 +71,6 @@ export interface AgentOverrideConfig {
     skills?: string[] | null;
   };
   roles?: Partial<Record<RoleName, RoleConfigItem>>;
-  mcps?: Record<string, McpServerConfigItem>;
 }
 
 export interface RoleDiagnostic {

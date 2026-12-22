@@ -240,6 +240,10 @@ class RequirementDispatchMixin:
             reference_paths=reference_paths,
             image_paths=image_paths,
             project_agent_override=self._project_agent_override(record.project_id),
+            external_resources=self.store.get_project(record.project_id).external_resources,
+            external_hub_root=str(self.store.root),
+            external_req_ids=[item.id for item in plan.requirements if repo_id in item.repo_ids],
+            external_ac_ids=[item.id for item in plan.acceptance if repo_id in item.repo_ids],
         )
         return spec, req_text
 
@@ -289,4 +293,8 @@ class RequirementDispatchMixin:
             reference_paths=reference_paths,
             image_paths=image_paths,
             project_agent_override=self._project_agent_override(record.project_id),
+            external_resources=self.store.get_project(record.project_id).external_resources,
+            external_hub_root=str(self.store.root),
+            external_req_ids=[item.id for item in plan.requirements if repo_id in item.repo_ids],
+            external_ac_ids=[item.id for item in plan.acceptance if repo_id in item.repo_ids],
         )

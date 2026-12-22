@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from agentforge.config.external import (
+    AGENT_TOOLS,
+    KNOWLEDGE_CATEGORIES,
+    McpProviderConfig,
+    ProjectExternalResource,
+)
 from agentforge.config.schema import (
     ALL_ROLES,
     READONLY_ROLES,
     AgentForgeConfig,
     AgentName,
-    McpServerConfig,
     ReasoningEffort,
     RoleConfig,
     RoleName,
@@ -32,14 +38,16 @@ class RoleResolutionError(ValueError):
 @dataclass(frozen=True)
 class ResolvedMcp:
     name: str
-    config: McpServerConfig
+    provider: McpProviderConfig
+    resource: ProjectExternalResource
+    allowed_tools: tuple[str, ...]
 
     def to_snapshot_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "access": self.config.access,
-            "transport": self.config.transport,
-            "allowed_tools": list(self.config.allowed_tools),
+            "provider_id": self.resource.provider_id,
+            "target": self.resource.reference("test"),
+            "allowed_tools": self.allowed_tools,
         }
 
 
@@ -60,8 +68,12 @@ class ResolvedRole:
 
     @property
     def session_fingerprint(self) -> str:
-        mcp_sig = ",".join(sorted(m.name for m in self.mcps))
-        return f"{self.cli}|{self.model or ''}|{self.reasoning_effort or ''}|{mcp_sig}"
+        policies = [
+            [m.to_snapshot_dict(), m.provider.model_dump(mode="json")]
+            for m in sorted(self.mcps, key=lambda binding: binding.name)
+        ]
+        signature = hashlib.sha256(json.dumps(policies, sort_keys=True).encode()).hexdigest() if policies else ""
+        return f"{self.cli}|{self.model or ''}|{self.reasoning_effort or ''}|{signature[:16]}"
 
     @property
     def read_only_skill_dirs(self) -> list[Path]:
@@ -267,24 +279,6 @@ class RoleResolver:
             self.skill_loader.load_skills(skill_names) if (load_skills and skill_names) else ()
         )
 
-        # 5. Controlled MCPs (explicit per-role only)
-        resolved_mcps: list[ResolvedMcp] = []
-        for mcp_name in _dedup_preserve(list(role_cfg.mcps)):
-            mcp_cfg = self.config.agent.mcps.get(mcp_name)
-            if mcp_cfg is None:
-                raise RoleResolutionError(
-                    f"Role '{role_name}' references undeclared MCP server '{mcp_name}'"
-                )
-            if role_name in READONLY_ROLES and mcp_cfg.access != "read_only":
-                raise RoleResolutionError(
-                    f"Read-only role '{role_name}' cannot mount write-capable MCP '{mcp_name}'"
-                )
-            resolved_mcps.append(ResolvedMcp(name=mcp_name, config=mcp_cfg))
-        if resolved_mcps:
-            field_sources["mcps"] = self._highest_layer_for_role_field(role_name, "mcps") or "repo"
-        else:
-            field_sources["mcps"] = "builtin"
-
         # 6. Timeout & budget
         timeout_sec = role_cfg.timeout_sec or self.config.guardrails.step_timeout_sec
         max_budget_usd = (
@@ -302,12 +296,55 @@ class RoleResolver:
             prompt_text=prompt_text,
             rules=tuple(role_cfg.rules),
             skills=resolved_skills,
-            mcps=tuple(resolved_mcps),
             timeout_sec=timeout_sec,
             max_budget_usd=max_budget_usd,
             source=source,
             field_sources=field_sources,
         )
+
+    def resolve_for_step(
+        self,
+        role_name: RoleName,
+        *,
+        entry_mode: str,
+        step_key: str,
+        mode: Literal["read_only", "workspace_write"],
+        load_skills: bool = True,
+    ) -> ResolvedRole:
+        resolved = self.resolve(role_name, load_skills=load_skills)
+        settings = self.config.agent.roles.get(role_name) or RoleConfig()
+        read_only = mode == "read_only" or role_name in READONLY_ROLES or entry_mode == "verify"
+        step = step_key.split(":", 1)[0]
+        knowledge_step = step in {
+            "R-Analyze", "R-RepairPlan", "R-TD", "S2-LiteClarify", "S2-Plan",
+            "S3-Triage", "R-IntegrationTriage",
+        }
+        governed_step = knowledge_step or step in {
+            "S2-Task", "S2-Rework", "S2-ResolveConflict", "S3-Fix", "S3-TestGen",
+            "S3-CR", "S3-ReReview", "S3-Audit",
+        }
+        if not governed_step:
+            return resolved
+        selected = self.config.project.external_resource_ids
+        bindings = []
+        for name, resource in sorted(self.config.external_resources.resources.items()):
+            if selected is not None and name not in selected:
+                continue
+            provider = self.config.agent.mcps[resource.provider_id]
+            ceiling = resource.tools(provider) & AGENT_TOOLS
+            explicit = settings.resource_overrides.get(name)
+            tools = ceiling if explicit is None else ceiling.intersection(explicit)
+            allowed = tuple(sorted(
+                tool for tool in tools
+                if (
+                    (provider.operations[tool].kind == "read" and (read_only or explicit is not None))
+                    or (provider.operations[tool].kind == "stateless" and not read_only)
+                )
+                and (resource.category not in KNOWLEDGE_CATEGORIES or knowledge_step)
+            ))
+            if allowed:
+                bindings.append(ResolvedMcp(name, provider, resource, allowed))
+        return replace(resolved, mcps=tuple(bindings))
 
     def resolve_all(self, *, load_skills: bool = True) -> dict[RoleName, ResolvedRole]:
         return {role: self.resolve(role, load_skills=load_skills) for role in ALL_ROLES}

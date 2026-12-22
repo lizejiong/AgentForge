@@ -97,12 +97,14 @@ class RequirementStore(RequirementE2eStoreMixin):
             )
         return project
 
-    def create(self, record: RequirementRecord) -> RequirementRecord:
+    def create(self, record: RequirementRecord, *, side_effect=None) -> RequirementRecord:
         with self.connect(write=True) as conn:
             conn.execute(
                 "INSERT INTO requirements VALUES (?, ?)",
                 (record.requirement_id, record.model_dump_json()),
             )
+            if side_effect is not None:
+                side_effect(conn, record)
         return record
 
     def get(self, requirement_id: str) -> RequirementRecord:
@@ -117,7 +119,8 @@ class RequirementStore(RequirementE2eStoreMixin):
         return [RequirementRecord.model_validate_json(row[0]) for row in rows]
 
     def update(
-        self, requirement_id: str, update: Callable[[RequirementRecord], None]
+        self, requirement_id: str, update: Callable[[RequirementRecord], None], *,
+        side_effect: Callable[[sqlite3.Connection, RequirementRecord], None] | None = None,
     ) -> RequirementRecord:
         with self.connect(write=True) as conn:
             record = self._load(conn, requirement_id)
@@ -126,6 +129,8 @@ class RequirementStore(RequirementE2eStoreMixin):
                 "UPDATE requirements SET payload = ? WHERE id = ?",
                 (record.model_dump_json(), requirement_id),
             )
+            if side_effect is not None:
+                side_effect(conn, record)
         return record
 
     @staticmethod

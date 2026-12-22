@@ -43,10 +43,15 @@ from agentforge.prompts.stage3 import (
     build_testgen_prompt,
     build_triage_prompt,
 )
+from agentforge.stages._external import check_external_evidence, verify_external_contract
+from agentforge.stages._stage3_evidence import (
+    _format_compact_findings_for_audit,
+    _format_compact_test_evidence_for_audit,
+)
+from agentforge.stages._structured import invoke_structured_with_self_heal
 from agentforge.stages.context import (
     CrossStageRollbackSignal,
     StageContext,
-    invoke_structured_with_self_heal,
 )
 
 
@@ -172,54 +177,6 @@ def _normalize_new_findings(findings: list[FindingItem]) -> list[FindingItem]:
         )
         for f in findings
     ]
-
-
-def _format_compact_findings_for_audit(findings_art: FindingsArtifact) -> str:
-    if not findings_art.findings:
-        return f"summary: {findings_art.summary or '无发现问题'}\nblocking_findings: []\nminor_advisories: []"
-    blocking_lines: list[str] = []
-    minor_lines: list[str] = []
-    for f in findings_art.findings:
-        waiver = f" | 已豁免: {f.waiver_reason}" if f.waiver_reason else ""
-        entry = f"- {f.id} [{f.severity}] status={f.status} file={f.file}: {f.title}{waiver}"
-        if f.severity == "Minor":
-            minor_lines.append(entry)
-        else:
-            blocking_lines.append(entry)
-    lines = [f"summary: {findings_art.summary}"]
-    if blocking_lines:
-        lines.append("blocking_findings:")
-        lines.extend(blocking_lines)
-    else:
-        lines.append("blocking_findings: []（无阻断级未关闭问题）")
-    if minor_lines:
-        lines.append("minor_advisories（以下为非阻断优化建议，不构成必选验收标准失败依据）:")
-        lines.extend(minor_lines)
-    return "\n".join(lines)
-
-
-def _format_compact_test_evidence_for_audit(test_report: TestReportArtifact) -> str:
-    s = test_report.summary
-    lines = [
-        f"parse_mode: {test_report.parse_mode}",
-        f"command: {test_report.command}",
-        f"exit_code: {test_report.exit_code}",
-        f"e2e_status: {test_report.e2e_status}",
-        f"summary: total={s.total}, passed={s.passed}, failed={s.failed}, skipped={s.skipped}",
-    ]
-    if test_report.cases:
-        lines.append(f"cases ({len(test_report.cases)}):")
-        for c in test_report.cases:
-            suffix = f" ({c.name})" if c.name and c.name != c.id and not c.id.endswith(f"::{c.name}") else ""
-            detail = f" | {c.assertion_summary[:200]}" if c.status != "passed" and c.assertion_summary else ""
-            lines.append(f"- {c.id} | {c.status}{suffix}{detail}")
-    else:
-        lines.append("cases: []")
-    if (test_report.parse_mode == "raw_output" or test_report.exit_code != 0) and test_report.redacted_excerpt:
-        lines.append(f"redacted_excerpt:\n{test_report.redacted_excerpt}")
-    if test_report.e2e_status == "Failed" and test_report.e2e_summary:
-        lines.append(f"e2e_summary:\n{test_report.e2e_summary}")
-    return "\n".join(lines)
 
 
 async def _run_rereview_step(
@@ -579,6 +536,7 @@ async def _run_tests_and_triage_loop(
 
     for t_round in range(max_triage + 1):
         ctx.check_cancel()
+        await verify_external_contract(ctx)
         verified_sha = ctx.git.get_head_sha(ctx.integration_dir)
         test_report = await ctx.cmd_runner.run_tests_with_evidence(
             run_id=ctx.run.run_id,
@@ -591,6 +549,7 @@ async def _run_tests_and_triage_loop(
         ctx.artifacts.write_yaml("verify", "test-report.yaml", test_report)
         ctx.artifacts.write_text("verify", "test-report.md", ctx.artifacts.render_test_report_md(test_report))
 
+        await check_external_evidence(ctx, "S3-AutoTests")
         tests_passed = test_report.exit_code == 0 and test_report.e2e_status != "Failed"
         if tests_passed:
             ctx.upsert_step("S3-AutoTests", "stage3", status="COMPLETED", commit_sha=verified_sha)
@@ -624,6 +583,7 @@ async def _run_tests_and_triage_loop(
             trigger_reason="triage",
             resolved_pair=(review_adapter, resolved_role),
         )
+        triage.external_drift = []
         ctx.upsert_step(f"S3-Triage:{t_round + 1}", "stage3", status="COMPLETED")
 
         if triage.root_cause == RootCause.TEST_DEFECT:
@@ -785,6 +745,7 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
         raise CrossStageRollbackSignal("stage2", final_reject_feedback)
 
     # If resuming from S3-FinalApproval, validate the already-approved report instead of re-running tests & audit
+    await verify_external_contract(ctx)
     approved_report, stale_reason = _try_complete_final_approval(ctx)
     if approved_report is not None:
         return approved_report

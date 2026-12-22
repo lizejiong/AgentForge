@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -24,6 +24,8 @@ from agentforge.adapters.base import (
 )
 from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
+from agentforge.adapters.mcp_policy import claude_registry_event, verify_cli_registry
+from agentforge.config.loader import load_global_agent_config, resolve_org_config_path
 from agentforge.kernel import process
 from agentforge.kernel.lock import (
     RunLock,
@@ -32,6 +34,8 @@ from agentforge.kernel.lock import (
 )
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import ActivePgidEntry, EventLog, StateStore, new_id, utc_now_iso
+from agentforge.mcp_runtime.bridge import AgentToolScope, open_bridge
+from agentforge.mcp_runtime.secrets import SecretBroker
 
 
 def get_adapter(name: str) -> AgentAdapter:
@@ -115,14 +119,16 @@ class InvocationRunner:
                 "Blocking step instead of silently downgrading to read-write."
             )
 
-        # Guard 2: Read-only MCP access double-check
-        if delegation.mode == "read_only":
-            write_mcps = [m.name for m in delegation.allowed_mcps if m.config.access != "read_only"]
-            if write_mcps:
-                raise ReadOnlyCapabilityError(
-                    f"Read-only step '{delegation.step_key}' (role '{delegation.role_name}') cannot mount "
-                    f"write-capable MCP server(s): {', '.join(write_mcps)}."
-                )
+        providers = load_global_agent_config().mcps
+        for binding in delegation.allowed_mcps:
+            if providers.get(binding.resource.provider_id) != binding.provider:
+                raise AdapterCapabilityError("Organization MCP policy changed. Reload the run.")
+            if any(
+                binding.provider.operations[name].kind == "mutation"
+                or (delegation.mode == "read_only" and binding.provider.operations[name].kind != "read")
+                for name in binding.allowed_tools
+            ):
+                raise ReadOnlyCapabilityError("Invocation requested an external operation outside its mode")
 
         # Guard 3: Model selection capability check
         if delegation.model is not None and not caps.model_selection:
@@ -139,7 +145,8 @@ class InvocationRunner:
             )
 
         # Guard 5: Scoped MCP isolation capability check
-        if delegation.allowed_mcps and not caps.mcp_scoping:
+        governed = bool(delegation.mcp_governed or delegation.allowed_mcps)
+        if governed and not caps.mcp_scoping:
             mcp_names = ", ".join(m.name for m in delegation.allowed_mcps)
             raise AdapterCapabilityError(
                 f"Adapter '{adapter.cli_name}' (version {caps.cli_version}) does not support isolated "
@@ -159,9 +166,20 @@ class InvocationRunner:
         session_persisted = False
         mcps_used = [m.name for m in delegation.allowed_mcps]
 
-        with tempfile.TemporaryDirectory(prefix=f"af_inv_{inv_id}_") as tmp_dir_str, ExitStack() as stack:
-            tmp_dir = Path(tmp_dir_str)
-            plan = adapter.build_plan(delegation, tmp_dir)
+        org_path = resolve_org_config_path()
+        scope = AgentToolScope(delegation.allowed_mcps, cwd=org_path.parent if org_path else None)
+        async with AsyncExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"af_inv_{inv_id}_")))
+            endpoints, bridge_env = await stack.enter_async_context(open_bridge(scope))
+            isolated_profile = governed and adapter.cli_name in {"codex", "agy"}
+            scoped_delegation = replace(
+                delegation, mcp_endpoints=endpoints,
+                session_id_to_resume=None if isolated_profile else delegation.session_id_to_resume,
+            )
+            plan = adapter.build_plan(scoped_delegation, tmp_dir)
+            if isolated_profile and delegation.session_id_to_resume:
+                plan.downgraded_new_session = True
+                captured_session_id = None
             stack.callback(adapter.cleanup_plan, plan)
 
             if self.event_log:
@@ -185,9 +203,16 @@ class InvocationRunner:
                     step_key=delegation.step_key,
                 )
 
-            env = os.environ.copy()
-            env.update(plan.env_extra)
-            env.update(self.env_overrides)
+            broker = SecretBroker(providers)
+            env = broker.build_agent_env(
+                adapter.cli_name, delegation.agent_env_allowlist, {**plan.env_extra, **self.env_overrides}
+            )
+            redactor = broker.redactor()
+            env.update(bridge_env)
+            if governed:
+                await verify_cli_registry(
+                    adapter.cli_name, plan, endpoints, env, tmp_dir / "cli-home", delegation.workspace_path,
+                )
 
             proc = await process.spawn(
                 plan.program,
@@ -227,12 +252,25 @@ class InvocationRunner:
             cleanup_confirmed = True
             remaining_dir_pids: list[int] = []
 
+            require_claude_init = governed and isinstance(adapter, ClaudeCodeAdapter)
+            claude_verified = not require_claude_init
+
             def _handle_stdout_line(line: str) -> None:
-                nonlocal captured_session_id, session_persisted
-                redacted = redact_text(line)
+                nonlocal captured_session_id, session_persisted, claude_verified
+                if require_claude_init:
+                    verified = claude_registry_event(line, endpoints)
+                    if verified is False:
+                        claude_verified = False
+                        process.signal_group(pgid, force=True)
+                        return
+                    if verified:
+                        claude_verified = True
+                    if not claude_verified:
+                        return
+                redacted = redactor.redact_text(line)
                 log_fp.write(redacted + "\n")
                 log_fp.flush()
-                ev = adapter.parse_line(line)
+                ev = adapter.parse_line(redacted)
                 if ev is not None:
                     events.append(ev)
                     if ev.session_id and not session_persisted:
@@ -254,7 +292,7 @@ class InvocationRunner:
                         )
 
             def _handle_stderr_line(line: str) -> None:
-                redacted = redact_text(line)
+                redacted = redactor.redact_text(line)
                 stderr_lines.append(redacted)
                 log_fp.write(f"[stderr] {redacted}\n")
                 log_fp.flush()
@@ -314,7 +352,7 @@ class InvocationRunner:
                 exit_reason = ExitReason.CANCELED
             elif timeout_triggered:
                 exit_reason = ExitReason.TIMEOUT
-            elif exit_code == 0 and not has_final_error:
+            elif exit_code == 0 and not has_final_error and claude_verified:
                 exit_reason = ExitReason.SUCCEEDED
             else:
                 exit_reason = ExitReason.FAILED
@@ -324,7 +362,9 @@ class InvocationRunner:
             error_summary: str | None = None
             if exit_reason != ExitReason.SUCCEEDED:
                 err_events = [e.error_text for e in events if e.error_text]
-                if err_events:
+                if not claude_verified:
+                    error_summary = "Claude Code did not confirm the authorized MCP server registry."
+                elif err_events:
                     error_summary = redact_text(err_events[-1])[:1000]
                 elif stderr_lines:
                     error_summary = redact_text("\n".join(stderr_lines[-10:]))[:1000]
@@ -389,4 +429,5 @@ class InvocationRunner:
                 text_output=text_out,
                 cleanup_confirmed=cleanup_confirmed,
                 remaining_dir_pids=remaining_dir_pids,
+                external_references=list(scope.references.values()),
             )

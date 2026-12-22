@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from agentforge.contracts.external import ExternalDriftEvidence
+from agentforge.e2e._snapshot_model import E2eAcceptanceSnapshot as E2eAcceptanceSnapshot
+from agentforge.e2e._snapshot_model import normalize_versions as normalize_versions
 
 REPORT_SCHEMA_VERSION = "1.0"
 SLUG_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -18,37 +21,6 @@ class FeedbackSource(StrEnum):
     MANUAL = "manual"
     INTEGRATION = "integration"
     E2E = "e2e"
-
-
-def normalize_versions(versions: Mapping[str, str]) -> dict[str, str]:
-    """Normalize repo -> commit SHA mapping with sorted keys and stripped values."""
-    if not versions:
-        raise ValueError("versions cannot be empty")
-    normalized: dict[str, str] = {}
-    for raw_repo in versions:
-        clean_repo = raw_repo.strip()
-        clean_sha = versions[raw_repo].strip()
-        if not clean_repo:
-            raise ValueError("versions cannot contain a blank repo_id")
-        if not clean_sha:
-            raise ValueError(f"versions[{clean_repo!r}] cannot be blank")
-        if clean_repo in normalized:
-            raise ValueError(f"duplicate repo_id in versions after normalization: {clean_repo!r}")
-        normalized[clean_repo] = clean_sha
-    return {k: normalized[k] for k in sorted(normalized.keys())}
-
-
-class E2eAcceptanceSnapshot(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    versions: dict[str, str] = Field(min_length=1)
-    plan_hash: str = Field(min_length=1)
-    revision: int = Field(ge=1)
-
-    @field_validator("versions")
-    @classmethod
-    def _normalize_versions(cls, v: dict[str, str]) -> dict[str, str]:
-        return normalize_versions(v)
 
 
 class E2ePlannedCase(BaseModel):
@@ -330,6 +302,7 @@ class E2eRunSummary(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
     snapshot: E2eAcceptanceSnapshot | None = None
     environment_confirmed: bool = False
+    external_drift: list[ExternalDriftEvidence] = Field(default_factory=list)
     execution_complete: bool = False
     planned_case_count: int | None = Field(default=None, ge=0)
     matched_required_case_ids: list[str] = Field(default_factory=list)

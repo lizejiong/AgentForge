@@ -148,6 +148,16 @@ def collect_requirement_evidence(
         )
     )
 
+    if plan and plan.external_references:
+        stale = sum(ref.stale for ref in plan.external_references)
+        evidence.append(Evidence(id="external:references", detail=f"{len(plan.external_references)} external references, {stale} stale"))
+    for item in record.external_drift:
+        evidence.append(Evidence(id=f"external:drift:{item.resource_id}", detail=redact_text(item.model_dump_json())[:1200]))
+    for name, row in req_ctrl._external_runs(record).items():
+        evidence.append(Evidence(id=f"external:applied:{name}", detail=f"{row['physical_target_key']} {row['expected_version']} → {row['after_version']}"))
+    for row in req_ctrl.publication_rows(requirement_id):
+        evidence.append(Evidence(id=f"external:publication:{row['pub_id']}", detail=f"{row['destination_id']} v{row['pub_version']} {row['status']}"))
+
     # Requirement event log
     req_event_log = EventLog(req_ctrl.event_log_path(requirement_id), run_id=requirement_id)
     req_events = req_event_log.read_since()

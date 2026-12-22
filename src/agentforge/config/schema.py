@@ -8,6 +8,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agentforge.config.argv import Argv
+from agentforge.config.external import (
+    Identifier,
+    McpProviderConfig,
+    ProjectExternalGovernanceConfig,
+)
 
 DEFAULT_TEST_FILE_PATTERNS: list[str] = [
     "*_test.go",
@@ -54,8 +59,6 @@ ALL_ROLES: tuple[RoleName, ...] = (
 READONLY_ROLES: frozenset[str] = frozenset({"analyst", "planner", "reviewer", "auditor"})
 ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 
-_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -73,36 +76,6 @@ class SkillSettingsConfig(BaseModel):
     paths: list[str] = Field(default_factory=list)
     max_chars_per_skill: int = Field(default=16_000, ge=500, le=100_000)
     max_total_chars: int = Field(default=48_000, ge=1_000, le=200_000)
-
-
-class McpServerConfig(BaseModel):
-    """Controlled MCP server declaration (secrets must come from env_passthrough, never plaintext)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    access: Literal["read_only", "write"]
-    transport: Literal["stdio", "http"] = "stdio"
-    command: str | None = None
-    args: list[str] = Field(default_factory=list)
-    url: str | None = None
-    env_passthrough: list[str] = Field(default_factory=list)
-    allowed_tools: list[str] = Field(default_factory=list)
-
-    @field_validator("env_passthrough")
-    @classmethod
-    def _validate_env_names(cls, names: list[str]) -> list[str]:
-        for name in names:
-            if not _ENV_VAR_RE.match(name):
-                raise ValueError(f"Invalid env_passthrough variable name: '{name}'")
-        return names
-
-    @model_validator(mode="after")
-    def _validate_transport(self) -> McpServerConfig:
-        if self.transport == "stdio" and not self.command:
-            raise ValueError("MCP stdio transport requires 'command'")
-        if self.transport == "http" and not self.url:
-            raise ValueError("MCP http transport requires 'url'")
-        return self
 
 
 class AgentDefaultsConfig(BaseModel):
@@ -130,7 +103,7 @@ class RoleConfig(BaseModel):
     rules: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     inherit_skills: bool = True
-    mcps: list[str] = Field(default_factory=list)
+    resource_overrides: dict[Identifier, list[Identifier]] = Field(default_factory=dict)
     timeout_sec: int | None = Field(default=None, ge=10)
     max_budget_usd: float | None = Field(default=None, gt=0)
 
@@ -151,31 +124,7 @@ class AgentConfig(BaseModel):
     defaults: AgentDefaultsConfig = Field(default_factory=AgentDefaultsConfig)
     roles: dict[RoleName, RoleConfig] = Field(default_factory=dict)
     skills: SkillSettingsConfig = Field(default_factory=SkillSettingsConfig)
-    mcps: dict[str, McpServerConfig] = Field(default_factory=dict)
-
-    @field_validator("mcps")
-    @classmethod
-    def _validate_mcp_names(cls, mapping: dict[str, McpServerConfig]) -> dict[str, McpServerConfig]:
-        for name in mapping:
-            if not _MCP_NAME_RE.match(name):
-                raise ValueError(
-                    f"Invalid MCP server name '{name}': must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$"
-                )
-        return mapping
-
-    @model_validator(mode="after")
-    def _validate_role_mcps(self) -> AgentConfig:
-        for role_name, role_cfg in self.roles.items():
-            for mcp_name in role_cfg.mcps:
-                if mcp_name not in self.mcps:
-                    raise ValueError(
-                        f"Role '{role_name}' references undeclared MCP server '{mcp_name}'"
-                    )
-                if role_name in READONLY_ROLES and self.mcps[mcp_name].access != "read_only":
-                    raise ValueError(
-                        f"Read-only role '{role_name}' cannot mount write-capable MCP '{mcp_name}'"
-                    )
-        return self
+    mcps: dict[Identifier, McpProviderConfig] = Field(default_factory=dict)
 
 
 class AgentDefaultsOverrideConfig(BaseModel):
@@ -205,7 +154,7 @@ class RoleOverrideConfig(BaseModel):
     rules: list[str] | None = None
     skills: list[str] | None = None
     inherit_skills: bool | None = None
-    mcps: list[str] | None = None
+    resource_overrides: dict[Identifier, list[Identifier]] | None = None
     timeout_sec: int | None = Field(default=None, ge=10)
     max_budget_usd: float | None = Field(default=None, gt=0)
 
@@ -240,7 +189,6 @@ class AgentOverrideConfig(BaseModel):
     defaults: AgentDefaultsOverrideConfig | None = None
     roles: dict[RoleName, RoleOverrideConfig] | None = None
     skills: SkillSettingsOverrideConfig | None = None
-    mcps: dict[str, McpServerConfig] | None = None
 
     def to_merge_dict(self) -> dict[str, Any]:
         """Serialize only explicitly configured fields so unset keys never clobber parent layers."""
@@ -281,6 +229,8 @@ class ProjectCommandsConfig(BaseModel):
     build: Argv | None = None
     lint: Argv | None = None
     self_check: Argv | None = None
+    offline_test: Argv | None = None
+    external_resource_ids: list[Identifier] | None = None
     test: Argv | None = None
     e2e: Argv | None = None
     test_report: TestReportConfig = Field(default_factory=TestReportConfig)
@@ -304,3 +254,20 @@ class AgentForgeConfig(BaseModel):
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     project: ProjectCommandsConfig = Field(default_factory=ProjectCommandsConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
+    external_resources: ProjectExternalGovernanceConfig = Field(default_factory=ProjectExternalGovernanceConfig)
+
+    @model_validator(mode="after")
+    def _validate_resource_policy(self) -> AgentForgeConfig:
+        self.external_resources.validate_bindings(self.agent.mcps)
+        for role, settings in self.agent.roles.items():
+            for resource_id, names in settings.resource_overrides.items():
+                from agentforge.config.external import AGENT_TOOLS, TOOL_KINDS
+
+                if any(name not in AGENT_TOOLS for name in names):
+                    raise ValueError(f"Role {role} requests a kernel-only or unknown operation")
+                if role in READONLY_ROLES and any(TOOL_KINDS[name] != "read" for name in names):
+                    raise ValueError(f"Read-only role {role} requests a non-read operation")
+                resource = self.external_resources.resources.get(resource_id)
+                if resource and not set(names) <= resource.tools(self.agent.mcps[resource.provider_id]):
+                    raise ValueError(f"Role {role} exceeds the operation ceiling for {resource_id}")
+        return self

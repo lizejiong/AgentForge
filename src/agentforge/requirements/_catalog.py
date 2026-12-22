@@ -8,8 +8,10 @@ from pathlib import Path
 
 from agentforge.config.loader import (
     inspect_repo_commands,
+    load_global_agent_config,
     resolve_org_config_path,
 )
+from agentforge.config.secrets import reject_secret_literal
 from agentforge.kernel.git_manager import GitError, GitManager
 from agentforge.kernel.store import new_id, utc_now_iso
 from agentforge.requirements.models import (
@@ -66,6 +68,7 @@ class RequirementCatalogMixin:
         return saved, slug
 
     def save_project(self, project: BusinessProject) -> BusinessProject:
+        project.external_resources.validate_bindings(load_global_agent_config().mcps)
         repositories: list[Repository] = []
         for repo in project.repositories:
             root = repository_root(repo.path)
@@ -229,7 +232,7 @@ class RequirementCatalogMixin:
         has_usable_input = any(
             source.kind == "image" or bool(source.content.strip()) for source in sources
         )
-        if not has_usable_input:
+        if not has_usable_input and not request.external_doc_refs:
             raise ValueError("请提供需求说明、上传文档或粘贴截图。")
         raw_dir = self.store.root / "sources"
         raw_dir.mkdir(exist_ok=True)
@@ -244,10 +247,14 @@ class RequirementCatalogMixin:
             approved_at = utc_now_iso()
             run_ids = {c.repo_id: new_id("run") for c in candidates if c.role == "write"}
 
+        req_id = new_id("req")
+        for link in request.external_doc_refs:
+            reject_secret_literal(link.doc_url or link.doc_id or "", "external reference")
         created = self.store.create(
             RequirementRecord(
                 **request.model_dump(exclude={"candidates"}),
-                requirement_id=new_id("req"),
+                requirement_id=req_id,
+                lineage_id=req_id,
                 created_at=utc_now_iso(),
                 candidates=candidates,
                 sources=sources,

@@ -50,7 +50,10 @@
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "plan_hash": { "type": "string", "minLength": 1 },
-        "revision": { "type": "integer", "minimum": 1 }
+        "revision": { "type": "integer", "minimum": 1 },
+        "external_env_targets": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+        "external_env_versions": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+        "external_receipt_digests": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } }
       }
     },
     "required_case_ids": {
