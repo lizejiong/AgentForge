@@ -248,7 +248,10 @@ class AgyAdapter(AgentAdapter):
         ]
         for idx, (cmd, ok_label) in enumerate(probes):
             try:
-                result = await run_command(cmd, cwd=Path.cwd(), timeout_sec=_AUTH_PROBE_TIMEOUT_SEC)
+                result = await run_command(
+                    cmd, cwd=Path.cwd(), timeout_sec=_AUTH_PROBE_TIMEOUT_SEC,
+                    sanitize_env=False, use_sandbox=False,
+                )
             except Exception as exc:
                 return False, f"auth status check failed: {exc}"
             if result.timed_out:

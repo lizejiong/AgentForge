@@ -102,11 +102,57 @@ export interface GlobalRolesResponse {
   adapters?: CapabilityMatrix[];
 }
 
+export interface AuthState {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+  csrf_token: string | null;
+  deploy_mode: "local" | "server";
+  instance_name: string;
+  enable_self_pr: boolean;
+  single_password_only?: boolean;
+}
+
+export interface RuntimeSandboxDiag {
+  configured?: string;
+  active_backend?: string;
+  ready?: boolean;
+  detail?: string;
+  test_network_mode?: string;
+}
+
+export interface ConcurrencySlotDiag {
+  limit: number;
+  active: number;
+  waiting: number;
+}
+
+export interface RuntimeConcurrencyDiag {
+  profile?: string;
+  runs?: ConcurrencySlotDiag;
+  worktrees?: ConcurrencySlotDiag;
+  e2e?: ConcurrencySlotDiag;
+}
+
+export interface RuntimeDiagnostic {
+  system: string;
+  python: string;
+  repo_root: string;
+  runner_path: string | null;
+  browser_cache: string | null;
+  tools: Record<string, Record<string, string | null>>;
+  missing_commands: Record<string, string>;
+  unsupported_commands?: Record<string, string>;
+  sandbox?: RuntimeSandboxDiag;
+  concurrency?: RuntimeConcurrencyDiag;
+}
+
 export interface DoctorSnapshot {
   project_id: string;
   project_name: string;
   git_ok: boolean;
   git_detail: string;
+  runtime?: RuntimeDiagnostic | null;
   orig_branch: string | null;
   head_sha: string | null;
   adapters: CapabilityMatrix[];
@@ -423,7 +469,19 @@ declare global {
   }
 }
 
+let runtimeCsrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  runtimeCsrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 function getToken(): string {
+  if (runtimeCsrfToken) return runtimeCsrfToken;
   if (window.__AF_TOKEN__) return window.__AF_TOKEN__;
   const meta = document.querySelector('meta[name="af-token"]');
   return meta?.getAttribute("content") ?? "";
@@ -435,10 +493,14 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     ...(init?.headers as Record<string, string> | undefined),
   };
   if (init?.method && init.method !== "GET") {
-    headers["X-AF-Token"] = getToken();
+    const tok = getToken();
+    if (tok) headers["X-AF-Token"] = tok;
   }
-  const resp = await fetch(url, { ...init, headers });
+  const resp = await fetch(url, { credentials: "same-origin", ...init, headers });
   if (!resp.ok) {
+    if (resp.status === 401 && url !== "/api/auth/login" && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     const body = await resp.text();
     let detail = body;
     try {
@@ -453,6 +515,23 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthMe: async (signal?: AbortSignal): Promise<AuthState> => {
+    const state = await apiFetch<AuthState>("/api/auth/me", { signal });
+    setCsrfToken(state.csrf_token);
+    return state;
+  },
+  login: async (username: string, password: string): Promise<AuthState> => {
+    const state = await apiFetch<AuthState>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    setCsrfToken(state.csrf_token);
+    return state;
+  },
+  logout: async (): Promise<void> => {
+    await apiFetch<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
+    setCsrfToken(null);
+  },
   getDoctor: (signal?: AbortSignal) => apiFetch<DoctorSnapshot>("/api/doctor", { signal }),
   getGlobalRoles: (signal?: AbortSignal) =>
     apiFetch<GlobalRolesResponse>("/api/config/roles", { signal }),

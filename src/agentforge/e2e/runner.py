@@ -86,6 +86,8 @@ class E2eRunner:
     async def execute(
         self, config: E2eRunConfig, *, check_environment: Callable[[], Awaitable[list[ExternalDriftEvidence]]] | None = None,
     ) -> E2eRunSummary:
+        from agentforge.kernel.concurrency import get_resource_limiter
+
         config.output_dir.mkdir(parents=True, exist_ok=True)
         wt_hash = hashlib.sha256(str(config.worktree_path.resolve()).encode("utf-8")).hexdigest()[:16]
         worktree_lease = E2eRunLease(self.store.root / "e2e_locks" / f"wt_{wt_hash}.lock")
@@ -98,6 +100,16 @@ class E2eRunner:
             worktree_lease.release()
             raise
 
+        try:
+            async with get_resource_limiter().e2e_slot():
+                return await self._execute_locked(config, check_environment=check_environment)
+        finally:
+            run_lease.release()
+            worktree_lease.release()
+
+    async def _execute_locked(
+        self, config: E2eRunConfig, *, check_environment: Callable[[], Awaitable[list[ExternalDriftEvidence]]] | None = None,
+    ) -> E2eRunSummary:
         started_at = datetime.now(timezone.utc)
         secrets = _collect_secret_values({**config.env_overrides, **config.dev_server_env})
         cache_dir = config.cache_dir or (config.output_dir / "cache")
@@ -170,7 +182,7 @@ class E2eRunner:
             if (config.worktree_path / "package-lock.json").is_file():
                 install = await run_command(
                     ["npm", "ci", "--no-audit", "--no-fund"], cwd=config.worktree_path,
-                    timeout_sec=int(config.timeout_sec),
+                    timeout_sec=int(config.timeout_sec), sandbox_network="host",
                 )
                 atomic_text(config.output_dir / "npm-install.log", install.stdout + "\n" + install.stderr)
                 if install.exit_code:
@@ -410,8 +422,6 @@ class E2eRunner:
             dev_pgid_clean = dev_term_res is None or dev_term_res.fully_clean
             if proc_reaped and pgid_clean and dev_reaped and dev_pgid_clean:
                 _remove_pid_file(config.output_dir)
-            run_lease.release()
-            worktree_lease.release()
             if run_created:
                 try:
                     cleanup_e2e_artifacts(self.store, config.requirement_id)

@@ -57,10 +57,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - name: Load confined AppArmor profile for container bwrap sandbox
+        run: |
+          if command -v apparmor_parser >/dev/null 2>&1; then
+            sudo apparmor_parser -r -W docker/apparmor-agentforge
+            echo "AGENTFORGE_APPARMOR_PROFILE=agentforge-sandbox" >> "$GITHUB_ENV"
+          fi
       - name: Build and start the Compose deployment
         run: |
           docker compose up -d --build --wait --wait-timeout 90
-          curl -fsS --retry-all-errors --retry 5 --max-time 10 http://127.0.0.1:8767/ >/dev/null
+          curl -fsS --retry-all-errors --retry 5 --max-time 10 http://127.0.0.1:8767/api/healthz >/dev/null
+          docker compose exec -T agentforge python -c 'from agentforge.kernel.sandbox import diagnose_sandbox; d = diagnose_sandbox(); print(d); assert d["ready"] and d["active_backend"] == "bwrap"'
       - name: Run the public acceptance suite as the image user
         run: |
           container=$(docker compose ps -q agentforge)

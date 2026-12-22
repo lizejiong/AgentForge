@@ -68,7 +68,9 @@ async def _probe_bundled_sandbox(binary: Path) -> str | None:
             str(binary), "--sandbox", "read-only", "sandbox", "--", "/bin/cat", "probe.txt",
         ]
         try:
-            result = await run_command(command, cwd=workspace, timeout_sec=5)
+            result = await run_command(
+                command, cwd=workspace, timeout_sec=5, sanitize_env=False, use_sandbox=False
+            )
         except OSError as exc:
             return f"Codex 文件沙箱无法启动：{exc}"
         if result.exit_code == 0 and result.stdout == expected:

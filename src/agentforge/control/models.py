@@ -153,6 +153,8 @@ class RuntimeDiagnostic(BaseModel):
     tools: dict[str, dict[str, str | None]]
     missing_commands: dict[str, str]
     unsupported_commands: dict[str, str] = Field(default_factory=dict)
+    sandbox: dict[str, Any] = Field(default_factory=dict)
+    concurrency: dict[str, Any] = Field(default_factory=dict)
 
 
 class DoctorSnapshot(BaseModel):

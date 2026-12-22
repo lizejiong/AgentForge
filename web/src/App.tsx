@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { api, setUnauthorizedHandler, type AuthState } from "./api/client";
 import { BrandMark, IconArrowLeft, IconMoon, IconSun } from "./components/Icons";
+import { LoginView } from "./components/LoginView";
 import { RequirementsPage } from "./pages/RequirementsPage";
 import { RequirementWorkspace } from "./pages/RequirementWorkspace";
 import { RunWorkspace } from "./pages/RunWorkspace";
@@ -30,6 +32,7 @@ export function App() {
   const [selection, setSelection] = useState(selectionFromUrl);
   const { runId, requirementId } = selection;
   const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [auth, setAuth] = useState<AuthState | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -39,6 +42,40 @@ export function App() {
       // Ignore storage restriction.
     }
   }, [theme]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    api
+      .getAuthMe(abort.signal)
+      .then((state) => {
+        if (!abort.signal.aborted) setAuth(state);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) {
+          setAuth({
+            auth_enabled: false,
+            authenticated: true,
+            username: "web-user",
+            csrf_token: null,
+            deploy_mode: "local",
+            instance_name: "AgentForge",
+            enable_self_pr: true,
+          });
+        }
+      });
+    return () => abort.abort();
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuth((prev) =>
+        prev
+          ? { ...prev, auth_enabled: true, authenticated: false, username: null, csrf_token: null }
+          : prev,
+      );
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
     const update = () => setSelection(selectionFromUrl());
@@ -74,6 +111,23 @@ export function App() {
     });
   };
 
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      setAuth((prev) =>
+        prev ? { ...prev, authenticated: false, username: null, csrf_token: null } : prev,
+      );
+    }
+  };
+
+  if (auth && auth.auth_enabled && !auth.authenticated) {
+    return <LoginView auth={auth} onAuthenticated={setAuth} />;
+  }
+
+  const deployMode = auth?.deploy_mode ?? "local";
+  const brandTag = deployMode === "server" ? "SERVER" : "LOCAL";
+
   return (
     <>
       <header className="app-bar">
@@ -88,8 +142,8 @@ export function App() {
               }}
             >
               <BrandMark size={22} />
-              <span>AgentForge</span>
-              <span className="brand-tag">LOCAL</span>
+              <span>{auth?.instance_name || "AgentForge"}</span>
+              <span className="brand-tag">{brandTag}</span>
             </a>
             {(runId || requirementId) && (
               <>
@@ -109,6 +163,18 @@ export function App() {
             )}
           </div>
           <div className="app-bar-right">
+            {auth?.auth_enabled && auth.username && (
+              <div className="app-user-chip">
+                <span className="muted">{auth.username}</span>
+                <button
+                  type="button"
+                  className="ghost compact"
+                  onClick={() => void handleLogout()}
+                >
+                  退出
+                </button>
+              </div>
+            )}
             <button
               type="button"
               className="ghost icon-btn"
@@ -122,7 +188,11 @@ export function App() {
         </div>
       </header>
       <main className="app-main">
-        {runId ? (
+        {!auth ? (
+          <section className="panel">
+            <p className="empty-state">正在连接控制台…</p>
+          </section>
+        ) : runId ? (
           <RunWorkspace key={runId} runId={runId} />
         ) : requirementId ? (
           <RequirementWorkspace
@@ -131,7 +201,10 @@ export function App() {
             openRequirement={openRequirement}
           />
         ) : (
-          <RequirementsPage onSelectRequirement={openRequirement} />
+          <RequirementsPage
+            deployMode={deployMode}
+            onSelectRequirement={openRequirement}
+          />
         )}
       </main>
     </>

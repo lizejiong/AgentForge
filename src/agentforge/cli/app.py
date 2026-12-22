@@ -269,21 +269,37 @@ def clean(run_id: Optional[str] = typer.Argument(None), repo: Optional[Path] = t
 
 @app.command()
 def ui(
-    port: int = typer.Option(8765, "--port", help="本地监听端口（仅绑定 127.0.0.1）"),
+    host: str = typer.Option("127.0.0.1", "--host", help="监听地址（默认 127.0.0.1；单机远程可设为 0.0.0.0）"),
+    port: int = typer.Option(8765, "--port", help="监听端口"),
+    public_url: Optional[str] = typer.Option(None, "--public-url", help="对外访问 URL（加入 Origin 白名单）"),
     no_open: bool = typer.Option(False, "--no-open", help="启动后不自动打开浏览器"),
     repo: Optional[Path] = typer.Option(None),
 ) -> None:
-    """启动单机本地 Web 控制台（仅监听 127.0.0.1，与 CLI 共用执行器）。"""
+    """启动 Web 控制台（默认 127.0.0.1 本地模式，可通过环境变量切换单机服务模式）。"""
+    from agentforge.requirements.store import RequirementStore
+    from agentforge.server.runtime import load_runtime_config
+
+    req_store = RequirementStore()
+    runtime = load_runtime_config(port=port, host=host, public_url=public_url, hub_root=req_store.root)
     ctrl = WorkflowController(repo_root=(repo or Path.cwd()).resolve(), surface="web")
-    fastapi_app = create_app(ctrl, port=port)
-    url = f"http://127.0.0.1:{port}"
-    console.print(f"[bold green]AgentForge 本地控制台已启动[/bold green]：{url}（仅本机 127.0.0.1 可访问）")
-    if not no_open:
+    fastapi_app = create_app(ctrl, port=port, requirement_store=req_store, runtime=runtime)
+    display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = runtime.public_url or f"http://{display_host}:{port}"
+    mode_desc = f"模式：{runtime.deploy_mode}，认证：{runtime.auth_mode}"
+    console.print(f"[bold green]AgentForge 控制台已启动[/bold green]：{url}（{mode_desc}）")
+    if not no_open and host == "127.0.0.1":
         try:
             webbrowser.open(url)
         except Exception:
             pass
-    uvicorn.run(fastapi_app, host="127.0.0.1", port=port, log_level="info")
+    uvicorn.run(
+        fastapi_app,
+        host=host,
+        port=port,
+        log_level="info",
+        proxy_headers=runtime.trust_proxy,
+        forwarded_allow_ips="*" if runtime.trust_proxy else None,
+    )
 
 
 def main() -> None:

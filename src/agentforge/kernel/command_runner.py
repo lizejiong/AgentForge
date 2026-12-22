@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,13 @@ from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
 from agentforge.kernel import process
 from agentforge.kernel.redactor import redact_text, truncate_excerpt
+from agentforge.kernel.sandbox import (
+    SandboxNetworkMode,
+    apply_sandbox_cache_env,
+    build_command_sandbox_spec,
+    build_sanitized_command_env,
+    resolve_sandbox_backend,
+)
 
 
 @dataclass
@@ -38,19 +46,44 @@ async def run_command(
     cwd: Path,
     timeout_sec: int = 600,
     env_extra: dict[str, str] | None = None,
+    *,
+    sanitize_env: bool = True,
+    use_sandbox: bool = True,
+    sandbox_writable_paths: Sequence[Path] = (),
+    sandbox_readonly_paths: Sequence[Path] = (),
+    sandbox_network: SandboxNetworkMode | None = None,
 ) -> RawCommandResult:
-    """Execute a command in its own process group with timeout protection and close_fds=True."""
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
+    """Execute a command in its own process group with optional sandbox and env whitelist."""
+    if sanitize_env:
+        env = build_sanitized_command_env(os.environ, env_extra)
+    else:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        env = without_provider_credentials(env)
+
+    launch_argv = list(argv)
+    if use_sandbox:
+        backend = resolve_sandbox_backend()
+        if backend.name != "off":
+            if backend.name == "bwrap":
+                apply_sandbox_cache_env(env)
+            launch_argv = process.resolve_argv(launch_argv, env=env, cwd=cwd)
+            spec = build_command_sandbox_spec(
+                cwd,
+                writable_paths=sandbox_writable_paths,
+                readonly_paths=sandbox_readonly_paths,
+                network_mode=sandbox_network,
+            )
+            launch_argv = backend.wrap_command(launch_argv, spec)
 
     start = time.monotonic()
     proc = await process.spawn(
-        *argv,
+        *launch_argv,
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=without_provider_credentials(env),
+        env=env,
         close_fds=True,
     )
 
@@ -335,8 +368,14 @@ class CommandRunner:
             # Tier 1: Explicit config (must verify report file is freshly generated in THIS run)
             if cfg.format != "auto" and cfg.output_path:
                 out_file = (cwd / cfg.output_path) if not Path(cfg.output_path).is_absolute() else Path(cfg.output_path)
+                out_file.parent.mkdir(parents=True, exist_ok=True)
                 removed_before, prior_snapshot = _prepare_explicit_report(out_file, cwd)
-                raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                raw_res = await run_command(
+                    test_cmd,
+                    cwd=cwd,
+                    timeout_sec=self.timeout_sec,
+                    sandbox_writable_paths=(out_file.parent,),
+                )
 
                 if _is_fresh_explicit_report(out_file, removed_before, prior_snapshot):
                     if cfg.format == "junit":
@@ -364,7 +403,9 @@ class CommandRunner:
                 if direct_kind == "pytest" and not any(arg.startswith("--junitxml") for arg in test_cmd):
                     xml_out = tmp_path / "junit.xml"
                     aug_cmd = [*test_cmd, f"--junitxml={xml_out}"]
-                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    raw_res = await run_command(
+                        aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec, sandbox_writable_paths=(tmp_path,)
+                    )
                     cases = parse_junit_xml(xml_out)
                     parse_mode = "pytest_junit" if cases else "raw_output"
                 elif direct_kind == "go_test" and "-json" not in test_cmd:
@@ -375,13 +416,17 @@ class CommandRunner:
                 elif direct_kind == "vitest" and not any(arg.startswith("--reporter") for arg in test_cmd):
                     xml_out = tmp_path / "vitest-junit.xml"
                     aug_cmd = [*test_cmd, "--reporter=junit", f"--outputFile={xml_out}"]
-                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    raw_res = await run_command(
+                        aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec, sandbox_writable_paths=(tmp_path,)
+                    )
                     cases = parse_junit_xml(xml_out)
                     parse_mode = "vitest_junit" if cases else "raw_output"
                 elif direct_kind == "jest" and "--json" not in test_cmd:
                     json_out = tmp_path / "jest.json"
                     aug_cmd = [*test_cmd, "--json", f"--outputFile={json_out}"]
-                    raw_res = await run_command(aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+                    raw_res = await run_command(
+                        aug_cmd, cwd=cwd, timeout_sec=self.timeout_sec, sandbox_writable_paths=(tmp_path,)
+                    )
                     cases = parse_jest_json(json_out)
                     parse_mode = "jest_json" if cases else "raw_output"
                 else:
@@ -397,7 +442,9 @@ class CommandRunner:
         e2e_status = "NotApplicable"
         e2e_summary = ""
         if e2e_cmd:
-            e2e_res = await run_command(e2e_cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+            e2e_res = await run_command(
+                e2e_cmd, cwd=cwd, timeout_sec=self.timeout_sec, sandbox_network="host"
+            )
             e2e_status = "Passed" if (e2e_res.exit_code == 0 and not e2e_res.timed_out) else "Failed"
             e2e_combined = (e2e_res.stdout + ("\n" + e2e_res.stderr if e2e_res.stderr else "")).strip()
             e2e_summary = truncate_excerpt(e2e_combined, max_bytes=2048)

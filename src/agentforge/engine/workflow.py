@@ -15,9 +15,10 @@ from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentForgeConfig
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
+from agentforge.kernel.concurrency import get_resource_limiter
 from agentforge.kernel.external_store import ExternalStore
 from agentforge.kernel.git_manager import GitManager
-from agentforge.kernel.lock import RunLock
+from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
 from agentforge.kernel.reconciler import Reconciler
 from agentforge.kernel.store import EventLog, RunRecord, StateStore
 from agentforge.reviews.report import source_revision
@@ -115,12 +116,38 @@ class WorkflowEngine:
         extra_state: dict[str, Any] | None = None,
         proceed_from_hitl: bool = False,
     ) -> RunRecord:
-        """Acquire exclusive RunLock, reconcile state, and drive the pipeline forward."""
+        """Acquire global run slot and exclusive RunLock, reconcile state, and drive the pipeline."""
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"Run not found: {run_id}")
 
+        insp = inspect_run_lock(self.run_lock_file(run.run_slug), self.store, run_id)
+        if insp.locked:
+            raise RunLockBusyError(
+                run_id=run_id, owner_pid=insp.owner_pid, possibly_stuck=insp.possibly_stuck
+            )
+
         event_log = EventLog(self.event_log_path(run.run_slug), run_id=run_id)
+        async with get_resource_limiter().run_slot(event_log=event_log):
+            return await self._execute_run_locked(
+                run_id,
+                event_log=event_log,
+                extra_state=extra_state,
+                proceed_from_hitl=proceed_from_hitl,
+            )
+
+    async def _execute_run_locked(
+        self,
+        run_id: str,
+        *,
+        event_log: EventLog,
+        extra_state: dict[str, Any] | None = None,
+        proceed_from_hitl: bool = False,
+    ) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+
         lock = RunLock(
             lock_file=self.run_lock_file(run.run_slug),
             store=self.store,

@@ -602,9 +602,33 @@ export interface RequirementStatus {
   e2e_acceptance?: E2eAcceptanceSummary;
 }
 
+export interface RequirementJob {
+  job_id: string;
+  requirement_id: string;
+  kind: "analyze" | "td" | "integration_feedback";
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+}
+
 const urlFor = (id: string, path = "") => `/api/requirements/${encodeURIComponent(id)}${path}`;
 const post = (id: string, path: string, body?: object) =>
   apiFetch<RequirementStatus>(urlFor(id, path), { method: "POST", body: body && JSON.stringify(body) });
+
+async function waitForRequirementJob(id: string, jobId: string): Promise<RequirementStatus> {
+  while (true) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1200));
+    const { jobs } = await apiFetch<{ jobs: RequirementJob[] }>(urlFor(id, "/jobs"));
+    const match = jobs.find((item) => item.job_id === jobId);
+    if (!match || match.status === "completed") {
+      return apiFetch<RequirementStatus>(urlFor(id));
+    }
+    if (match.status === "failed") {
+      throw new Error(match.error || "后台任务执行失败。");
+    }
+  }
+}
 
 export const requirementsApi = {
   projects: (signal?: AbortSignal) => apiFetch<ProjectsResponse>("/api/business-projects", { signal }),
@@ -636,34 +660,55 @@ export const requirementsApi = {
     files.forEach((file) => body.append("files", file));
     return apiFetch<RequirementStatus>("/api/requirements", { method: "POST", body });
   },
-  analyze: (id: string, feedback?: string, images?: File[]) => {
+  analyze: async (id: string, feedback?: string, images?: File[]): Promise<RequirementStatus> => {
+    let payload: RequirementStatus | { job?: RequirementJob; status?: RequirementStatus };
     if (images && images.length > 0) {
       const body = new FormData();
       if (feedback?.trim()) body.set("feedback", feedback.trim());
       images.forEach((img) => body.append("images", img));
-      return apiFetch<RequirementStatus>(urlFor(id, "/analyze"), { method: "POST", body });
+      payload = await apiFetch(urlFor(id, "/analyze?background=true"), { method: "POST", body });
+    } else {
+      payload = await apiFetch(urlFor(id, "/analyze?background=true"), {
+        method: "POST",
+        body: JSON.stringify(feedback?.trim() ? { feedback: feedback.trim() } : {}),
+      });
     }
-    return post(id, "/analyze", feedback?.trim() ? { feedback: feedback.trim() } : undefined);
+    if ("job" in payload && payload.job) {
+      return waitForRequirementJob(id, payload.job.job_id);
+    }
+    return payload as RequirementStatus;
   },
   savePlan: (id: string, plan: DeliveryPlan) =>
     apiFetch<RequirementStatus>(urlFor(id, "/plan"), {
       method: "PUT",
       body: JSON.stringify(plan),
     }),
-  generateTd: (id: string, feedback?: string, images?: File[]) => {
+  generateTd: async (id: string, feedback?: string, images?: File[]): Promise<RequirementStatus> => {
+    let payload: RequirementStatus | { job?: RequirementJob; status?: RequirementStatus };
     if (images && images.length > 0) {
       const body = new FormData();
       if (feedback?.trim()) body.set("feedback", feedback.trim());
       images.forEach((img) => body.append("images", img));
-      return apiFetch<RequirementStatus>(urlFor(id, "/td"), { method: "POST", body });
+      payload = await apiFetch(urlFor(id, "/td?background=true"), { method: "POST", body });
+    } else {
+      payload = await apiFetch(urlFor(id, "/td?background=true"), {
+        method: "POST",
+        body: JSON.stringify(feedback?.trim() ? { feedback: feedback.trim() } : {}),
+      });
     }
-    return post(id, "/td", feedback?.trim() ? { feedback: feedback.trim() } : undefined);
+    if ("job" in payload && payload.job) {
+      return waitForRequirementJob(id, payload.job.job_id);
+    }
+    return payload as RequirementStatus;
   },
   saveTd: (id: string, tdMarkdown: string) =>
     apiFetch<RequirementStatus>(urlFor(id, "/td"), {
       method: "PUT",
       body: JSON.stringify({ td_markdown: tdMarkdown }),
     }),
+  listJobs: (id: string, signal?: AbortSignal) =>
+    apiFetch<{ jobs: RequirementJob[] }>(urlFor(id, "/jobs"), { signal }),
+  waitForJob: (id: string, jobId: string) => waitForRequirementJob(id, jobId),
   approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
   dispatch: (id: string) => post(id, "/run"),
   revise: (id: string) => post(id, "/revise"),
@@ -679,18 +724,32 @@ export const requirementsApi = {
   test: (id: string, acId: string) => post(id, `/checks/${encodeURIComponent(acId)}`),
   approveIntegration: (id: string, note = "") =>
     post(id, "/integration/approve", note.trim() ? { note: note.trim() } : {}),
-  submitIntegrationFeedback: (id: string, description: string, logs = "", images?: File[]) => {
+  submitIntegrationFeedback: async (
+    id: string,
+    description: string,
+    logs = "",
+    images?: File[],
+  ): Promise<RequirementStatus> => {
+    let payload: RequirementStatus | { job?: RequirementJob; status?: RequirementStatus };
     if (images && images.length > 0) {
       const body = new FormData();
       body.set("description", description);
       if (logs.trim()) body.set("logs", logs.trim());
       images.forEach((img) => body.append("images", img));
-      return apiFetch<RequirementStatus>(urlFor(id, "/integration/feedback"), {
+      payload = await apiFetch(urlFor(id, "/integration/feedback?background=true"), {
         method: "POST",
         body,
       });
+    } else {
+      payload = await apiFetch(urlFor(id, "/integration/feedback?background=true"), {
+        method: "POST",
+        body: JSON.stringify({ description, logs }),
+      });
     }
-    return post(id, "/integration/feedback", { description, logs });
+    if ("job" in payload && payload.job) {
+      return waitForRequirementJob(id, payload.job.job_id);
+    }
+    return payload as RequirementStatus;
   },
   dispatchIntegrationFix: (
     id: string,

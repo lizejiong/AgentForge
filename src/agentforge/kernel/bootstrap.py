@@ -6,9 +6,14 @@ import os
 import subprocess
 from pathlib import Path
 
-from agentforge.config.loader import without_provider_credentials
 from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.process import resolve_argv
+from agentforge.kernel.sandbox import (
+    apply_sandbox_cache_env,
+    build_command_sandbox_spec,
+    build_sanitized_command_env,
+    resolve_sandbox_backend,
+)
 
 
 def bootstrap_commands(commands: list[list[str]], cwd: Path, git_dir: Path | None) -> None:
@@ -16,8 +21,15 @@ def bootstrap_commands(commands: list[list[str]], cwd: Path, git_dir: Path | Non
     marker = git_dir / "af-bootstrap-commands.sha256" if git_dir is not None else None
     if marker is not None and marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
         return
+    env = build_sanitized_command_env(os.environ)
+    backend = resolve_sandbox_backend()
+    if backend.name == "bwrap":
+        apply_sandbox_cache_env(env)
+    spec = build_command_sandbox_spec(cwd, network_mode="host")
     for command in commands:
-        result = subprocess.run(resolve_argv(command, cwd=cwd), cwd=cwd, capture_output=True, text=True, timeout=600, env=without_provider_credentials(os.environ.copy()))
+        resolved = resolve_argv(command, env=env, cwd=cwd)
+        launch = backend.wrap_command(resolved, spec)
+        result = subprocess.run(launch, cwd=cwd, capture_output=True, text=True, timeout=600, env=env)
         if result.returncode:
             raise RuntimeError(f"worktree_bootstrap command failed ({command!r}): {result.stderr.strip()}")
     if marker is not None:

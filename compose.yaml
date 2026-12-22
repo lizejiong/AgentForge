@@ -3,37 +3,90 @@ services:
     build:
       context: .
       target: "${AGENTFORGE_IMAGE_TARGET:-e2e}"
+      args:
+        INSTALL_CODEX: "${INSTALL_CODEX:-1}"
+        INSTALL_CLAUDE: "${INSTALL_CLAUDE:-1}"
+        INSTALL_AGY: "${INSTALL_AGY:-1}"
     init: true
+    restart: unless-stopped
     image: "agentforge:${AGENTFORGE_IMAGE_TARGET:-e2e}"
-    platform: linux/amd64
     ports:
-      - "127.0.0.1:${AGENTFORGE_PORT:-8767}:8767"
+      - "${AGENTFORGE_BIND_HOST:-127.0.0.1}:${AGENTFORGE_PORT:-8767}:8767"
+    env_file:
+      - path: .env
+        required: false
     environment:
+      AGENTFORGE_DEPLOY_MODE: "${AGENTFORGE_DEPLOY_MODE:-server}"
+      AGENTFORGE_INSTANCE_NAME: "${AGENTFORGE_INSTANCE_NAME:-AgentForge}"
+      AGENTFORGE_HOST: "0.0.0.0"
+      AGENTFORGE_LISTEN_PORT: "8767"
       AGENTFORGE_PORT: "${AGENTFORGE_PORT:-8767}"
-      AGENTFORGE_REPO_ROOT: "${AGENTFORGE_REPO_ROOT:-/workspace}"
+      AGENTFORGE_PUBLIC_URL: "${AGENTFORGE_PUBLIC_URL:-}"
+      AGENTFORGE_ALLOWED_ORIGINS: "${AGENTFORGE_ALLOWED_ORIGINS:-}"
+      AGENTFORGE_TRUST_PROXY: "${AGENTFORGE_TRUST_PROXY:-true}"
+      AGENTFORGE_AUTH_MODE: "${AGENTFORGE_AUTH_MODE:-off}"
+      AGENTFORGE_USERS: "${AGENTFORGE_USERS:-}"
+      AGENTFORGE_ACCESS_PASSWORD: "${AGENTFORGE_ACCESS_PASSWORD:-}"
+      AGENTFORGE_API_TOKEN: "${AGENTFORGE_API_TOKEN:-}"
+      AGENTFORGE_SESSION_SECRET: "${AGENTFORGE_SESSION_SECRET:-}"
+      AGENTFORGE_HUB: "${AGENTFORGE_HUB:-/data/agentforge/hub}"
+      AGENTFORGE_REPO_ROOT: "${AGENTFORGE_REPO_ROOT:-/data/agentforge/repos}"
+      AGENTFORGE_ALLOWED_REPO_ROOTS: "${AGENTFORGE_ALLOWED_REPO_ROOTS:-/data/agentforge/repos:/workspace}"
+      AGENTFORGE_RESOURCE_PROFILE: "${AGENTFORGE_RESOURCE_PROFILE:-light}"
+      AGENTFORGE_SANDBOX_BACKEND: "${AGENTFORGE_SANDBOX_BACKEND:-bwrap}"
+      AGENTFORGE_SANDBOX_TEST_NET: "${AGENTFORGE_SANDBOX_TEST_NET:-none}"
+      AGENTFORGE_ENABLE_SELF_PR: "${AGENTFORGE_ENABLE_SELF_PR:-false}"
+      AGENTFORGE_AUTO_RESUME_ON_RESTART: "${AGENTFORGE_AUTO_RESUME_ON_RESTART:-false}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
+      CODEX_API_KEY: "${CODEX_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GH_TOKEN: "${GH_TOKEN:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-}"
     volumes:
+      - hub_data:/data/agentforge/hub
+      - repos_data:/data/agentforge/repos
+      - claude_creds:/home/agentforge/.claude
+      - codex_creds:/home/agentforge/.codex
+      - gemini_creds:/home/agentforge/.gemini
+      - gh_creds:/home/agentforge/.config/gh
+      - ssh_creds:/home/agentforge/.ssh
+      # Legacy acceptance/workspace compatibility mounts
       - checkout:/workspace
       - delivery:/tmp/af-demo
-      - codex:/home/agentforge/.codex
-      - gemini:/home/agentforge/.gemini
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8767/"]
-      interval: 3s
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8767/api/healthz"]
+      interval: 5s
       timeout: 3s
       retries: 20
-    shm_size: 512m
+    shm_size: "${AGENTFORGE_SHM_SIZE:-512m}"
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
       - seccomp:./docker/seccomp.json
+      - "apparmor:${AGENTFORGE_APPARMOR_PROFILE:-unconfined}"
 
 volumes:
+  hub_data:
+    name: "${AGENTFORGE_DATA_VOLUME:-agentforge-hub-data}"
+  repos_data:
+    name: "${AGENTFORGE_REPOS_VOLUME:-agentforge-repos}"
+  claude_creds:
+    name: "${AGENTFORGE_CLAUDE_VOLUME:-agentforge-claude-creds}"
+  codex_creds:
+    name: "${AGENTFORGE_CODEX_VOLUME:-agentforge-codex-creds}"
+  gemini_creds:
+    name: "${AGENTFORGE_GEMINI_VOLUME:-agentforge-gemini-creds}"
+  gh_creds:
+    name: "${AGENTFORGE_GH_VOLUME:-agentforge-gh-creds}"
+  ssh_creds:
+    name: "${AGENTFORGE_SSH_VOLUME:-agentforge-ssh-creds}"
   checkout:
     name: "${AGENTFORGE_CHECKOUT_VOLUME:-agentforge-checkout}"
   delivery:
-    name: "${AGENTFORGE_DATA_VOLUME:-agentforge-console-data}"
-  codex:
-    name: "${AGENTFORGE_CODEX_VOLUME:-agentforge-console-codex}"
-  gemini:
-    name: "${AGENTFORGE_GEMINI_VOLUME:-agentforge-console-gemini}"
+    name: "${AGENTFORGE_DEMO_VOLUME:-agentforge-demo-data}"
