@@ -360,6 +360,20 @@ class WorkflowEngine:
                     )
                 return self.store.get_run(ctx.run.run_id) or ctx.run
 
+        # Standalone evidence is complete; requirement-owned leases must survive
+        # child completion until the requirement itself is accepted or canceled.
+        if not ctx.extra_state.get("requirement_id") and ctx.config.external_resources.resources:
+            gate = make_gate(self.store, ctx.config, event_log, ctx.extra_state.get("external_hub_root"))
+            credentials = ctx.extra_state.get("external_credentials", {})
+            for resource in ctx.config.external_resources.resources.values():
+                try:
+                    await gate.leases.release(
+                        gate.client, resource, ctx.run.run_id,
+                        ephemeral=credentials.get(resource.resource_id),
+                    )
+                except RuntimeError:
+                    event_log.append("external.lease_release_pending", payload={"resource_id": resource.resource_id})
+
         # All stages finished!
         final_run = self.store.update_run(
             ctx.run.run_id,

@@ -119,7 +119,10 @@ class ExternalTestLeases:
                 )
             return receipt["lease_token"]
 
-    async def release(self, client: McpClient, resource: ProjectExternalResource, owner: str) -> None:
+    async def release(
+        self, client: McpClient, resource: ProjectExternalResource, owner: str,
+        *, ephemeral: dict[str, str] | None = None,
+    ) -> None:
         if resource.test is None or resource.test.isolation_mode != "shared_lease":
             return
         key = resource.test.physical_target_key
@@ -132,7 +135,7 @@ class ExternalTestLeases:
                     resource, "af_release_lease", {
                         "physical_target_key": key, "owner_id": owner, "ttl_sec": _TTL,
                         "lease_token": row["lease_token"],
-                    }, scope="test_apply",
+                    }, scope="test_apply", ephemeral=ephemeral,
                 )
             with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
                 conn.execute(
