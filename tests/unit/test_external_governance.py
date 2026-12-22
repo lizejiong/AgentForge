@@ -197,6 +197,88 @@ async def test_approval_versions_lease_and_rollback(tmp_path, external_config):
     assert (await client.call(resource, "af_inspect", {}))["state_summary"]["values"] == {}
 
 
+@pytest.mark.parametrize("mode", ["standalone", "requirement", "ephemeral", "release_failure"])
+async def test_completed_run_shared_test_lease_scope(tmp_path, monkeypatch, external_config, mode):
+    from agentforge.control.controller import WorkflowController
+    from agentforge.stages._external import make_gate, owner_id
+    from tests.integration.helpers import create_run, init_sample_git_repo
+
+    _, governance = external_config
+    resource = governance.resources["settings"]
+    hub = tmp_path / "hub"
+    monkeypatch.setenv("AGENTFORGE_HUB", str(hub))
+    monkeypatch.setenv("AGENTFORGE_REVIEW_DB", str(tmp_path / "reviews.db"))
+    org = tmp_path / "org.yaml"
+    raw = yaml.safe_load(org.read_text(encoding="utf-8"))
+    raw["external_resources"] = governance.model_dump(mode="json")
+    org.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    repo = init_sample_git_repo(tmp_path)
+    ctrl = WorkflowController(repo)
+    leases = ExternalTestLeases(hub)
+    completed_stages = []
+    requirement_id = "req_1" if mode == "requirement" else None
+    extra_state = {}
+    if mode == "ephemeral":
+        monkeypatch.delenv("OPENAI_API_KEY")
+        extra_state["external_credentials"] = {"settings": {"OPENAI_API_KEY": "test-ephemeral-fixture"}}
+    if mode == "release_failure":
+        call = McpClient.call
+
+        async def failing_release(client, resource, tool, arguments, **kwargs):
+            if tool == "af_release_lease":
+                raise McpOperationError("ERR_UPSTREAM_TIMEOUT", "fixture release failure")
+            return await call(client, resource, tool, arguments, **kwargs)
+
+        monkeypatch.setattr(McpClient, "call", failing_release)
+
+    async def stage2(_ctx):
+        pass
+
+    async def stage3(ctx):
+        # Stub the agent stages, not the workflow, journal or MCP lease provider.
+        gate = make_gate(ctx.store, ctx.config, ctx.event_log, str(hub))
+        owner = owner_id(ctx)
+        await gate.leases.acquire(
+            gate.client, resource, owner, ctx.run.run_id,
+            ephemeral=ctx.extra_state.get("external_credentials", {}).get(resource.resource_id),
+        )
+        assert gate.leases.check(resource, owner)
+        with pytest.raises(McpOperationError, match="ERR_LEASE_CONFLICT"):
+            await gate.leases.acquire(gate.client, resource, "other_owner", "other_run")
+        completed_stages.append(ctx.run.run_id)
+
+    monkeypatch.setattr("agentforge.engine.workflow.run_stage2", stage2)
+    monkeypatch.setattr("agentforge.engine.workflow.run_stage3", stage3)
+    first = create_run(ctrl, "manual", "first-lease")
+    engine = ctrl._engine_for_run(first)
+    metadata = engine.load_run_meta(first.run_slug)
+    if requirement_id:
+        metadata["requirement_id"] = requirement_id
+    engine.save_run_meta(first.run_slug, metadata)
+
+    assert (await ctrl.execute_run(first.run_id, extra_state=extra_state)).status == "COMPLETED"
+    assert completed_stages == [first.run_id]
+    events = EventLog(engine.event_log_path(first.run_slug), run_id=first.run_id)
+    pending = [event for event in events.read_since() if event.event_type == "external.lease_release_pending"]
+    if mode == "release_failure":
+        assert leases.check(resource, first.run_id)
+        assert [event.payload["resource_id"] for event in pending] == ["settings"]
+    elif requirement_id:
+        # A requirement's environment is still evidence after a child finishes.
+        assert leases.check(resource, requirement_id)
+        assert not pending
+        gate = make_gate(ctrl.store, engine._role_resolver(metadata).config, events, str(hub))
+        with pytest.raises(McpOperationError, match="ERR_LEASE_CONFLICT"):
+            await leases.acquire(gate.client, resource, "next_owner", "next_run")
+    else:
+        assert not pending
+        assert leases.lookup(resource.test.physical_target_key) is None
+        second = create_run(ctrl, "manual", "second-lease")
+        assert (await ctrl.execute_run(second.run_id, extra_state=extra_state)).status == "COMPLETED"
+        assert completed_stages == [first.run_id, second.run_id]
+        assert leases.lookup(resource.test.physical_target_key) is None
+
+
 def _record(*, version=1, previous=None) -> RequirementRecord:
     return RequirementRecord(
         requirement_id=f"req_{version}", lineage_id="lineage", title="Refund limit",
