@@ -1,0 +1,16 @@
+# AgentForge 单机 HTTPS 反向代理示例（Caddy，自动签发 Let's Encrypt 证书，原生支持 SSE）
+# 用法：将域名改为你的实际域名，确保 .env 中 AGENTFORGE_PUBLIC_URL=https://agentforge.example.com
+# 与 AGENTFORGE_TRUST_PROXY=true 一致。
+
+agentforge.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8767 {
+        # SSE 实时事件流立即刷新，禁止缓冲
+        flush_interval -1
+        transport http {
+            read_timeout 10m
+            write_timeout 10m
+        }
+    }
+}

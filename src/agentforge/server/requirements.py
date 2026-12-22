@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from agentforge.config.loader import build_role_resolver
@@ -18,6 +18,8 @@ from agentforge.requirements.models import (
     RequirementRequest,
 )
 from agentforge.server._e2e_routes import register_e2e_routes
+from agentforge.server.jobs import JobConflictError, RequirementJobManager
+from agentforge.server.runtime import ServerRuntimeConfig
 from agentforge.server.sse import stream_run_events
 
 
@@ -55,18 +57,24 @@ class DispatchIntegrationFixRequest(BaseModel):
     sync: bool = False
 
 
-
 @contextmanager
 def _errors() -> Iterator[None]:
     try:
         yield
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except JobConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
 
-def build_requirement_router(controller: RequirementController) -> APIRouter:
+def build_requirement_router(
+    controller: RequirementController,
+    *,
+    jobs: RequirementJobManager | None = None,
+    runtime: ServerRuntimeConfig | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/api")
 
     @router.get("/business-projects")
@@ -76,6 +84,9 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
     @router.put("/business-projects")
     def save_project(project: BusinessProject):
         with _errors():
+            if runtime is not None:
+                for repo in project.repositories:
+                    runtime.validate_repo_path_allowed(repo.path)
             return controller.save_project(project)
 
     @router.post("/business-projects/default")
@@ -186,27 +197,52 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
             },
         )
 
-    @router.post("/requirements/{requirement_id}/analyze")
-    async def analyze(requirement_id: str, request: Request):
+    async def _parse_feedback_images(request: Request) -> tuple[str, list[tuple[str, bytes]]]:
+        feedback = ""
+        images: list[tuple[str, bytes]] = []
+        if "multipart/form-data" in request.headers.get("content-type", "").lower():
+            form = await request.form()
+            try:
+                feedback = str(form.get("feedback") or "")
+                for key in ("images", "files"):
+                    for item in form.getlist(key):
+                        if hasattr(item, "read"):
+                            images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
+            finally:
+                await form.close()
+        else:
+            raw_body = await request.body()
+            if raw_body.strip():
+                feedback = AnalyzeRequest.model_validate_json(raw_body).feedback
+        return feedback, images
+
+    @router.get("/requirements/{requirement_id}/jobs")
+    def requirement_jobs(requirement_id: str):
         with _errors():
-            feedback = ""
-            images: list[tuple[str, bytes]] = []
-            content_type = request.headers.get("content-type", "").lower()
-            if "multipart/form-data" in content_type:
-                form = await request.form()
-                try:
-                    feedback = str(form.get("feedback") or "")
-                    for key in ("images", "files"):
-                        for item in form.getlist(key):
-                            if hasattr(item, "read"):
-                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
-                finally:
-                    await form.close()
-            else:
-                raw_body = await request.body()
-                if raw_body.strip():
-                    parsed = AnalyzeRequest.model_validate_json(raw_body)
-                    feedback = parsed.feedback
+            controller.store.get(requirement_id)
+            items = jobs.list_for_requirement(requirement_id) if jobs is not None else []
+            return {"jobs": [j.model_dump(mode="json") for j in items]}
+
+    @router.post("/requirements/{requirement_id}/analyze")
+    async def analyze(requirement_id: str, request: Request, background: bool = False):
+        with _errors():
+            feedback, images = await _parse_feedback_images(request)
+            if background and jobs is not None:
+                record = controller.store.get(requirement_id)
+                controller._require_draft(record)
+                job = jobs.start(
+                    requirement_id,
+                    "analyze",
+                    lambda: controller.analyze(requirement_id, feedback=feedback, images=images),
+                    event_log=controller._event_log(requirement_id),
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "job": job.model_dump(mode="json"),
+                        "status": controller.status(requirement_id).model_dump(mode="json"),
+                    },
+                )
             await controller.analyze(requirement_id, feedback=feedback, images=images)
             return controller.status(requirement_id)
 
@@ -217,26 +253,27 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
             return controller.status(requirement_id)
 
     @router.post("/requirements/{requirement_id}/td")
-    async def generate_td(requirement_id: str, request: Request):
+    async def generate_td(requirement_id: str, request: Request, background: bool = False):
         with _errors():
-            feedback = ""
-            images: list[tuple[str, bytes]] = []
-            content_type = request.headers.get("content-type", "").lower()
-            if "multipart/form-data" in content_type:
-                form = await request.form()
-                try:
-                    feedback = str(form.get("feedback") or "")
-                    for key in ("images", "files"):
-                        for item in form.getlist(key):
-                            if hasattr(item, "read"):
-                                images.append((getattr(item, "filename", None) or "screenshot.png", await item.read()))
-                finally:
-                    await form.close()
-            else:
-                raw_body = await request.body()
-                if raw_body.strip():
-                    parsed = AnalyzeRequest.model_validate_json(raw_body)
-                    feedback = parsed.feedback
+            feedback, images = await _parse_feedback_images(request)
+            if background and jobs is not None:
+                record = controller.store.get(requirement_id)
+                controller._require_draft(record)
+                if record.plan is None:
+                    raise ValueError("Generate the PRD plan before creating the technical design (TD).")
+                job = jobs.start(
+                    requirement_id,
+                    "td",
+                    lambda: controller.generate_td(requirement_id, feedback=feedback, images=images),
+                    event_log=controller._event_log(requirement_id),
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "job": job.model_dump(mode="json"),
+                        "status": controller.status(requirement_id).model_dump(mode="json"),
+                    },
+                )
             await controller.generate_td(requirement_id, feedback=feedback, images=images)
             return controller.status(requirement_id)
 
@@ -314,7 +351,9 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
             )
 
     @router.post("/requirements/{requirement_id}/integration/feedback")
-    async def integration_feedback(requirement_id: str, request: Request):
+    async def integration_feedback(
+        requirement_id: str, request: Request, background: bool = False
+    ):
         with _errors():
             description = ""
             logs = ""
@@ -341,6 +380,25 @@ def build_requirement_router(controller: RequirementController) -> APIRouter:
                 parsed = IntegrationFeedbackRequest.model_validate_json(raw_body)
                 description = parsed.description
                 logs = parsed.logs
+            if background and jobs is not None:
+                if not description.strip():
+                    raise ValueError("请填写联调发现的问题现象。")
+                controller.store.get(requirement_id)
+                job = jobs.start(
+                    requirement_id,
+                    "integration_feedback",
+                    lambda: controller.submit_integration_feedback(
+                        requirement_id, description=description, logs=logs, images=images
+                    ),
+                    event_log=controller._event_log(requirement_id),
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "job": job.model_dump(mode="json"),
+                        "status": controller.status(requirement_id).model_dump(mode="json"),
+                    },
+                )
             return await controller.submit_integration_feedback(
                 requirement_id, description=description, logs=logs, images=images
             )

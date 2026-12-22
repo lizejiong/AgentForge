@@ -214,15 +214,37 @@ class InvocationRunner:
                     adapter.cli_name, plan, endpoints, env, tmp_dir / "cli-home", delegation.workspace_path,
                 )
 
+            launch_argv = process.resolve_argv(
+                [plan.program, *plan.args], env=env, cwd=delegation.workspace_path
+            )
+            if adapter.cli_name in {"claude-code", "agy"}:
+                from agentforge.kernel.sandbox import (
+                    build_agent_sandbox_spec,
+                    resolve_sandbox_backend,
+                )
+
+                backend = resolve_sandbox_backend()
+                ro_paths = [
+                    *delegation.read_only_dirs,
+                    *(img.resolve().parent for img in delegation.image_paths),
+                ]
+                spec = build_agent_sandbox_spec(
+                    adapter.cli_name,
+                    delegation.workspace_path,
+                    read_only=(delegation.mode == "read_only"),
+                    tmp_dir=tmp_dir,
+                    readonly_paths=ro_paths,
+                )
+                launch_argv = backend.wrap_command(launch_argv, spec)
+
             proc = await process.spawn(
-                plan.program,
-                *plan.args,
+                *launch_argv,
                 cwd=str(delegation.workspace_path),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                    close_fds=True,
+                close_fds=True,
             )
 
             pgid = proc.pid

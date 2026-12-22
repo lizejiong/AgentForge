@@ -122,19 +122,30 @@ py -3.12 -m venv .venv
 
 可以设置 `AGENTFORGE_HUB` 将需求和验收状态放到本机短路径。Windows 使用 Job Object 回收进程树，Chromium 以启用沙箱的方式启动。Agent CLI 使用可直接执行的 `.exe`。AgentForge 将 Node 安装目录中的 npm 和 npx 入口解析为 Node 与对应的 JS 文件。`af init` 会提示自动探测到的不可执行命令，`af doctor --json` 将缺失命令和无法直接执行的入口分别列出。控制台将两种情况显示为「未找到」和「入口不支持」。遇到仅有 `.cmd` 或 `.bat` 的工具时，请使用可直接执行的工具入口，或将项目命令配置为 Node 与对应的 JS 文件。`agy` 认证查询超时时，预检会显示「认证检查超时」。
 
-### Docker 本机控制台
+### 单机部署（Docker Compose，支持小团队共用与轻量主机）
+
+支持将 AgentForge 作为单机服务部署在 Linux 主机或云服务器上（内置 `claude`、`codex`、`agy` 三大 CLI 与 `bubblewrap` 轻量进程沙箱），所有运行数据统一持久化在 `/data/agentforge`：
 
 ~~~bash
+# 1. 复制环境变量模板并填写访问密码/账号、对外 URL、资源档位与模型凭据
+cp .env.example .env
+
+# 2. 启动单机服务（默认 e2e 镜像，包含 Node / Runner / Chromium / 三大 CLI）
 docker compose up -d --build
-docker compose exec agentforge git clone <repository-url> /workspace/orders
+
+# 3. 检查轻量健康接口（不触发外部 CLI 探针）
+curl http://127.0.0.1:8767/api/healthz
+
+# 4. 在托管仓库目录检出业务仓，并按需完成 CLI 设备码登录（凭据已挂载命名卷持久化）
+docker compose exec agentforge git clone <repository-url> /data/agentforge/repos/orders
 docker compose exec agentforge codex login --device-auth
 ~~~
 
-打开 [本机工作台](http://127.0.0.1:8767/)，登记容器内仓库路径 `/workspace/orders`。默认镜像构建目标 `e2e` 随镜像安装 Node、Runner、Chromium 和 FFmpeg。只部署控制台时，设置 `AGENTFORGE_IMAGE_TARGET=console`。
-
-检出、状态与 Agent 登录分别使用命名卷。两个目标均以 UID/GID 1000 运行。可通过 `AGENTFORGE_DATA_VOLUME` 和 `AGENTFORGE_CODEX_VOLUME` 选择已有卷。若自行配置宿主机目录挂载，启动前须保证目录对该 UID/GID 可写。宿主机和容器各自维护 Git checkout 和 worktree。
-
-有官方 Codex 归档的构建环境可用 `docker build --build-context codex_archives=/path/to/archives --target e2e -t agentforge:e2e .`，再运行 `docker compose up -d --no-build`。构建会校验 Codex 归档的 SHA-256。容器使用 init 回收子进程，每次启动生成独立运行域。进程归属或退出无法确认时，系统保留工作区和日志供排查。
+- **对外 HTTPS 与反向代理**：`compose.yaml` 默认仅绑定 `127.0.0.1:8767`，建议前挂 Caddy 或 Nginx 终结 HTTPS（参考 [deploy/Caddyfile.example](./deploy/Caddyfile.example) 与 [deploy/nginx.conf.example](./deploy/nginx.conf.example)），并在 `.env` 中配置 `AGENTFORGE_PUBLIC_URL`、`AGENTFORGE_TRUST_PROXY=true` 与 `AGENTFORGE_AUTH_MODE=simple`（开启极简 Cookie 登录与操作人审计）。
+- **轻量机并发限流与沙箱**：通过 `AGENTFORGE_RESOURCE_PROFILE=light|medium|high` 控制全机并行 Run / Worktree / E2E 上限（4C8G 主机默认 `light`）；`AGENTFORGE_SANDBOX_BACKEND=bwrap` 在执行业务构建/单测（默认断网 `AGENTFORGE_SANDBOX_TEST_NET=none`）与 `claude-code`/`agy` 时启用 Linux 命名空间隔离与环境变量白名单。
+- **按需裁剪与多架构**：只部署控制台时设置 `AGENTFORGE_IMAGE_TARGET=console`；支持 `amd64` / `arm64` 构建，并可通过 `INSTALL_CLAUDE`、`INSTALL_CODEX`、`INSTALL_AGY` 开关裁剪内置 CLI。有官方 Codex 归档的离线构建环境可用 `docker build --build-context codex_archives=/path/to/archives --target e2e -t agentforge:e2e .`，再运行 `docker compose up -d --no-build`。
+- **原生 CLI 远程监听**：本地 `af ui` 默认仅监听 `127.0.0.1:8765`（无登录）；如需直接作为裸机单机服务监听，可传 `af ui --host 0.0.0.0 --port 8767 --public-url https://af.example.com` 并配合 `.env` 中的 `AGENTFORGE_AUTH_MODE=simple` 使用。
+- 容器以 UID/GID 1000 与 `init: true` 运行，配置 `restart: unless-stopped`；若服务重启导致运行中断，启动时会自动标记失锁的 `RUNNING` 任务供页面一键断点恢复（默认人工触发，设置 `AGENTFORGE_AUTO_RESUME_ON_RESTART=true` 可自动恢复）。
 
 ### E2E 接入和验收
 

@@ -862,7 +862,11 @@ async def run_stage2(ctx: StageContext) -> ChangeBundleArtifact:
         )
 
         async def _bounded_run(t: TaskItem) -> TaskExecutionSummary:
-            async with sem:
+            from agentforge.kernel.concurrency import get_resource_limiter
+
+            async with sem, get_resource_limiter().worktree_slot(
+                event_log=ctx.event_log, step_key=f"S2-Task:{t.id}"
+            ):
                 return await _execute_single_task(ctx, t, spec_summary, merge_lock)
 
         results = await asyncio.gather(*(_bounded_run(t) for t in wave_tasks), return_exceptions=True)

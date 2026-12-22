@@ -25,3 +25,7 @@ web/.vite/
 .idea/
 packages/e2e-core/node_modules/
 packages/e2e-core/dist/
+
+# Local deployment secrets (keep .env.example tracked)
+.env
+.env.local

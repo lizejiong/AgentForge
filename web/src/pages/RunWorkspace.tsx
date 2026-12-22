@@ -61,7 +61,13 @@ export function RunWorkspace({ runId }: { runId: string }) {
   const state = statusInfo(run.status === "COMPLETED" && run.report_valid === false ? "STALE" : run.status);
   const paused = run.status === "PAUSED_HITL";
   const currentSteps = activeSteps(run);
-  const canResume = (run.status === "ESCALATED" || run.status === "FAILED") && !run.lock.locked;
+  const interruptedRestart =
+    (run.status === "RUNNING" && !run.lock.locked) ||
+    run.pause_reason === "SERVER_RESTARTED" ||
+    Boolean(run.pause_context?.interrupted_by_restart);
+  const canResume =
+    (run.status === "ESCALATED" || run.status === "FAILED" || run.status === "RUNNING") &&
+    !run.lock.locked;
   const canReverify =
     run.status === "COMPLETED" &&
     run.report_valid === false &&
@@ -226,6 +232,15 @@ export function RunWorkspace({ runId }: { runId: string }) {
           )}
         </div>
       </header>
+
+      {interruptedRestart && (
+        <p className="notice warning" role="status">
+          {String(
+            run.pause_context?.message ||
+              "检测到该运行已释放执行锁（可能因服务重启或进程中断）。请点击右上角「继续运行」自动对账并断点恢复。",
+          )}
+        </p>
+      )}
 
       {actionError && (
         <p className="notice danger" role="alert">

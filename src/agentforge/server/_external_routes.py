@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from agentforge.config.external import ProjectExternalGovernanceConfig
@@ -13,6 +13,7 @@ from agentforge.config.secrets import reject_secret_literal
 from agentforge.contracts.external import ExternalDocRefInput
 from agentforge.mcp_runtime.client import McpClient
 from agentforge.requirements.controller import RequirementController
+from agentforge.server.auth import resolve_actor
 from agentforge.server.requirements import _errors
 
 
@@ -48,7 +49,6 @@ class Disposition(RequestModel):
 
 def build_external_router(controller: RequirementController) -> APIRouter:
     router = APIRouter(prefix="/api")
-    actor = "web-user"
 
     @router.get("/external/providers")
     def providers():
@@ -113,9 +113,11 @@ def build_external_router(controller: RequirementController) -> APIRouter:
             return controller.status(requirement_id)
 
     @router.post("/requirements/{requirement_id}/clarifications/{clarification_id}/confirm")
-    def confirm(requirement_id: str, clarification_id: str, body: ClarificationConfirmation):
+    def confirm(requirement_id: str, clarification_id: str, body: ClarificationConfirmation, request: Request):
         with _errors():
-            controller.confirm_clarification(requirement_id, clarification_id, body.decision, actor, body.evidence_refs)
+            controller.confirm_clarification(
+                requirement_id, clarification_id, body.decision, resolve_actor(request), body.evidence_refs
+            )
             return controller.status(requirement_id)
 
     @router.get("/runs/{run_id}/external-changes")
@@ -124,10 +126,10 @@ def build_external_router(controller: RequirementController) -> APIRouter:
             return controller.for_run(run_id).external_state(run_id)
 
     @router.post("/runs/{run_id}/external-changes/{action}")
-    async def decide(run_id: str, action: Literal["approve", "reject", "retry"], body: ExternalAction):
+    async def decide(run_id: str, action: Literal["approve", "reject", "retry"], body: ExternalAction, request: Request):
         with _errors():
             return await controller.for_run(run_id).decide_external(
-                run_id, action=action, actor=actor, digest=body.approval_digest,
+                run_id, action=action, actor=resolve_actor(request), digest=body.approval_digest,
                 feedback=body.feedback, credentials=body.secrets(), background=True,
             )
 
@@ -142,16 +144,18 @@ def build_external_router(controller: RequirementController) -> APIRouter:
             return await controller.preview_production(requirement_id, body.secrets())
 
     @router.post("/requirements/{requirement_id}/prod-changes/submit")
-    async def submit_prod(requirement_id: str, body: ProductionSubmit):
+    async def submit_prod(requirement_id: str, body: ProductionSubmit, request: Request):
         with _errors():
             return await controller.submit_production(
-                requirement_id, body.plan_id, body.approval_digest, actor, body.secrets(),
+                requirement_id, body.plan_id, body.approval_digest, resolve_actor(request), body.secrets(),
             )
 
     @router.post("/requirements/{requirement_id}/prod-changes/{plan_id}/disposition")
-    def dispose(requirement_id: str, plan_id: str, body: Disposition):
+    def dispose(requirement_id: str, plan_id: str, body: Disposition, request: Request):
         with _errors():
-            controller.dispose_production_ticket(requirement_id, plan_id, body.disposition, actor)
+            controller.dispose_production_ticket(
+                requirement_id, plan_id, body.disposition, resolve_actor(request)
+            )
             return {"ok": True}
 
     @router.get("/requirements/{requirement_id}/publications")

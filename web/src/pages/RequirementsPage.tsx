@@ -106,12 +106,14 @@ import { parseDocRefs, type Classification } from "../api/external";
 function ProjectManager({
   projects,
   repoReadiness,
+  canImportWorkspace,
   onSaved,
   onCreateRequirement,
   onClose,
 }: {
   projects: BusinessProject[];
   repoReadiness: Record<string, RepoCommandReadiness>;
+  canImportWorkspace: boolean;
   onSaved: (project: BusinessProject) => Promise<void> | void;
   onCreateRequirement: (projectId: string) => void;
   onClose: () => void;
@@ -191,18 +193,22 @@ function ProjectManager({
         subtitle={
           projects.length > 0
             ? `已登记 ${projects.length} 个业务项目 · 共 ${totalRepos} 个 Git 仓库`
-            : "尚未登记业务项目。可一键导入当前工作区，或手动新建项目。"
+            : canImportWorkspace
+              ? "尚未登记业务项目。可一键导入当前工作区，或手动新建项目。"
+              : "尚未登记业务项目。点击右上角「新建项目」登记托管目录下的业务仓库。"
         }
         headerExtra={
           <>
-            <button
-              type="button"
-              className="secondary compact"
-              disabled={saving}
-              onClick={importCurrentWorkspace}
-            >
-              导入当前工作区
-            </button>
+            {canImportWorkspace && (
+              <button
+                type="button"
+                className="secondary compact"
+                disabled={saving}
+                onClick={importCurrentWorkspace}
+              >
+                导入当前工作区
+              </button>
+            )}
             <button type="button" className="primary compact" onClick={startCreate}>
               <IconPlus size={13} />
               <span>新建项目</span>
@@ -219,7 +225,11 @@ function ProjectManager({
 
         <div className="project-overview-list" style={{ marginTop: 0 }}>
           {projects.length === 0 ? (
-            <p className="empty-state">暂无已登记的项目。点击右上角「导入当前工作区」或「新建项目」开始配置。</p>
+            <p className="empty-state">
+              {canImportWorkspace
+                ? "暂无已登记的项目。点击右上角「导入当前工作区」或「新建项目」开始配置。"
+                : "暂无已登记的项目。点击右上角「新建项目」开始配置。"}
+            </p>
           ) : (
             projects.map((project) => (
                 <article key={project.project_id} className="project-card">
@@ -985,8 +995,10 @@ function NewRequirementDrawer({
 }
 
 export function RequirementsPage({
+  deployMode = "local",
   onSelectRequirement,
 }: {
+  deployMode?: "local" | "server";
   onSelectRequirement: (id: string) => void;
 }) {
   const [projects, setProjects] = useState<BusinessProject[]>([]);
@@ -1092,10 +1104,17 @@ export function RequirementsPage({
     });
   }, [items, filter, query]);
 
+  const isServerMode = deployMode === "server";
   const readyAdapters =
     doctor?.adapters.filter((a) => a.installed && a.authenticated && a.read_only_enforced).length ?? 0;
   const totalAdapters = doctor?.adapters.length ?? 0;
-  const envHealthy = Boolean(doctor?.git_ok && readyAdapters > 0);
+  const sandboxDiag = doctor?.runtime?.sandbox;
+  const concurrencyDiag = doctor?.runtime?.concurrency;
+  const sandboxHealthy = sandboxDiag ? sandboxDiag.ready !== false : true;
+  const envHealthy = isServerMode
+    ? Boolean(sandboxHealthy && readyAdapters > 0)
+    : Boolean(doctor?.git_ok && sandboxHealthy && readyAdapters > 0);
+  const canImportWorkspace = !isServerMode || Boolean(doctor?.git_ok);
 
   const openEnv = () => {
     setEnvOpen((open) => !open);
@@ -1112,7 +1131,7 @@ export function RequirementsPage({
           <div className="overview-subtitle">
             {doctor && (
               <span className="muted">
-                当前工作区 · <strong>{doctor.project_name}</strong>
+                {isServerMode ? "单机托管目录" : "当前工作区"} · <strong>{doctor.project_name}</strong>
               </span>
             )}
             {doctor && (
@@ -1123,7 +1142,14 @@ export function RequirementsPage({
                 title="点击展开环境预检详情"
               >
                 <span className="dot" aria-hidden="true" />
-                <span>{doctor.git_ok ? `Git ${doctor.orig_branch ?? "正常"}` : "Git 异常"}</span>
+                {isServerMode ? (
+                  <span>
+                    沙箱 {sandboxDiag?.active_backend ? sandboxDiag.active_backend : "未探测"}
+                    {concurrencyDiag?.profile ? ` · ${concurrencyDiag.profile}` : ""}
+                  </span>
+                ) : (
+                  <span>{doctor.git_ok ? `Git ${doctor.orig_branch ?? "正常"}` : "Git 异常"}</span>
+                )}
                 <span className="muted">·</span>
                 <span>
                   {readyAdapters}/{totalAdapters} Agent 就绪
@@ -1185,6 +1211,7 @@ export function RequirementsPage({
         <ProjectManager
           projects={projects}
           repoReadiness={repoReadiness}
+          canImportWorkspace={canImportWorkspace}
           onSaved={reloadProjects}
           onCreateRequirement={(projectId) => {
             setSelectedNewProjectId(projectId);
@@ -1323,7 +1350,13 @@ export function RequirementsPage({
             {doctor && (
               <span className={`badge ${envHealthy ? "good" : "warning"}`}>
                 <span className="badge-dot" aria-hidden="true" />
-                {doctor.git_ok ? `Git 正常 · ${doctor.orig_branch ?? "HEAD"}` : "Git 待检查"}
+                {isServerMode
+                  ? envHealthy
+                    ? `单机就绪 · 沙箱 ${sandboxDiag?.active_backend ?? "auto"}`
+                    : "单机环境待检查"
+                  : doctor.git_ok
+                    ? `Git 正常 · ${doctor.orig_branch ?? "HEAD"}`
+                    : "Git 待检查"}
               </span>
             )}
           </button>
@@ -1342,7 +1375,19 @@ export function RequirementsPage({
 
         {envOpen && (
           <div className="env-body">
-            {doctor && !doctor.git_ok && <p className="notice warning">{doctor.git_detail}</p>}
+            {doctor && !isServerMode && !doctor.git_ok && (
+              <p className="notice warning">{doctor.git_detail}</p>
+            )}
+            {sandboxDiag && (
+              <p className={`notice ${sandboxDiag.ready === false ? "danger" : "neutral"}`}>
+                执行沙箱：<strong className="mono">{sandboxDiag.active_backend || "off"}</strong>
+                {sandboxDiag.test_network_mode ? `（测试网络：${sandboxDiag.test_network_mode}）` : ""}
+                {sandboxDiag.detail ? ` · ${sandboxDiag.detail}` : ""}
+                {concurrencyDiag?.profile && concurrencyDiag.runs
+                  ? ` · 并发档位 ${concurrencyDiag.profile}（Run ${concurrencyDiag.runs.active}/${concurrencyDiag.runs.limit}，Worktree ${concurrencyDiag.worktrees?.active ?? 0}/${concurrencyDiag.worktrees?.limit ?? 0}，E2E ${concurrencyDiag.e2e?.active ?? 0}/${concurrencyDiag.e2e?.limit ?? 0}）`
+                  : ""}
+              </p>
+            )}
             {doctorError && (
               <p className="notice danger" role="alert">
                 {doctorError}

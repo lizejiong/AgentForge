@@ -12,8 +12,10 @@ from agentforge.config.loader import load_config
 from agentforge.config.schema import ProjectCommandsConfig
 from agentforge.control.models import RuntimeDiagnostic
 from agentforge.e2e.installation import runner_directory
+from agentforge.kernel.concurrency import get_resource_limiter
 from agentforge.kernel.git_manager import GitError, GitManager
 from agentforge.kernel.process import UnsupportedCommandError, resolve_argv
+from agentforge.kernel.sandbox import diagnose_sandbox
 
 
 def diagnose_project_commands(
@@ -70,6 +72,8 @@ def runtime_diagnostic(root: Path) -> RuntimeDiagnostic:
         runner_path=str(runner_directory()),
         browser_cache=os.environ.get("PLAYWRIGHT_BROWSERS_PATH"),
         tools=tools, missing_commands=missing, unsupported_commands=unsupported,
+        sandbox=diagnose_sandbox(),
+        concurrency=get_resource_limiter().snapshot(),
     )
 
 

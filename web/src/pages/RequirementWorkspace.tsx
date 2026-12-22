@@ -186,6 +186,47 @@ export function RequirementWorkspace({
     };
   }, [approved, refresh]);
 
+  useEffect(() => {
+    const abort = new AbortController();
+    let cancelled = false;
+    requirementsApi
+      .listJobs(id, abort.signal)
+      .then(({ jobs }) => {
+        if (cancelled) return;
+        const active = jobs.find((item) => item.status === "running");
+        if (!active) return;
+        const labels: Record<string, string> = {
+          analyze: "正在分析…",
+          td: "正在生成 TD…",
+          integration_feedback: "正在分诊联调问题…",
+        };
+        setPending(labels[active.kind] ?? "正在执行后台任务…");
+        void requirementsApi
+          .waitForJob(id, active.job_id)
+          .then((next) => {
+            if (cancelled) return;
+            setSnapshot(next);
+            setDraftPlan(next.requirement.plan);
+            setDirty(false);
+            setDraftTd(next.requirement.td_markdown ?? "");
+            setTdDirty(false);
+          })
+          .catch((cause: Error) => {
+            if (!cancelled) setError(cause.message);
+          })
+          .finally(() => {
+            if (!cancelled) setPending("");
+          });
+      })
+      .catch(() => {
+        // Ignore job query failure on initial mount.
+      });
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+  }, [id]);
+
   const effectiveRepoId = useMemo(() => {
     if (!snapshot) return null;
     if (

@@ -121,6 +121,7 @@ class RequirementExternalProductionMixin:
                         ["gh", "pr", "view", safe_external_link(delivery.pr_url), "--json",
                          "state,isDraft,headRefOid,mergeCommit,baseRefName,url"],
                         cwd=candidates[repo].path, timeout_sec=20,
+                        sanitize_env=False, use_sandbox=False,
                     )
                     view = json.loads(remote.stdout) if remote.exit_code == 0 else {}
                 except (OSError, ValueError):
