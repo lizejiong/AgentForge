@@ -32,47 +32,70 @@ def _now() -> str:
 class MockProvider:
     def call(self, state: dict, tool: str, args: dict) -> dict:
         ref = args["resource_ref"]
+        params = ref.get("params", {})
         key = f"{ref['environment']}:{ref['physical_target_key']}"
         resource = state.setdefault("resources", {}).setdefault(key, {
-            "version": 1, "values": {}, "plans": {}, "receipts": {}, "rollbacks": {}, "publications": {},
+            "version": 1, "values": {}, "plans": {}, "receipts": {}, "statuses": {},
+            "rollbacks": {}, "publications": {},
         })
+        resource.setdefault("statuses", {})
         version = f"v{resource['version']}"
+        if params.get("acl_denied") == "true" and tool in {"af_kb_search", "af_kb_fetch", "af_publish"}:
+            raise McpOperationError("ERR_ACL_DENIED", "Resource ACL rejected the request")
         if tool == "af_kb_search":
-            return {"items": [_DOC, {**_DOC, "doc_id": "draft", "doc_status": "draft"}]}
+            return {"items": [
+                _DOC,
+                {**_DOC, "doc_id": "draft", "doc_status": "draft"},
+                {**_DOC, "doc_id": "deprecated", "doc_status": "deprecated"},
+            ]}
         if tool == "af_kb_fetch":
-            if args.get("doc_id") not in {None, "orders-policy", "draft"} or (
+            doc_id = args.get("doc_id")
+            if doc_id == "large":
+                body = "Bearer sk-proj-mocksecret1234567890 " + ("x" * 70_000)
+                return {**_DOC, "doc_id": "large", "title": "Large doc", "markdown_content": body}
+            if doc_id not in {None, "orders-policy", "draft", "deprecated"} or (
                 args.get("doc_url") and args["doc_url"] != _DOC["external_url"]
             ):
                 raise McpOperationError("ERR_NOT_FOUND", "Document not found")
-            return {**_DOC, "doc_status": "draft" if args.get("doc_id") == "draft" else "published",
+            status = doc_id if doc_id in {"draft", "deprecated"} else "published"
+            return {**_DOC, "doc_id": doc_id or "orders-policy", "doc_status": status,
                     "markdown_content": "Fixture document."}
         if tool == "af_translate":
             return {"translated_text": f"[{args['target_language']}] {args['text']}"}
         if tool == "af_inspect":
             return {"current_version": version, "observed_at": _now(), "state_summary": {
-                "acl_scope": ref["params"].get("acl_scope", "team:demo"),
-                "max_data_classification": ref["params"].get("max_data_classification", "internal"),
+                "acl_scope": params.get("acl_scope", "team:demo"),
+                "max_data_classification": params.get("max_data_classification", "internal"),
                 "values": resource["values"],
             }}
         if tool == "af_plan":
             changes = args["change_spec"]["changes"]
             digest = external_digest([key, version, changes])
+            reversible = params.get("reversible", "true").lower() != "false"
+            blocker = params.get("static_blocker", "false").lower() == "true"
+            empty_diff = params.get("empty_diff", "false").lower() == "true"
+            risk = params.get("risk_level", "low")
             resource["plans"][digest] = {
                 "changes": changes, "expected_version": version, "before": dict(resource["values"]),
             }
             return {
-                "plan_id": digest, "plan_hash": digest, "expected_version": version, "risk_level": "low",
-                "reversible": True, "snapshot_ref": digest,
-                "static_checks": [{"rule_id": "MOCK_CONTRACT", "passed": True, "severity": "blocker"}],
-                "diff_items": [
+                "plan_id": digest, "plan_hash": digest, "expected_version": version, "risk_level": risk,
+                "reversible": reversible, "snapshot_ref": digest if reversible else None,
+                "static_checks": [{
+                    "rule_id": "MOCK_CONTRACT", "passed": not blocker, "severity": "blocker",
+                    "message": "Blocked by mock static policy" if blocker else "",
+                }],
+                "diff_items": [] if empty_diff else [
                     {"target_object": item["target_object"], "action": item["operation"],
                      "before": resource["values"].get(item["target_object"]), "after": item["payload"]}
                     for item in changes
                 ],
             }
         if tool == "af_apply":
-            return self._apply(resource, args, version)
+            return self._apply(resource, args, version, params)
         if tool == "af_get_apply_status":
+            if status_row := resource["statuses"].get(args["idempotency_key"]):
+                return status_row
             receipt = resource["receipts"].get(args["idempotency_key"])
             return {"status": "applied", "receipt": {"ok": True, **receipt}} if receipt else {"status": "not_found"}
         if tool == "af_rollback":
@@ -89,17 +112,27 @@ class MockProvider:
         if tool in {"af_acquire_lease", "af_release_lease"}:
             return self._lease(resource, tool, args)
         if tool == "af_publish":
+            if params.get("publish_fail") == "true":
+                raise McpOperationError("ERR_UPSTREAM_TIMEOUT", "Simulated publish failure", retryable=True)
             return self._publish(resource, args)
         raise McpOperationError("ERR_INVALID_PARAMS", "Unknown operation")
 
     @staticmethod
-    def _apply(resource: dict, args: dict, version: str) -> dict:
+    def _apply(resource: dict, args: dict, version: str, params: dict) -> dict:
         idem = args["idempotency_key"]
         if idem in resource["receipts"]:
             return resource["receipts"][idem]
         plan = resource["plans"][args["plan_id"]]
         if args["expected_version"] != version or plan["expected_version"] != version:
             raise McpOperationError("ERR_VERSION_CONFLICT", "Unexpected version for apply")
+        mode = params.get("apply_mode", "")
+        if mode == "unknown_apply":
+            resource["statuses"][idem] = {"status": "unknown"}
+            raise McpOperationError("ERR_UPSTREAM_TIMEOUT", "Simulated unknown apply outcome", retryable=True)
+        if mode == "partial_apply":
+            resource["version"] += 1
+            resource["statuses"][idem] = {"status": "partially_applied", "observed_version": f"v{resource['version']}"}
+            raise McpOperationError("ERR_UPSTREAM_TIMEOUT", "Simulated partial apply", retryable=True)
         if args["mode"] == "ticket_submit":
             ticket = f"MOCK-{idem[:12]}"
             receipt = {"apply_status": "ticket_created", "ticket_id": ticket,
@@ -118,6 +151,8 @@ class MockProvider:
             receipt = {"apply_status": "applied", "snapshot_id": args["plan_id"],
                        "after_version": f"v{resource['version']}"}
         resource["receipts"][idem] = receipt
+        if mode == "crash_after_apply":
+            raise McpOperationError("ERR_UPSTREAM_TIMEOUT", "Simulated crash after commit", retryable=True)
         return receipt
 
     @staticmethod
@@ -169,8 +204,13 @@ async def serve(db: Path, *, delay_tool: str | None = None, delay: float = 0) ->
             with closing(sqlite3.connect(db, timeout=20)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 state = json.loads(conn.execute("SELECT data FROM fixture WHERE id=1").fetchone()[0])
-                result = {"ok": True, **mock.call(state, name, args)}
-                conn.execute("UPDATE fixture SET data=? WHERE id=1", (json.dumps(state),))
+                try:
+                    result = {"ok": True, **mock.call(state, name, args)}
+                except (McpOperationError, ValueError, KeyError) as exc:
+                    result = {"ok": False, "error_code": getattr(exc, "code", "ERR_INVALID_PARAMS"),
+                              "message": str(exc), "retryable": False, "details": {}}
+                finally:
+                    conn.execute("UPDATE fixture SET data=? WHERE id=1", (json.dumps(state),))
             if delay_tool == name:
                 await asyncio.sleep(delay)
         except (McpOperationError, ValueError, KeyError) as exc:

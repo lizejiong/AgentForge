@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from contextlib import suppress
 
+from agentforge.contracts.external import external_digest
 from agentforge.requirements._external_prod import production_manifest, production_rows
 from agentforge.requirements._publisher import ArtifactPublisher, enqueue_publications
 
@@ -72,6 +73,7 @@ class RequirementExternalDeliveryMixin:
         publisher = ArtifactPublisher(self.store)
         with suppress(ValueError, KeyError, OSError, RuntimeError, sqlite3.Error):
             self._queue_delivery_publications(requirement_id)
+        with suppress(ValueError, KeyError, OSError, RuntimeError, sqlite3.Error):
             await publisher.flush_for_requirement(requirement_id)
 
     def publication_rows(self, requirement_id: str) -> list[dict]:
@@ -79,7 +81,26 @@ class RequirementExternalDeliveryMixin:
         return ArtifactPublisher(self.store).rows(requirement_id)
 
     async def retry_publication(self, requirement_id: str, pub_id: str | None = None) -> list[dict]:
-        self.store.get(requirement_id)
-        ArtifactPublisher(self.store).retry(requirement_id, pub_id)
+        record = self.store.get(requirement_id)
+        project = self.store.get_project(record.project_id)
+        publisher = ArtifactPublisher(self.store)
+        existing = publisher.rows(requirement_id)
+        blocked_frozen = any(
+            row["status"] == "BLOCKED_POLICY"
+            and row["milestone"] == "on_spec_frozen"
+            and (pub_id is None or row["pub_id"] == pub_id)
+            and (
+                not row["payload_markdown"]
+                or (
+                    (res := project.external_resources.resources.get(row["destination_id"])) is not None
+                    and external_digest(res.model_dump(mode="json")) != row["target_digest"]
+                )
+            )
+            for row in existing
+        )
+        if blocked_frozen:
+            with self.store.connect(write=True) as conn:
+                enqueue_publications(conn, record, project, "on_spec_frozen")
+        publisher.retry(requirement_id, pub_id)
         await self.flush_publications(requirement_id)
         return self.publication_rows(requirement_id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,10 +16,80 @@ from agentforge.adapters.mcp_policy import verify_cli_registry
 from agentforge.adapters.runner import get_adapter
 from agentforge.config.external import McpProviderConfig, ProjectExternalResource
 from agentforge.config.roles import ResolvedMcp
+from agentforge.kernel import process
 from agentforge.kernel.process import resolve_argv
 from agentforge.mcp_runtime.bridge import AgentToolScope, open_bridge
 from agentforge.mcp_runtime.client import stdio_streams
 from agentforge.mcp_runtime.secrets import SecretBroker
+
+
+async def _wait_group_dead(pid: int, timeout: float = 3.0) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while process.group_alive(pid):
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+async def _probe_reap_scenario(scenario: str, workspace: Path) -> bool:
+    script = {
+        "normal_exit": "import sys; sys.exit(0)",
+        "timeout": "import time; time.sleep(30)",
+        "cancel": "import time; time.sleep(30)",
+        "crash": (
+            "import os, subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)']); "
+            "os._exit(2)"
+        ),
+        "pipe_holder": (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'], "
+            "stdout=sys.stdout, stderr=sys.stderr); "
+            "sys.exit(0)"
+        ),
+    }[scenario]
+    child = await process.spawn(
+        sys.executable, "-I", "-c", script,
+        cwd=workspace, env=SecretBroker({}).base_env(),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, close_fds=True,
+    )
+    pid = child.pid
+    try:
+        if scenario == "normal_exit":
+            await asyncio.wait_for(child.wait(), 5)
+        elif scenario == "timeout":
+            with suppress(TimeoutError):
+                await asyncio.wait_for(child.wait(), 0.2)
+            process.signal_group(pid, force=True)
+        elif scenario == "cancel":
+            waiter = asyncio.create_task(child.wait())
+            await asyncio.sleep(0.15)
+            waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter
+            process.signal_group(pid, force=True)
+        else:
+            # A descendant holding stdout/stderr pipes keeps asyncio's child.wait() pending until the group is killed.
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while child.returncode is None and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.05)
+            process.signal_group(pid, force=True)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(child.wait(), 3)
+        return await _wait_group_dead(pid)
+    finally:
+        process.signal_group(pid, force=True)
+        process.release(pid)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(child.wait(), 3)
+
+
+async def check_process_reap(workspace: Path) -> dict[str, bool]:
+    return {
+        scenario: await _probe_reap_scenario(scenario, workspace)
+        for scenario in ("normal_exit", "timeout", "cancel", "crash", "pipe_holder")
+    }
 
 
 async def _check_proxy(binding: ResolvedMcp, workspace: Path) -> dict:
@@ -49,6 +120,7 @@ async def mcp_matrix(codex_binary: Path | None = None) -> dict:
             proxy = await _check_proxy(binding, root)
         except (TimeoutError, RuntimeError, OSError, ExceptionGroup) as exc:
             proxy = {"error": type(exc).__name__}
+        reap = await check_process_reap(root)
         checks = []
         for cli in ("claude-code", "codex", "agy"):
             adapter = CodexAdapter(str(codex_binary)) if cli == "codex" and codex_binary else get_adapter(cli)
@@ -81,4 +153,4 @@ async def mcp_matrix(codex_binary: Path | None = None) -> dict:
                             adapter.cleanup_plan(plan)
                     probes.append({"mode": mode, "bound": nonempty, "resume_argv": resume, **result})
             checks.append({"cli": cli, "status": "checked", "registry_probes": probes})
-        return {"proxy": proxy, "adapters": checks}
+        return {"proxy": proxy, "process_reap": reap, "adapters": checks}

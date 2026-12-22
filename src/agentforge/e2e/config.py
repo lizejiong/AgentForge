@@ -2,44 +2,24 @@
 
 from __future__ import annotations
 
-import re
-import urllib.parse
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agentforge.config.argv import validate_argv
-
-_SENSITIVE_KEY_RE = re.compile(r"(SECRET|TOKEN|PASSWORD|PASS|COOKIE|API_KEY)", re.IGNORECASE)
-_URL_CREDS_RE = re.compile(r"https?://[^:@/\s]+:[^@/\s]+@")
+from agentforge.config.secrets import reject_sensitive_kv, reject_url_credentials, sensitive_name
 
 
 def _reject_url_credentials(value: str, field_name: str) -> str:
     clean = value.strip()
     if not clean:
         return ""
-    if _URL_CREDS_RE.search(clean):
-        raise ValueError(f"{field_name} 不得包含明文账号密码（user:pass@）。")
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.username or parsed.password:
-        raise ValueError(f"{field_name} 不得包含明文账号密码。")
-    return clean
+    return reject_url_credentials(clean, field_name)
 
 
 def _reject_sensitive_env(env_map: dict[str, str], field_name: str) -> dict[str, str]:
-    cleaned: dict[str, str] = {}
-    for raw_k, raw_v in env_map.items():
-        key = raw_k.strip()
-        if not key:
-            continue
-        if _SENSITIVE_KEY_RE.search(key):
-            raise ValueError(
-                f"{field_name} 禁止持久化敏感凭证键 {key!r}，请在单次运行时通过临时凭证字段传入。"
-            )
-        if _URL_CREDS_RE.search(raw_v):
-            raise ValueError(f"{field_name}[{key!r}] 不得包含明文 URL 凭证。")
-        cleaned[key] = raw_v
-    return cleaned
+    cleaned = {raw_k.strip(): raw_v for raw_k, raw_v in env_map.items() if raw_k.strip()}
+    return reject_sensitive_kv(cleaned, field_name)
 
 
 class ProjectE2eConfig(BaseModel):
@@ -160,7 +140,7 @@ def resolve_e2e_execution_env(
     if resolved_backend_url and "E2E_BACKEND_URL" not in merged_dev_env:
         merged_dev_env["E2E_BACKEND_URL"] = resolved_backend_url
     for k in list(merged_dev_env.keys()):
-        if _SENSITIVE_KEY_RE.search(k):
+        if sensitive_name(k):
             raise ValueError(f"前端 Dev Server 环境变量禁止传入敏感凭证键 {k!r}。")
 
     # E2E child process env: starts from project non-secret e2e_env, then per-run overrides

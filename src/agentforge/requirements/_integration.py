@@ -215,6 +215,12 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
         )
         if feedback is None:
             raise KeyError(f"Integration feedback not found: {feedback_id}")
+        if (
+            feedback.triage is not None
+            and feedback.triage.classification == "environment"
+            and any(item.observation_status == "confirmed_drift" for item in feedback.triage.external_drift)
+        ):
+            raise ValueError("检测到受管外部环境漂移证据，禁止误派代码修复；请先恢复环境并重新验证。")
         if feedback.source == "e2e":
             status_snap = self.status(requirement_id)
             fb_snap = feedback.e2e_snapshot

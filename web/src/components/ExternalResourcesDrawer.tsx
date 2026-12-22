@@ -160,13 +160,14 @@ export function ExternalResourcesDrawer({ project, close, onSaved }: {
                       <label className="field-label"><span>物理目标标识</span><input value={value.physical_target_key}
                         onChange={(event) => update(id, { [mode]: { ...value, physical_target_key: event.target.value } })} /></label>
                       <label className="field-label"><span>目标参数</span>
-                        <textarea rows={2} defaultValue={Object.entries(value.params).map(([key, val]) => key + "=" + val).join("\n")}
+                        <textarea key={project.project_id + ":" + id + ":" + mode} rows={2}
+                          defaultValue={Object.entries(value.params).map(([key, val]) => key + "=" + val).join("\n")}
                           placeholder="每行一个 key=value"
                           onChange={(event) => {
                             const pairs = event.target.value.split("\n").map((line) => {
                               const index = line.indexOf("=");
-                              return [line.slice(0, index).trim(), line.slice(index + 1).trim()];
-                            }).filter(([key]) => Boolean(key));
+                              return index > 0 ? [line.slice(0, index).trim(), line.slice(index + 1).trim()] : null;
+                            }).filter((entry): entry is [string, string] => Boolean(entry && entry[0]));
                             update(id, { [mode]: { ...value, params: Object.fromEntries(pairs) } });
                           }} />
                       </label>

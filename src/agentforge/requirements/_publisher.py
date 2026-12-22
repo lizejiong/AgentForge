@@ -167,7 +167,8 @@ class ArtifactPublisher:
                 return None
             conn.execute(
                 """UPDATE external_publications AS p SET status='SUPERSEDED', lease_owner=NULL, lease_expires_at=NULL
-                   WHERE (p.status IN ('PENDING','FAILED') OR (p.status='PUBLISHING' AND p.lease_expires_at<=?))
+                   WHERE (p.status IN ('PENDING','FAILED','BLOCKED_POLICY')
+                          OR (p.status='PUBLISHING' AND p.lease_expires_at<=?))
                    AND EXISTS (SELECT 1 FROM external_publications n WHERE n.artifact_key=p.artifact_key
                                AND n.pub_version>p.pub_version)""",
                 (now,),
