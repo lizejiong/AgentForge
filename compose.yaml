@@ -69,6 +69,7 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp:./docker/seccomp.json
+      - "apparmor:${AGENTFORGE_APPARMOR_PROFILE:-unconfined}"
 
 volumes:
   hub_data:

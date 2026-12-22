@@ -227,3 +227,50 @@ def test_command_sandbox_spec_respects_network_env(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setenv("AGENTFORGE_SANDBOX_TEST_NET", "host")
     assert build_command_sandbox_spec(tmp_path).network_mode == "host"
+
+
+def test_bwrap_nested_container_proc_fallback_and_apparmor_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    clear_sandbox_cache()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    calls: list[list[str]] = []
+
+    def _fake_run_nested(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(cmd)
+        if "--proc" in cmd:
+            return SimpleNamespace(
+                returncode=1, stdout="", stderr="bwrap: Can't mount proc on /proc: Operation not permitted"
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_nested)
+    ok, mount_proc, detail = BwrapSandbox(binary="/usr/bin/bwrap").probe_capabilities()
+    assert ok is True
+    assert mount_proc is False
+    assert "container-nested" in detail
+    assert len(calls) == 2
+
+    nested_sandbox = BwrapSandbox(binary="/usr/bin/bwrap", mount_proc=False)
+    wrapped = nested_sandbox.wrap_command(["/usr/bin/python3", "-V"], SandboxSpec(workspace=ws, network_mode="none"))
+    assert "--proc" not in wrapped
+    assert "--unshare-pid" not in wrapped
+    assert "--tmpfs" in wrapped
+    assert "--unshare-net" in wrapped
+    assert "--die-with-parent" in wrapped
+
+    def _fake_run_apparmor(_cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="bwrap: Failed to make / slave: Permission denied"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_apparmor)
+    ok2, _, detail2 = BwrapSandbox(binary="/usr/bin/bwrap").probe_capabilities()
+    assert ok2 is False
+    assert "apparmor-agentforge" in detail2
+    clear_sandbox_cache()

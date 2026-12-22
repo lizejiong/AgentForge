@@ -288,46 +288,61 @@ class BwrapSandbox:
 
     name = "bwrap"
 
-    def __init__(self, binary: str | None = None) -> None:
+    def __init__(self, binary: str | None = None, *, mount_proc: bool = True) -> None:
         self._binary = binary or shutil.which("bwrap")
+        self._mount_proc = mount_proc
+
+    def probe_capabilities(self) -> tuple[bool, bool, str]:
+        """Return (ok, mount_proc, detail); falls back to container-nested /proc inside Docker."""
+        if sys.platform != "linux":
+            return False, False, f"bubblewrap requires Linux (current platform: {sys.platform})"
+        if not self._binary:
+            return False, False, "bwrap binary not found on PATH"
+        full_cmd = [
+            self._binary,
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-pid", "--unshare-net", "--die-with-parent", "/bin/true",
+        ]
+        nested_cmd = [
+            self._binary,
+            "--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--unshare-net", "--die-with-parent", "/bin/true",
+        ]
+        first_err = ""
+        for mount_proc, cmd in ((True, full_cmd), (False, nested_cmd)):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            except OSError as exc:
+                return False, False, f"bwrap probe failed to launch: {exc}"
+            except subprocess.TimeoutExpired:
+                return False, False, "bwrap probe timed out"
+            if res.returncode == 0:
+                mode_label = "full" if mount_proc else "container-nested /proc"
+                return True, mount_proc, f"bwrap ready ({self._binary}, {mode_label})"
+            detail = (res.stderr or res.stdout).strip()[:240] or f"exit code {res.returncode}"
+            if not first_err:
+                first_err = detail
+        hint = ""
+        if "Failed to make / slave" in first_err or "Permission denied" in first_err:
+            hint = (
+                " (on Ubuntu/AppArmor Docker hosts, load docker/apparmor-agentforge via "
+                "'sudo apparmor_parser -r -W docker/apparmor-agentforge' and set "
+                "AGENTFORGE_APPARMOR_PROFILE=agentforge-sandbox)"
+            )
+        return False, False, f"bwrap probe failed: {first_err}{hint}"
 
     def probe(self) -> tuple[bool, str]:
-        if sys.platform != "linux":
-            return False, f"bubblewrap requires Linux (current platform: {sys.platform})"
-        if not self._binary:
-            return False, "bwrap binary not found on PATH"
-        cmd = [
-            self._binary,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--unshare-pid",
-            "--unshare-net",
-            "--die-with-parent",
-            "/bin/true",
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
-        except OSError as exc:
-            return False, f"bwrap probe failed to launch: {exc}"
-        except subprocess.TimeoutExpired:
-            return False, "bwrap probe timed out"
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout).strip()[:240] or f"exit code {res.returncode}"
-            return False, f"bwrap probe failed: {detail}"
-        return True, f"bwrap ready ({self._binary})"
+        ok, _, detail = self.probe_capabilities()
+        return ok, detail
 
     def wrap_command(self, argv: list[str], spec: SandboxSpec) -> list[str]:
         if not self._binary:
             raise SandboxUnavailableError("bwrap binary not found on PATH")
         ws = spec.workspace.resolve()
-        cmd: list[str] = [
-            self._binary,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-        ]
+        cmd: list[str] = [self._binary, "--ro-bind", "/", "/", "--dev", "/dev"]
+        if self._mount_proc:
+            cmd.extend(["--proc", "/proc"])
+        cmd.extend(["--tmpfs", "/tmp"])
 
         # Mask sensitive host directories/files before selectively re-exposing allowed paths.
         # Sort shallowest-first so nested mounts apply deterministically.
@@ -362,7 +377,7 @@ class BwrapSandbox:
             if rw_path.exists():
                 cmd.extend(["--bind", str(rw_path), str(rw_path)])
 
-        if spec.isolate_pid:
+        if spec.isolate_pid and self._mount_proc:
             cmd.append("--unshare-pid")
         if spec.network_mode == "none":
             cmd.append("--unshare-net")
@@ -371,8 +386,8 @@ class BwrapSandbox:
 
 
 @functools.lru_cache(maxsize=8)
-def _cached_bwrap_probe(binary: str | None) -> tuple[bool, str]:
-    return BwrapSandbox(binary).probe()
+def _cached_bwrap_probe(binary: str | None) -> tuple[bool, bool, str]:
+    return BwrapSandbox(binary).probe_capabilities()
 
 
 def clear_sandbox_cache() -> None:
@@ -401,9 +416,9 @@ def resolve_sandbox_backend(mode: SandboxBackendName | None = None) -> SandboxBa
     if effective == "off":
         return NoopSandbox("sandbox disabled (AGENTFORGE_SANDBOX_BACKEND=off)")
     binary = shutil.which("bwrap")
-    ok, detail = _cached_bwrap_probe(binary)
+    ok, mount_proc, detail = _cached_bwrap_probe(binary)
     if ok:
-        return BwrapSandbox(binary)
+        return BwrapSandbox(binary, mount_proc=mount_proc)
     if effective == "bwrap":
         raise SandboxUnavailableError(f"Sandbox backend 'bwrap' is required but unavailable: {detail}")
     return NoopSandbox(f"auto fallback to off: {detail}")
@@ -433,7 +448,7 @@ def diagnose_sandbox() -> dict[str, object]:
         }
 
     binary = shutil.which("bwrap")
-    ok, detail = _cached_bwrap_probe(binary)
+    ok, _, detail = _cached_bwrap_probe(binary)
     if ok:
         return {
             "configured": mode,
