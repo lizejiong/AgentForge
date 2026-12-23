@@ -541,6 +541,8 @@ stateDiagram-v2
 
 ## 9. 版本规划
 
+> 以下为原始版本演进愿景。当前实际实施顺序以 [近期开发路线图](ROADMAP.md) 为准：本轮优先单机部署阶段 2；Stage 3 质量验证重构与真实业务评测体系均作为下一轮 P0 专项。
+
 ### V1（MVP）：本地闭环
 - 文件契约 `v0.1`：SpecBundle、TaskDAG、ChangeBundle、Findings、AcceptanceReport 的 Schema，校验与自愈，以及回退和熔断规则。
 - Kernel：状态机、Checkpoint、会话管理、集成分支与逐波次合并、只读临时 Worktree、依赖引导、命令运行器和各项门禁。

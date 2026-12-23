@@ -7,6 +7,7 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 - 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` 基线）
 - 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` 基线）
 - 角色与治理设计：[docs/TD-roles.md](./docs/TD-roles.md)
+- 近期开发顺序：[docs/ROADMAP.md](./docs/ROADMAP.md) · 当前专项：[单机部署阶段 2 详细设计（待实施）](./docs/TD-single-machine-deployment-phase2.md)
 - 工程协作与架构规范：[AGENTS.md](./AGENTS.md) · 前端视觉规范：[DESIGN.md](./DESIGN.md)
 
 ---
