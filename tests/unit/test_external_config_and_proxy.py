@@ -19,7 +19,8 @@ from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from pydantic import ValidationError
 from starlette.applications import Starlette
-from starlette.routing import Mount
+from starlette.responses import RedirectResponse
+from starlette.routing import Mount, Route
 
 from agentforge.adapters.agy import AgyAdapter
 from agentforge.adapters.base import AdapterCapabilityError, AdapterPlan, TaskDelegation
@@ -225,6 +226,8 @@ async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pyt
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     seen_auth: list[str] = []
+    seen_redirects: list[str] = []
+    seen_mcp_requests: list[str] = []
     server = Server("http-mock")
 
     @server.list_tools()
@@ -247,13 +250,21 @@ async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pyt
     manager = StreamableHTTPSessionManager(app=server, stateless=True)
 
     async def mcp_asgi(scope, receive, send):
+        seen_mcp_requests.append(scope["method"])
         headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
         if auth := headers.get("authorization"):
             seen_auth.append(auth)
         await manager.handle_request(scope, receive, send)
 
+    async def redirect_mcp(request):
+        seen_redirects.append(request.method)
+        return RedirectResponse("/mcp/", status_code=307)
+
     app = Starlette(
-        routes=[Mount("/mcp", app=mcp_asgi)],
+        routes=[
+            Route("/redirect", redirect_mcp, methods=["POST", "GET", "DELETE"]),
+            Mount("/mcp", app=mcp_asgi),
+        ],
         lifespan=lambda _app: manager.run(),
     )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -286,11 +297,16 @@ async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pyt
         assert result["current_version"] == "v7"
         assert "http-secret-token-99999" not in result["state_summary"]["note"]
         assert seen_auth and all(v == "Bearer http-secret-token-99999" for v in seen_auth)
-        # Starlette redirects the mount without its trailing slash; a credential
-        # bearing provider client must not automatically follow that redirect.
-        redirected = provider.model_copy(update={"url": f"http://127.0.0.1:{port}/mcp"})
+        # Explicit 307, independent of routing behavior. The client must reject
+        # it even if the SDK overrides the HTTPX redirect policy.
+        mcp_requests = len(seen_mcp_requests)
+        authenticated_requests = len(seen_auth)
+        redirected = provider.model_copy(update={"url": f"http://127.0.0.1:{port}/redirect"})
         with pytest.raises(McpOperationError):
             await McpClient({"http_mock": redirected}).call(resource, "af_inspect", {})
+        assert seen_redirects, "the redirect fixture must actually be reached"
+        assert len(seen_mcp_requests) == mcp_requests, "the redirect target must not be reached"
+        assert len(seen_auth) == authenticated_requests, "the redirect target must not receive credentials"
     finally:
         srv.should_exit = True
         thread.join(timeout=5)

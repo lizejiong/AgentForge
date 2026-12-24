@@ -98,8 +98,20 @@ class McpClient:
                     await session.initialize()
                     yield session
         else:
+            async def reject_redirect(response: httpx.Response) -> None:
+                # The MCP SDK may follow redirects itself, regardless of HTTPX's
+                # follow_redirects setting. Reject them before either layer can
+                # issue another request to an unconfigured endpoint.
+                if response.is_redirect:
+                    raise httpx.HTTPStatusError(
+                        "MCP HTTP redirect rejected", request=response.request, response=response,
+                    )
+
             def http_factory(headers=None, timeout=None, auth=None):
-                return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, follow_redirects=False)
+                return httpx.AsyncClient(
+                    headers=headers, timeout=timeout, auth=auth, follow_redirects=False,
+                    event_hooks={"response": [reject_redirect]},
+                )
 
             async with streamablehttp_client(
                 provider.url, headers=headers, timeout=timeout, sse_read_timeout=timeout,
