@@ -37,6 +37,7 @@ class RunE2eRequest(BaseModel):
     backend_url: str | None = None
     environment_confirmed: bool = False
     frontend_service_mode: Literal["external", "managed"] | None = None
+    managed_port_mode: Literal["fixed", "auto"] | None = None
     dev_server_command: Argv | None = None
     dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
@@ -120,6 +121,7 @@ def register_e2e_routes(
                 scope=body.scope,
                 environment_confirmed=body.environment_confirmed,
                 frontend_service_mode=body.frontend_service_mode,
+                managed_port_mode=body.managed_port_mode,
                 dev_server_command=body.dev_server_command,
                 dev_server_env=body.dev_server_env,
                 dev_server_ready_url=body.dev_server_ready_url,

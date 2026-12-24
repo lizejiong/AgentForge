@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from agentforge.config.argv import Argv
 from agentforge.config.loader import without_provider_credentials
+from agentforge.e2e._dynamic_port import listener_identity, managed_url
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
 )
@@ -25,6 +26,7 @@ from agentforge.kernel import file_lock, process
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
+    get_process_start_time,
     is_pgid_alive,
     terminate_pgid_and_verify,
 )
@@ -120,6 +122,7 @@ class E2eRunConfig(BaseModel):
     timeout_sec: float = Field(default=600.0, gt=0)
     env_overrides: dict[str, str] = Field(default_factory=dict)
     frontend_service_mode: Literal["external", "managed"] | None = None
+    managed_port_mode: Literal["fixed", "auto"] = "fixed"
     dev_server_command: Argv | None = None
     dev_server_env: dict[str, str] = Field(default_factory=dict)
     dev_server_ready_url: str | None = None
@@ -137,6 +140,12 @@ class E2eRunConfig(BaseModel):
                 part for part in self.dev_server_command if part.strip()
             ]:
                 raise ValueError("Managed frontend mode requires a non-empty dev_server_command.")
+        if self.resolved_frontend_service_mode() == "managed" and self.managed_port_mode == "auto":
+            managed_url(self.base_url, 18000)
+            managed_url(self.dev_server_ready_url or self.base_url, 18000)
+            login = self.env_overrides.get("E2E_LOGIN_URL", "")
+            if "{AF_E2E_PORT}" in login or "{AF_E2E_HOST}" in login:
+                managed_url(login, 18000)
         return self
 
     def resolved_frontend_service_mode(self) -> Literal["external", "managed"]:
@@ -240,6 +249,20 @@ def _probe_http_ready(url: str) -> bool:
         return False
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _probe_strict_ready(url: str) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(url, timeout=1.5) as response:
+            return 200 <= int(response.status) < 300
+    except (OSError, urllib.error.URLError):
+        return False
+
+
 class _ManagedDevServer:
     """Starts and tears down an AgentForge-managed local frontend dev server (e.g. `yarn dev`).
 
@@ -259,8 +282,11 @@ class _ManagedDevServer:
         self._secrets = list(secrets)
         self._on_started = on_started
         self._proc: asyncio.subprocess.Process | None = None
+        self._spawn_pending = False
         self.pid: int | None = None
         self.pgid: int | None = None
+        self._start_identity: str | None = None
+        self.ready_listener: tuple[int, str] | None = None
         self._log_task: asyncio.Task[None] | None = None
 
     async def _pump_redacted_log(self, log_path: Path) -> None:
@@ -282,15 +308,15 @@ class _ManagedDevServer:
 
         ready_url = self.config.dev_server_ready_url or self.config.base_url
         # Never silently reuse an already-occupied port in managed mode (could belong to another project).
-        if await asyncio.to_thread(_is_port_open, ready_url) or await asyncio.to_thread(
-            _probe_http_ready, ready_url
-        ):
+        probe = _probe_strict_ready if self.config.managed_port_mode == "auto" else _probe_http_ready
+        if await asyncio.to_thread(_is_port_open, ready_url) or await asyncio.to_thread(probe, ready_url):
             raise RuntimeError(
                 f"Port/URL {ready_url} is already occupied; refusing to silently reuse an unmanaged "
                 "service in managed mode. Use frontend_service_mode='external' for user-provided services."
             )
 
         log_path = self.config.output_dir / "dev-server.log"
+        self._spawn_pending = True
         self._proc = await process.spawn(
             *self.config.dev_server_command,
             cwd=str(self.config.worktree_path),
@@ -298,8 +324,10 @@ class _ManagedDevServer:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+        self._spawn_pending = False
         self.pid = self._proc.pid
         self.pgid = self._proc.pid
+        self._start_identity = get_process_start_time(self._proc.pid)
         if self._on_started is not None:
             self._on_started(self.pid, self.pgid)
         self._log_task = asyncio.create_task(self._pump_redacted_log(log_path))
@@ -310,23 +338,46 @@ class _ManagedDevServer:
                 raise RuntimeError(
                     f"Local dev server exited prematurely with code {self._proc.returncode}"
                 )
-            if await asyncio.to_thread(_probe_http_ready, ready_url):
+            listener = await asyncio.to_thread(self.listener_identity) if self.config.managed_port_mode == "auto" else None
+            if self.config.managed_port_mode == "auto" and listener is None:
+                await asyncio.sleep(0.15)
+                continue
+            if await asyncio.to_thread(probe, ready_url):
+                if self.config.managed_port_mode == "auto":
+                    if await asyncio.to_thread(self.listener_identity) != listener:
+                        continue
+                    self.ready_listener = listener
                 return
             await asyncio.sleep(0.15)
         raise TimeoutError(
             f"Local dev server did not become ready at {ready_url} within {self.config.dev_server_ready_timeout_sec}s"
         )
 
+    def listener_identity(self) -> tuple[int, str] | None:
+        port = urllib.parse.urlparse(self.config.base_url).port
+        if self.pid and port and self._proc and self._proc.returncode is None:
+            return listener_identity(self.pid, self._start_identity, port)
+        return None
+
+    def listener_owned(self) -> bool:
+        if not self.managed or self.config.managed_port_mode != "auto":
+            return True
+        return self.ready_listener is not None and self.listener_identity() == self.ready_listener
+
     async def stop(self) -> tuple[bool, TerminationResult | None]:
         """Stop managed dev server (no-op for external services). Returns `(reaped, term_res)`."""
         if not self.managed or self._proc is None:
-            return True, None
+            return not self._spawn_pending, None
         term_res: TerminationResult | None = None
         try:
             if self.pgid is not None and (
                 self._proc.returncode is None or is_pgid_alive(self.pgid)
             ):
-                term_res = await terminate_pgid_and_verify(self.pgid, self.config.worktree_path)
+                if self._proc.returncode is None and get_process_start_time(self._proc.pid) == self._start_identity and self._start_identity:
+                    term_res = await terminate_pgid_and_verify(self.pgid, self.config.worktree_path)
+                else:
+                    # The group ID may now belong to an unrelated process.
+                    term_res = TerminationResult(pgid_exited=False, remaining_dir_pids=[])
             if self._proc.returncode is None:
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=2.0)

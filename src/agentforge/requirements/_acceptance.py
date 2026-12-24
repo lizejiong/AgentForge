@@ -13,6 +13,7 @@ from agentforge.config.loader import (
 from agentforge.kernel.command_runner import CommandRunner
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import new_id, utc_now_iso
+from agentforge.requirements._managed_repos import RepositoryConflict
 from agentforge.requirements.models import (
     AcceptanceItem,
     EvidenceAttachment,
@@ -183,7 +184,7 @@ class RequirementAcceptanceMixin:
             try:
                 ctrl = self._controller(repositories[repo_id])
                 snap = ctrl.get_status(repo_prog.run_id)
-            except (KeyError, OSError):
+            except (KeyError, OSError, RepositoryConflict):
                 repo_rows.append(row)
                 continue
 
@@ -302,6 +303,8 @@ class RequirementAcceptanceMixin:
         if await self._observe_external_test(snapshot.requirement, "R-IntegrationBefore"):
             raise ValueError("Test environment does not match approved external evidence")
         repositories = self._frozen_repositories(snapshot.requirement)
+        for repo in ac.repo_ids:
+            self.validate_frozen_checkout(repositories[repo])
         timeout = load_config(repositories[ac.repo_ids[0]].path).guardrails.command_timeout_sec
         with tempfile.TemporaryDirectory(prefix="af-integration-") as temp:
             workspace = Path(temp)

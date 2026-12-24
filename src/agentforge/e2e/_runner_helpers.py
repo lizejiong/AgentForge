@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agentforge.e2e._dynamic_port import reconcile_port, runtime_identity
 from agentforge.e2e._runner_env import (
     E2eRunConfig,
     E2eRunLease,
@@ -15,10 +16,11 @@ from agentforge.e2e._runner_env import (
 from agentforge.e2e.acceptance import is_report_execution_complete
 from agentforge.e2e.models import E2eReportSummaryV1, E2eRunDetail, E2eRunStatus, E2eRunSummary
 from agentforge.e2e.snapshot import snapshots_match
-from agentforge.kernel.filesystem import atomic_text, remove_tree
+from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.lock import (
     RunLockBusyError,
     TerminationResult,
+    find_processes_using_dir,
     is_pgid_alive,
     is_pid_matching,
     terminate_pgid_and_verify,
@@ -75,6 +77,8 @@ def _validate_report_identity(
         return f"Report repo_id mismatch: expected {config.repo_id!r}, got {report.repo_id!r}"
     if report.scope is not None and report.scope != config.scope:
         return f"Report scope mismatch: expected {config.scope!r}, got {report.scope!r}"
+    if config.resolved_frontend_service_mode() == "managed" and config.managed_port_mode == "auto" and not report.base_url:
+        return "Managed auto port report is missing its actual base_url."
     if (
         report.base_url is not None
         and report.base_url.rstrip("/") != config.base_url.rstrip("/")
@@ -187,48 +191,75 @@ async def recover_stale_e2e_runs(
 
         try:
             latest, _ = store.get_e2e_run(candidate.requirement_id, candidate.e2e_run_id)
-            if latest.status not in {"queued", "running"}:
+            incomplete = latest.status in {"queued", "running"}
+            if not incomplete and not latest.cleanup_pending:
                 continue
 
             term_res: TerminationResult | None = None
             dev_term_res: TerminationResult | None = None
             pid_info = _read_pid_file(run_output_dir)
-            uncertain = pid_info is None and latest.status == "running"
-            if pid_info is not None and not hasattr(os, "killpg"):
-                uncertain = True
-            elif pid_info is not None:
-                pgid = pid_info.get("pgid")
-                wt_raw = pid_info.get("worktree_path")
-                wt_path = Path(wt_raw) if isinstance(wt_raw, str) and wt_raw else None
-                if isinstance(pgid, int) and pgid > 0 and is_pgid_alive(pgid):
-                    if _owns_group(pid_info, ""):
-                        term_res = await terminate_pgid_and_verify(pgid, wt_path)
+            uncertain = pid_info is None and (latest.status == "running" or latest.cleanup_pending)
+            if pid_info is not None:
+                uncertain |= any(pid_info.get(key) != value for key, value in (
+                    ("requirement_id", latest.requirement_id), ("e2e_run_id", latest.e2e_run_id)))
+                recorded_runtime = pid_info.get("runtime_id")
+                uncertain |= recorded_runtime is not None and recorded_runtime != runtime_identity()
+                uncertain |= bool(pid_info.get("dev_spawn_pending") or pid_info.get("runner_spawn_pending"))
+                # Never signal based on an untrusted/mismatched runtime or resource identity.
+                if not uncertain:
+                    wt_raw = pid_info.get("worktree_path")
+                    wt_path = Path(wt_raw) if isinstance(wt_raw, str) and wt_raw else None
+                    if not hasattr(os, "killpg"):
+                        # Windows Job Objects are kill-on-close. A matching old PID
+                        # is uncertainty, never an invitation to terminate it.
+                        uncertain = any(
+                            type(pid_info.get(prefix + "pid")) is int
+                            and (not isinstance(pid_info.get(prefix + "start"), str)
+                                 or is_pid_matching(pid_info[prefix + "pid"], pid_info[prefix + "start"]))
+                            for prefix in ("", "dev_server_")
+                            if not prefix or pid_info.get("dev_server_managed") is True
+                        )
                     else:
-                        uncertain = True
-                if pid_info.get("dev_server_managed") is True:
-                    dev_pgid = pid_info.get("dev_server_pgid")
-                    if isinstance(dev_pgid, int) and dev_pgid > 0 and is_pgid_alive(dev_pgid):
-                        if _owns_group(pid_info, "dev_server_"):
-                            dev_term_res = await terminate_pgid_and_verify(dev_pgid, wt_path)
-                        else:
-                            uncertain = True
+                        pgid = pid_info.get("pgid")
+                        if isinstance(pgid, int) and pgid > 0 and is_pgid_alive(pgid):
+                            if _owns_group(pid_info, ""):
+                                term_res = await terminate_pgid_and_verify(pgid, wt_path)
+                            else:
+                                uncertain = True
+                        if pid_info.get("dev_server_managed") is True:
+                            dev_pgid = pid_info.get("dev_server_pgid")
+                            if isinstance(dev_pgid, int) and dev_pgid > 0 and is_pgid_alive(dev_pgid):
+                                if _owns_group(pid_info, "dev_server_"):
+                                    dev_term_res = await terminate_pgid_and_verify(dev_pgid, wt_path)
+                                else:
+                                    uncertain = True
 
-            uncertain |= any(r is not None and not r.fully_clean for r in (term_res, dev_term_res))
-            interrupted = latest.model_copy(
-                update={
-                    "status": "interrupted",
-                    "execution_complete": False,
-                    "finished_at": max(datetime.now(timezone.utc), latest.started_at),
-                    "error_message": (
-                        "Runner interrupted. Cleanup pending: process ownership or exit unconfirmed."
-                        if uncertain else "Runner interrupted before completion; recovered via lease check."
-                    ),
-                }
-            )
-            saved = store.update_e2e_run_state(interrupted)
+                    if pid_info.get("managed_port") is not None:
+                        uncertain |= any(r is not None and not r.pgid_exited for r in (term_res, dev_term_res))
+                        uncertain |= wt_path is None or bool(find_processes_using_dir(wt_path))
+                        if not uncertain:
+                            uncertain = not reconcile_port(store.root / "e2e_locks" / "ports", pid_info)
+                    else:
+                        uncertain |= any(r is not None and not r.fully_clean for r in (term_res, dev_term_res))
+
+            if incomplete:
+                interrupted = latest.model_copy(
+                    update={
+                        "status": "interrupted",
+                        "execution_complete": False,
+                        "finished_at": max(datetime.now(timezone.utc), latest.started_at),
+                        "cleanup_pending": uncertain,
+                        "error_message": (
+                            "Runner interrupted. Cleanup pending: process ownership or exit unconfirmed."
+                            if uncertain else "Runner interrupted before completion; recovered via lease check."
+                        ),
+                    }
+                )
+                recovered.append(store.update_e2e_run_state(interrupted))
+            elif not uncertain:
+                store.reconcile_e2e_cleanup(latest.requirement_id, latest.e2e_run_id)
             if not uncertain:
                 _remove_pid_file(run_output_dir)
-            recovered.append(saved)
         finally:
             lease.release()
     return recovered
@@ -240,25 +271,11 @@ def cleanup_e2e_artifacts(
     *,
     keep_last: int = 10,
 ) -> list[Path]:
-    """Rolling cleanup of old E2E output directories beyond `keep_last` (diagnostic runs pruned first)."""
+    """Keep evidence until ownership and reference checks can prove deletion safe.
 
-    runs = store.list_e2e_runs(requirement_id)
-    if len(runs) <= keep_last:
-        return []
-    excess = len(runs) - keep_last
-    ordered = sorted(
-        runs,
-        key=lambda r: (0 if r.purpose == "diagnostic" else 1, r.sequence),
-    )
-    removed: list[Path] = []
-    for run in ordered[:excess]:
-        if run.status in {"queued", "running"} or not run.report_dir:
-            continue
-        target = Path(run.report_dir)
-        if target.is_dir() and not (target / "runner.pid.json").exists():
-            try:
-                remove_tree(target)
-            except OSError:
-                continue
-            removed.append(target)
-    return removed
+    A count limit alone cannot distinguish formal evidence from unreferenced
+    diagnostics, especially after restart. Feedback and acceptance records
+    may refer to either kind of output, and old rows lack ownership metadata.
+    Preserve all existing evidence until absence of references is provable.
+    """
+    return []

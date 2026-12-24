@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import sys
 import threading
@@ -216,6 +217,13 @@ async def test_proxy_call_limit_timeout_redaction_and_truncation(tmp_path: Path)
 
 
 async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This fixture is a loopback-only server, not an external provider. Ignore
+    # the test runner's proxy environment (including SOCKS) without changing
+    # the production client's proxy or redirect policy.
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     seen_auth: list[str] = []
     server = Server("http-mock")
 
@@ -265,7 +273,7 @@ async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pyt
         monkeypatch.setenv("HTTP_MCP_TOKEN", "http-secret-token-99999")
         provider = McpProviderConfig(
             transport="http",
-            url=f"http://127.0.0.1:{port}/mcp",
+            url=f"http://127.0.0.1:{port}/mcp/",
             categories=["config_center"],
             operations={"af_inspect": {"kind": "read"}},
             credentials={"read": {
@@ -278,6 +286,11 @@ async def test_streamable_http_mcp_client_headers_and_redaction(monkeypatch: pyt
         assert result["current_version"] == "v7"
         assert "http-secret-token-99999" not in result["state_summary"]["note"]
         assert seen_auth and all(v == "Bearer http-secret-token-99999" for v in seen_auth)
+        # Starlette redirects the mount without its trailing slash; a credential
+        # bearing provider client must not automatically follow that redirect.
+        redirected = provider.model_copy(update={"url": f"http://127.0.0.1:{port}/mcp"})
+        with pytest.raises(McpOperationError):
+            await McpClient({"http_mock": redirected}).call(resource, "af_inspect", {})
     finally:
         srv.should_exit = True
         thread.join(timeout=5)

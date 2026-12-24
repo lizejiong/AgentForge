@@ -273,6 +273,7 @@ class RequirementAnalysisMixin:
                     )
                 for candidate in record.candidates:
                     if candidate.repo_id in shortlist:
+                        self.validate_frozen_checkout(repositories[candidate.repo_id])
                         self._export_commit(
                             repositories[candidate.repo_id].path,
                             candidate.base_commit_sha,

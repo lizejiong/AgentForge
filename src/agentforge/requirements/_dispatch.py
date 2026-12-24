@@ -11,6 +11,7 @@ from agentforge.control.controller import WorkflowController
 from agentforge.control.models import FrozenRunSpec, RunRequest
 from agentforge.kernel import file_lock
 from agentforge.kernel.lock import RunLockBusyError
+from agentforge.kernel.storage import require_storage
 from agentforge.requirements.models import (
     DeliveryPlan,
     Repository,
@@ -28,6 +29,7 @@ from agentforge.requirements.prd import (
 
 class RequirementDispatchMixin:
     def _controller(self, repo: Repository) -> WorkflowController:
+        self.validate_frozen_checkout(repo)
         if not repo.path.is_dir():
             raise KeyError(f"Repository {repo.repo_id} is unavailable at {repo.path}.")
         if repo.path not in self._controllers:
@@ -119,6 +121,8 @@ class RequirementDispatchMixin:
                 ]
                 if any(progress[upstream].status != "COMPLETED" for upstream in dependencies):
                     continue
+                require_storage(self.store.root)
+                require_storage(repositories[scope.repo_id].path)
                 ctrl = self._controller(repositories[scope.repo_id])
                 if record.entry_mode == "standard":
                     spec = self._repository_spec(record, plan, scope.repo_id, progress, repositories)

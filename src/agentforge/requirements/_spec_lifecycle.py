@@ -20,9 +20,11 @@ from agentforge.prompts.analyst import (
 )
 from agentforge.requirements._external_prod import supersede_production
 from agentforge.requirements._external_sources import fetch_references, trusted_plan
+from agentforge.requirements._managed_repos import ManagedRepo
 from agentforge.requirements._publisher import enqueue_publications
 from agentforge.requirements.models import (
     Candidate,
+    CandidateRequest,
     DeliveryPlan,
     RequirementRecord,
     SourceDocument,
@@ -170,6 +172,7 @@ class RequirementSpecLifecycleMixin:
                 planned_ids = {r.repo_id for r in record.plan.repositories}
                 for candidate in record.candidates:
                     if candidate.repo_id in planned_ids:
+                        self.validate_frozen_checkout(repositories[candidate.repo_id])
                         self._export_commit(
                             repositories[candidate.repo_id].path,
                             candidate.base_commit_sha,
@@ -280,6 +283,7 @@ class RequirementSpecLifecycleMixin:
             repositories = self._frozen_repositories(record)
             for repo in record.candidates:
                 if any(item.repo_id == repo.repo_id for item in plan.repositories):
+                    self.validate_frozen_checkout(repositories[repo.repo_id])
                     self._resolve_commit(repositories[repo.repo_id].path, repo.base_commit_sha)
             record.plan = approved_plan
             record.approved_at = utc_now_iso()
@@ -300,12 +304,23 @@ class RequirementSpecLifecycleMixin:
         )
         return approved
 
-    def revise(self, requirement_id: str) -> RequirementRecord:
+    def revise(self, requirement_id: str, *, revised_id: str | None = None) -> RequirementRecord:
+        next_id = revised_id or new_id("req")
+        with self._freeze_pins(next_id) as pins:
+            return self._revise_with_freeze(requirement_id, next_id, pins)
+
+    def _revise_with_freeze(self, requirement_id: str, next_id: str, pins: list[tuple[ManagedRepo, str, str]]) -> RequirementRecord:
         record = self.store.get(requirement_id)
         if not record.approved_at:
             raise ValueError("Edit the draft plan before approval.")
         candidates: list[Candidate] = []
-        for repo in record.candidates:
+        repositories = self._frozen_repositories(record)
+        for repo in sorted(record.candidates, key=lambda item: item.managed_repo_id or item.repo_id):
+            if repo.source_mode == "managed":
+                selection = CandidateRequest(repo_id=repo.repo_id, base_ref=repo.base_ref, target_ref=repo.target_ref, role=repo.role)
+                candidates.append(self.freeze_managed(record.project_id, repositories[repo.repo_id], selection, repo.role,
+                                                      record.entry_mode == "verify" and repo.role == "write", next_id, pins))
+                continue
             if record.entry_mode == "verify" and repo.role == "write":
                 target_ref = repo.target_ref or "HEAD"
                 target_sha = self._resolve_commit(repo.path, target_ref)
@@ -332,16 +347,23 @@ class RequirementSpecLifecycleMixin:
                         update={"base_commit_sha": self._resolve_commit(repo.path, repo.base_ref)}
                     )
                 )
+        order = {item.repo_id: index for index, item in enumerate(record.candidates)}
+        candidates.sort(key=lambda item: order[item.repo_id])
         is_direct = record.entry_mode != "standard"
         new_run_ids = (
             {repo.repo_id: new_id("run") for repo in record.plan.repositories if repo.role == "write"}
             if is_direct and record.plan is not None
             else {}
         )
+        def side_effect(conn, row):
+            self._check_frozen_bindings(conn, row)
+            supersede_production(conn, requirement_id)
+
         revised = self.store.create(
             record.model_copy(
                 update={
-                    "requirement_id": new_id("req"),
+                    "requirement_id": next_id,
+                    "request_digest": None,
                     "previous_requirement_id": requirement_id,
                     "lineage_id": record.lineage_id or requirement_id,
                     "version": record.version + 1,
@@ -352,13 +374,14 @@ class RequirementSpecLifecycleMixin:
                     "run_ids": new_run_ids,
                     "evidence": {},
                     "deliveries": {},
+                    "pending_deliveries": {},
                     "dispatch_error": None,
                     "e2e_snapshot_revision": record.e2e_snapshot_revision + 1,
                     "external_drift": [],
                     "external_test_baseline": {},
                 }
             ),
-            side_effect=lambda conn, _row: supersede_production(conn, requirement_id),
+            side_effect=side_effect,
         )
         self._event_log(revised.requirement_id).append(
             "requirement.created",

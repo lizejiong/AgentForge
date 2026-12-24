@@ -313,6 +313,11 @@ class E2eRunSummary(BaseModel):
     report_dir: str = ""
     import_digest: str | None = None
     error_message: str = ""
+    cleanup_pending: bool = False
+    managed_port: int | None = None
+    managed_service_pid: int | None = None
+    managed_service_start: str | None = None
+    managed_service_runtime_id: str | None = None
     feedback_id: str | None = None
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None

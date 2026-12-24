@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from agentforge.cli.external import _secret_input
 from agentforge.cli.external import _show as _show_json
 from agentforge.control.controller import WorkflowController
+from agentforge.requirements._managed_repos import ManagedRepoRequest
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     BusinessProject,
@@ -22,6 +23,8 @@ from agentforge.requirements.models import (
 )
 
 app = typer.Typer(help="导入资料、规划跨仓需求、派发单仓运行与整体验收。")
+repo_app = typer.Typer(help="接入、同步、查询和清理服务端托管 Git 仓库。")
+app.add_typer(repo_app, name="repo")
 
 
 def _controller() -> RequirementController:
@@ -42,6 +45,48 @@ def _errors() -> Iterator[None]:
         yield
     except (KeyError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@repo_app.command("clone")
+def clone_managed_repository(project_id: str, repo_id: str, remote: str, branch: str = "main") -> None:
+    """登记并克隆一个远端仓；重复相同参数会核对既有登记。"""
+    with _errors():
+        _show(_controller().clone_managed(project_id, ManagedRepoRequest(repo_id=repo_id, remote=remote, branch=branch), getuser()))
+
+
+@repo_app.command("list")
+def list_managed_repositories(project_id: str) -> None:
+    """列出托管仓登记状态、最近同步与失败克隆清理身份。"""
+    with _errors():
+        _show_json([repo.model_dump(mode="json") for repo in _controller().managed_repositories(project_id)])
+
+
+@repo_app.command("fetch")
+def fetch_managed_repository(project_id: str, repo_id: str, branch: str | None = None) -> None:
+    """只同步指定远端分支，不修改已有需求基线。"""
+    with _errors():
+        result = _controller().fetch_managed(project_id, repo_id, branch, getuser())
+        _show_json({**result, "repository": result["repository"].model_dump(mode="json")})
+
+
+@repo_app.command("branches")
+def list_managed_branches(project_id: str, repo_id: str) -> None:
+    """查询远端当前分支及提交 SHA。"""
+    with _errors():
+        _show_json(_controller().list_managed_branches(project_id, repo_id))
+
+
+@repo_app.command("cleanup")
+def cleanup_managed_repository(
+    project_id: str, repo_id: str,
+    identity: str = typer.Option(..., "--identity", help="repo list 中显示的失败克隆清理身份"),
+    yes: bool = typer.Option(False, "--yes", help="确认删除指定失败克隆"),
+) -> None:
+    """仅删除可确认无主的失败克隆临时目录。"""
+    with _errors():
+        if not yes and not typer.confirm("确认清理这个失败克隆的临时目录？"):
+            raise typer.Abort()
+        _show(_controller().cleanup_managed(project_id, repo_id, identity, getuser()))
 
 
 @app.command("project")

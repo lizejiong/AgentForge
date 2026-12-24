@@ -898,8 +898,9 @@ sys.exit(0)
             cache_dir=tmp_path / "hub" / "requirements" / "req_r1" / "e2e" / "cache",
         )
     )
-    # Oldest diagnostic run directory should have been pruned by rolling cleanup
-    assert not old_dirs[0].exists()
+    # No proof of unreferenced output: retain every historical run directory.
+    assert all(path.exists() for path in old_dirs)
+    assert report_dir.exists()
     # Latest run directory must remain intact
     assert (tmp_path / "hub" / "requirements" / "req_r1" / "e2e" / "runs" / "e2e_trigger_cleanup").exists()
 

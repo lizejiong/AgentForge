@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from agentforge.config.argv import validate_argv
 from agentforge.config.secrets import reject_sensitive_kv, reject_url_credentials, sensitive_name
+from agentforge.e2e._dynamic_port import managed_url
 
 
 def _reject_url_credentials(value: str, field_name: str) -> str:
@@ -30,6 +31,7 @@ class ProjectE2eConfig(BaseModel):
     base_url: str = ""
     backend_url: str = ""
     frontend_service_mode: Literal["external", "managed"] = "external"
+    managed_port_mode: Literal["fixed", "auto"] = "fixed"
     dev_server_command: list[str] = Field(default_factory=list)
     dev_server_ready_url: str = ""
     dev_server_env: dict[str, str] = Field(default_factory=dict)
@@ -62,6 +64,11 @@ class ProjectE2eConfig(BaseModel):
     def _validate_managed(self) -> ProjectE2eConfig:
         if self.frontend_service_mode == "managed" and not self.dev_server_command:
             raise ValueError("项目级 E2E 配置选择 managed 模式时必须填写 dev_server_command。")
+        if self.frontend_service_mode == "managed" and self.managed_port_mode == "auto":
+            managed_url(self.base_url, 18000)
+            managed_url(self.dev_server_ready_url or self.base_url, 18000)
+            if "{AF_E2E_PORT}" in self.login_url or "{AF_E2E_HOST}" in self.login_url:
+                managed_url(self.login_url, 18000)
         if self.dev_server_command:
             validate_argv(self.dev_server_command)
         return self

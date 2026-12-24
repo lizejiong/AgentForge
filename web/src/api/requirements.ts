@@ -9,7 +9,21 @@ import {
 
 import type { Classification, DocRef, ExternalGovernance, ExternalReference, ExternalRun } from "./external";
 
+export interface ManagedRepository {
+  managed_repo_id: string;
+  repo_id: string;
+  remote: string;
+  branch: string;
+  status: string;
+  last_fetch_at?: string | null;
+  error?: string;
+  cleanup_identity?: string | null;
+}
+
 export interface Repository {
+  source_mode?: "local" | "managed";
+  managed_repo_id?: string | null;
+  remote?: string;
   repo_id: string;
   path: string;
   base_ref: string;
@@ -40,6 +54,7 @@ export interface ProjectE2eConfig {
   base_url: string;
   backend_url: string;
   frontend_service_mode: "external" | "managed";
+  managed_port_mode?: "fixed" | "auto";
   dev_server_command: string[];
   dev_server_ready_url: string;
   dev_server_env: Record<string, string>;
@@ -84,9 +99,13 @@ export interface CandidateRequest {
   role: CandidateRole;
   base_ref?: string;
   target_ref?: string;
+  expected_base_commit_sha?: string;
+  expected_target_commit_sha?: string;
 }
 
 export interface Candidate {
+  source_mode?: "local" | "managed";
+  remote?: string;
   repo_id: string;
   role: CandidateRole;
   base_ref: string;
@@ -185,6 +204,10 @@ export interface RepositoryDelivery {
   target_branch: string;
   source_branch: string;
   commit_sha: string;
+  head_commit_sha?: string;
+  remote?: string;
+  provider?: string;
+  state?: string;
   pr_url: string;
   pr_number: number | null;
   draft: boolean;
@@ -209,6 +232,7 @@ export interface RequirementRecord {
   previous_requirement_id: string | null;
   run_ids: Record<string, string>;
   deliveries?: Record<string, RepositoryDelivery>;
+  pending_deliveries?: Record<string, RepositoryDelivery>;
   dispatch_error: string | null;
   external_doc_refs?: DocRef[];
   external_drift?: ExternalRun["observations"];
@@ -492,6 +516,9 @@ export interface E2eRunSummary {
   report_dir: string;
   import_digest: string | null;
   error_message: string;
+  cleanup_pending?: boolean;
+  managed_port?: number | null;
+  managed_service_pid?: number | null;
   feedback_id: string | null;
   started_at: string;
   finished_at: string | null;
@@ -566,6 +593,7 @@ export interface RunE2ePayload {
   scope?: "req" | "p0" | "all";
   environment_confirmed?: boolean;
   frontend_service_mode?: "external" | "managed";
+  managed_port_mode?: "fixed" | "auto";
   dev_server_command?: string[];
   dev_server_env?: Record<string, string>;
   dev_server_ready_url?: string;
@@ -605,7 +633,8 @@ export interface RequirementStatus {
 export interface RequirementJob {
   job_id: string;
   requirement_id: string;
-  kind: "analyze" | "td" | "integration_feedback";
+  kind: "analyze" | "td" | "integration_feedback" | "clone" | "fetch" | "create";
+  result?: unknown;
   status: "running" | "completed" | "failed";
   started_at: string;
   finished_at: string | null;
@@ -630,7 +659,34 @@ async function waitForRequirementJob(id: string, jobId: string): Promise<Require
   }
 }
 
+const managedUrl = (project: string, repo?: string) =>
+  `/api/business-projects/${encodeURIComponent(project)}/managed-repositories${repo ? "/" + encodeURIComponent(repo) : ""}`;
+
+async function waitDeploymentJob(job: RequirementJob): Promise<unknown> {
+  while (true) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    const current = await apiFetch<RequirementJob>(`/api/deployment/operations/${encodeURIComponent(job.job_id)}`);
+    if (current.status === "completed") return current.result;
+    if (current.status === "failed") throw new Error(current.error || "部署操作失败");
+  }
+}
+
 export const requirementsApi = {
+  managedRepositories: (project: string) =>
+    apiFetch<{ repositories: ManagedRepository[] }>(managedUrl(project)),
+  cloneManaged: async (project: string, body: { repo_id: string; remote: string; branch: string }) => {
+    const { job } = await apiFetch<{ job: RequirementJob }>(managedUrl(project), {method: "POST", body: JSON.stringify(body)});
+    await waitDeploymentJob(job);
+  },
+  fetchManaged: async (project: string, repo: string, branch?: string) => {
+    const { job } = await apiFetch<{ job: RequirementJob }>(managedUrl(project, repo) + "/fetch", {method: "POST", body: JSON.stringify({branch})});
+    await waitDeploymentJob(job);
+  },
+  managedBranches: (project: string, repo: string) =>
+    apiFetch<{ branches: Record<string, string> }>(managedUrl(project, repo) + "/branches"),
+  cleanupManaged: (project: string, repo: string, identity: string) =>
+    apiFetch<ManagedRepository>(managedUrl(project, repo) + "/cleanup", {method: "POST", body: JSON.stringify({identity})}),
+  storage: () => apiFetch<{hub: {free_bytes: number; ready: boolean}, repositories: {free_bytes: number; ready: boolean}}>("/api/deployment/storage"),
   projects: (signal?: AbortSignal) => apiFetch<ProjectsResponse>("/api/business-projects", { signal }),
   saveProject: (project: BusinessProject) =>
     apiFetch<BusinessProject>("/api/business-projects", {
@@ -654,11 +710,22 @@ export const requirementsApi = {
     urlFor(id, `/evidence-attachments/${encodeURIComponent(attachmentId)}/raw`),
   acceptanceOverview: (id: string, signal?: AbortSignal) =>
     apiFetch<RequirementAcceptanceOverview>(urlFor(id, "/acceptance-overview"), { signal }),
-  create: (spec: RequirementRequest, files: File[]) => {
+  create: async (spec: RequirementRequest, files: File[], requirementId?: string) => {
     const body = new FormData();
     body.set("spec", JSON.stringify(spec));
+    if (requirementId) body.set("requirement_id", requirementId);
     files.forEach((file) => body.append("files", file));
-    return apiFetch<RequirementStatus>("/api/requirements", { method: "POST", body });
+    const response = await apiFetch<RequirementStatus | {job: RequirementJob; requirement_id: string}>("/api/requirements", { method: "POST", body });
+    if ("job" in response) {
+      try { await waitDeploymentJob(response.job); }
+      catch (cause) {
+        // A restarted server may lose the in-memory operation but not a committed requirement.
+        try { return await apiFetch<RequirementStatus>(urlFor(response.requirement_id)); }
+        catch { throw cause; }
+      }
+      return apiFetch<RequirementStatus>(urlFor(response.requirement_id));
+    }
+    return response;
   },
   analyze: async (id: string, feedback?: string, images?: File[]): Promise<RequirementStatus> => {
     let payload: RequirementStatus | { job?: RequirementJob; status?: RequirementStatus };
@@ -711,7 +778,18 @@ export const requirementsApi = {
   waitForJob: (id: string, jobId: string) => waitForRequirementJob(id, jobId),
   approve: (id: string, plan: DeliveryPlan) => post(id, "/approve", plan),
   dispatch: (id: string) => post(id, "/run"),
-  revise: (id: string) => post(id, "/revise"),
+  revise: async (id: string) => {
+    const response = await apiFetch<RequirementStatus | {job: RequirementJob; requirement_id: string}>(urlFor(id, "/revise"), {method: "POST"});
+    if ("job" in response) {
+      try { await waitDeploymentJob(response.job); }
+      catch (cause) {
+        try { return await apiFetch<RequirementStatus>(urlFor(response.requirement_id)); }
+        catch { throw cause; }
+      }
+      return apiFetch<RequirementStatus>(urlFor(response.requirement_id));
+    }
+    return response;
+  },
   evidence: (id: string, evidence: IntegrationEvidence, images?: File[]) => {
     if (images && images.length > 0) {
       const body = new FormData();

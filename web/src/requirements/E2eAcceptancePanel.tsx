@@ -42,6 +42,7 @@ const SENSITIVE_KEY_RE = /(SECRET|TOKEN|PASSWORD|PASS|COOKIE|API_KEY)/i;
 
 const INITIAL_CONFIG: E2eConfigState = {
   frontendMode: "external",
+  managedPortMode: "fixed",
   baseUrl: "http://127.0.0.1:5173",
   backendUrl: "",
   devServerCommand: "npm run dev",
@@ -164,6 +165,7 @@ export function E2eAcceptancePanel({
       baseUrl: cfg.base_url || prev.baseUrl,
       backendUrl: cfg.backend_url || "",
       frontendMode: cfg.frontend_service_mode || "external",
+      managedPortMode: cfg.managed_port_mode || "fixed",
       devServerCommand:
         cfg.dev_server_command.length > 0 ? cfg.dev_server_command.join(" ") : prev.devServerCommand,
       devServerReadyUrl: cfg.dev_server_ready_url || "",
@@ -275,6 +277,7 @@ export function E2eAcceptancePanel({
         base_url: config.baseUrl.trim(),
         backend_url: config.backendUrl.trim(),
         frontend_service_mode: config.frontendMode,
+        managed_port_mode: config.frontendMode === "managed" ? config.managedPortMode : "fixed",
         dev_server_command:
           config.frontendMode === "managed"
             ? parseCommandArgs(config.devServerCommand.trim() || "npm run dev")
@@ -319,6 +322,7 @@ export function E2eAcceptancePanel({
         scope,
         environment_confirmed: environmentConfirmed,
         frontend_service_mode: config.frontendMode,
+        managed_port_mode: config.frontendMode === "managed" ? config.managedPortMode : "fixed",
         ...(config.frontendMode === "managed"
           ? {
               dev_server_command: parseCommandArgs(

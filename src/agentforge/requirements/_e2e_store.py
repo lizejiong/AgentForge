@@ -348,16 +348,36 @@ class RequirementE2eStoreMixin:
         return [E2eRunSummary.model_validate_json(row[0]) for row in rows]
 
     def list_incomplete_e2e_runs(self) -> list[E2eRunSummary]:
-        """Return all queued or running E2E runs across requirements for lease-safe recovery."""
+        """Return unfinished runs and terminal cleanup-pending rows for lease-safe recovery."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT summary_json FROM e2e_runs
                 WHERE json_extract(summary_json, '$.status') IN ('queued', 'running')
+                   OR json_extract(summary_json, '$.cleanup_pending') = 1
                 ORDER BY requirement_id ASC, sequence ASC
                 """
             ).fetchall()
         return [E2eRunSummary.model_validate_json(row[0]) for row in rows]
+
+    def reconcile_e2e_cleanup(self, requirement_id: str, e2e_run_id: str) -> None:
+        """Clear a proven cleanup flag without changing terminal verification evidence."""
+        with self.connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT summary_json, detail_json FROM e2e_runs WHERE requirement_id=? AND e2e_run_id=?",
+                (requirement_id, e2e_run_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(e2e_run_id)
+            summary = E2eRunSummary.model_validate_json(row[0])
+            if summary.status in {"queued", "running"} or not summary.cleanup_pending:
+                return
+            summary = summary.model_copy(update={"cleanup_pending": False})
+            detail = E2eRunDetail.model_validate_json(row[1]).model_copy(update={"summary": summary}) if row[1] else None
+            conn.execute(
+                "UPDATE e2e_runs SET summary_json=?, detail_json=? WHERE requirement_id=? AND e2e_run_id=?",
+                (summary.model_dump_json(), detail.model_dump_json() if detail else None, requirement_id, e2e_run_id),
+            )
 
     def get_e2e_run(
         self, requirement_id: str, e2e_run_id: str

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agentforge.control.resolver import make_project_id
 from agentforge.e2e.acceptance import evaluate_e2e_acceptance
+from agentforge.requirements._managed_repos import RepositoryConflict
 from agentforge.requirements.models import (
     CrossRepoIntegrationSummary,
     DeliveryPlan,
@@ -27,6 +28,7 @@ from agentforge.requirements.workspace import (
 
 class RequirementStatusMixin:
     def _snapshot(self, repo: Repository, commit: str) -> Path:
+        self.validate_frozen_checkout(repo)
         # Commit-addressed snapshots are reused for the same registered repository.
         repo_key = make_project_id(repo.path)
         destination = self.store.root / "snapshots" / repo_key / commit
@@ -64,7 +66,7 @@ class RequirementStatusMixin:
                 continue
             try:
                 ctrl = self._controller(repositories[repo_id])
-            except (KeyError, OSError) as exc:
+            except (KeyError, OSError, RepositoryConflict) as exc:
                 result.append(
                     RepositoryProgress(
                         repo_id=repo_id,

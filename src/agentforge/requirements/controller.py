@@ -24,6 +24,7 @@ from agentforge.requirements._external_evidence import RequirementExternalEviden
 from agentforge.requirements._external_prod import RequirementExternalProductionMixin
 from agentforge.requirements._external_sources import RequirementExternalSourcesMixin
 from agentforge.requirements._integration import RequirementIntegrationMixin
+from agentforge.requirements._managed_repos import ManagedRepositoryMixin
 from agentforge.requirements._repo_delivery import RequirementRepoDeliveryMixin
 from agentforge.requirements._spec_lifecycle import RequirementSpecLifecycleMixin
 from agentforge.requirements._status import RequirementStatusMixin
@@ -41,6 +42,7 @@ __all__ = [
 
 class RequirementController(
     RequirementCatalogMixin,
+    ManagedRepositoryMixin,
     RequirementExternalSourcesMixin,
     RequirementExternalEvidenceMixin,
     RequirementExternalDeliveryMixin,

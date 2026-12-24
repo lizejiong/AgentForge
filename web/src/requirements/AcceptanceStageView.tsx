@@ -132,6 +132,9 @@ function CommandCopyBox({ label, command }: { label: string; command: string }) 
 function RepoDeliveryCard({
   requirementId,
   requirementTitle,
+  managed,
+  remote,
+  pendingDelivery,
   repo,
   localAcs,
   onOpenDetail,
@@ -139,6 +142,9 @@ function RepoDeliveryCard({
 }: {
   requirementId: string;
   requirementTitle: string;
+  managed: boolean;
+  remote?: string;
+  pendingDelivery?: boolean;
   repo: RepoAcceptanceOverview;
   localAcs: Acceptance[];
   onOpenDetail: (repoId: string, artifact?: string) => void;
@@ -148,7 +154,8 @@ function RepoDeliveryCard({
   const [busy, setBusy] = useState<"" | "merge" | "pr">("");
   const [error, setError] = useState("");
 
-  const isDone = repo.status === "COMPLETED" && repo.report_valid !== false;
+  const isDone = repo.status === "COMPLETED" && (managed ? repo.report_valid === true : repo.report_valid !== false);
+  const githubSupported = !managed || /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)[\w.-]+\/[\w.-]+$/i.test(remote || "");
   const isAttention = ["PAUSED_HITL", "ESCALATED", "FAILED", "STALE", "UNAVAILABLE"].includes(
     repo.status,
   );
@@ -200,6 +207,7 @@ function RepoDeliveryCard({
       onDelivered(next);
     } catch (cause) {
       setError((cause as Error).message);
+      void requirementsApi.status(requirementId).then(onDelivered).catch(() => {});
     } finally {
       setBusy("");
     }
@@ -352,6 +360,7 @@ function RepoDeliveryCard({
                   </span>
                 )}
                 <span className="muted" style={{ fontSize: 12 }}>
+                  {delivery.mode === "pr" && (delivery.provider || delivery.head_commit_sha) && <span> {delivery.provider || "PR"} · {delivery.state || "已确认"}{delivery.draft ? " · 草稿" : ""}{delivery.head_commit_sha ? ` · Head ${delivery.head_commit_sha.slice(0, 12)}` : ""} · </span>}
                   {formatDateTime(delivery.delivered_at)}
                 </span>
               </div>
@@ -369,6 +378,8 @@ function RepoDeliveryCard({
             </div>
           )}
 
+          {pendingDelivery && <p className="notice warning">远端交付待对账；请重试查询实际 PR 回执，未确认前不算交付成功。</p>}
+          {managed && <p className="muted">{githubSupported ? "GitHub · 支持创建 PR，托管仓不执行本地合入" : "当前远端仅支持 Git 同步；请由仓库管理员按已验收提交在平台完成交付。"}</p>}
           {isDone && (
             <div className="delivery-action-bar">
               <div className="inline-actions" style={{ gap: 8 }}>
@@ -382,6 +393,7 @@ function RepoDeliveryCard({
                 />
               </div>
               <div className="inline-actions" style={{ gap: 6 }}>
+                {!managed && <>
                 <select
                   className="delivery-strategy-select"
                   aria-label="合入方式"
@@ -400,13 +412,14 @@ function RepoDeliveryCard({
                 >
                   {busy === "merge" ? "合入中…" : `一键合入 ${baseRef}`}
                 </button>
+                </>}
                 <button
                   type="button"
                   className="secondary compact"
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || !githubSupported}
                   onClick={() => void handleCreatePr()}
                 >
-                  {busy === "pr" ? "创建 PR 中…" : "一键创建 PR"}
+                  {busy === "pr" ? "确认远端 PR 中…" : pendingDelivery ? "重试对账" : "一键创建 PR"}
                 </button>
               </div>
             </div>
@@ -418,7 +431,7 @@ function RepoDeliveryCard({
             </p>
           )}
 
-          <details className="req-details">
+          {!managed && <details className="req-details">
             <summary>
               手动合入与 PR 命令 · <code className="mono">{branch}</code>
             </summary>
@@ -426,7 +439,7 @@ function RepoDeliveryCard({
               <CommandCopyBox label="本地合入命令" command={mergeCmd} />
               <CommandCopyBox label="推送并创建 PR 命令" command={prCmd} />
             </div>
-          </details>
+          </details>}
         </div>
       )}
     </article>
@@ -740,6 +753,9 @@ export function AcceptanceStageView({
                 );
                 return (
                   <RepoDeliveryCard
+                    managed={snapshot.requirement.candidates.find(c => c.repo_id === repo.repo_id)?.source_mode === "managed"}
+                    remote={snapshot.requirement.candidates.find(c => c.repo_id === repo.repo_id)?.remote}
+                    pendingDelivery={Boolean(snapshot.requirement.pending_deliveries?.[repo.repo_id])}
                     key={repo.repo_id}
                     requirementId={id}
                     requirementTitle={snapshot.requirement.title}

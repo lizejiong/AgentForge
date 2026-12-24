@@ -12,6 +12,7 @@ from agentforge.e2e.config import resolve_e2e_execution_env
 from agentforge.e2e.models import E2eCounts, E2eRunSummary
 from agentforge.e2e.runner import E2eRunConfig, cleanup_e2e_artifacts, redact_secrets
 from agentforge.e2e.snapshot import snapshots_match
+from agentforge.kernel.storage import require_storage
 from agentforge.kernel.store import new_id
 from agentforge.requirements._e2e_artifacts import (
     create_e2e_worktree as _create_e2e_worktree,
@@ -61,6 +62,7 @@ class RequirementE2eExecMixin:
         scope: Literal["req", "p0", "all"] = "req",
         environment_confirmed: bool = False,
         frontend_service_mode: Literal["external", "managed"] | None = None,
+        managed_port_mode: Literal["fixed", "auto"] | None = None,
         dev_server_command: list[str] | None = None,
         dev_server_env: dict[str, str] | None = None,
         dev_server_ready_url: str | None = None,
@@ -156,6 +158,8 @@ class RequirementE2eExecMixin:
         output_dir = self.store.root / "e2e_runs" / requirement_id / e2e_run_id
         cache_dir = self.store.root / "e2e_cache" / target_repo_id
 
+        require_storage(self.store.root)
+        require_storage(repo_path)
         config = E2eRunConfig(
             requirement_id=requirement_id,
             e2e_run_id=e2e_run_id,
@@ -178,6 +182,7 @@ class RequirementE2eExecMixin:
             timeout_sec=timeout_sec,
             env_overrides=resolved_child_env,
             frontend_service_mode=resolved_mode,
+            managed_port_mode=managed_port_mode or getattr(self._project_e2e_config(record.project_id), "managed_port_mode", "fixed"),
             dev_server_command=resolved_cmd,
             dev_server_env=resolved_dev_env,
             dev_server_ready_url=resolved_ready_url,

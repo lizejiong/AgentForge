@@ -27,6 +27,7 @@ class RequirementStore(RequirementE2eStoreMixin):
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS business_projects (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
             )
+            conn.execute("CREATE TABLE IF NOT EXISTS managed_repositories (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, repo_id TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id,repo_id))")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS requirements (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
             )
@@ -91,11 +92,46 @@ class RequirementStore(RequirementE2eStoreMixin):
 
     def save_project(self, project: BusinessProject) -> BusinessProject:
         with self.connect(write=True) as conn:
+            # Even specialized configuration writers must not overwrite a
+            # managed binding concurrently published by clone completion.
+            row = conn.execute("SELECT payload FROM business_projects WHERE id=?", (project.project_id,)).fetchone()
+            existing = BusinessProject.model_validate_json(row[0]) if row else None
+            new = {repo.repo_id: repo for repo in project.repositories}
+            if existing is not None:
+                for current in existing.repositories:
+                    replacement = new.get(current.repo_id)
+                    if current.source_mode == "managed" and (
+                        replacement is None
+                        or replacement.source_mode != "managed"
+                        or replacement.managed_repo_id != current.managed_repo_id
+                        or replacement.path != current.path
+                        or replacement.remote != current.remote
+                        or replacement.base_ref != current.base_ref
+                    ):
+                        raise ValueError("Project managed bindings changed; reload the project and retry")
+            reserved = conn.execute(
+                "SELECT repo_id FROM managed_repositories WHERE project_id=?",
+                (project.project_id,),
+            ).fetchall()
+            if any(repo_id in new and new[repo_id].source_mode != "managed" for (repo_id,) in reserved):
+                raise ValueError("Repository identifier reserved for a managed checkout")
             conn.execute(
                 "INSERT INTO business_projects VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
                 (project.project_id, project.model_dump_json()),
             )
         return project
+
+    def update_project(self, project_id: str, **updates) -> BusinessProject:
+        # Only the indicated fields change; reread within the same write transaction.
+        with self.connect(write=True) as conn:
+            row = conn.execute("SELECT payload FROM business_projects WHERE id=?", (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown business project: {project_id}")
+            if set(updates) - {"e2e_config", "external_resources"}:
+                raise ValueError("Repository registration is not a project setting")
+            project = BusinessProject.model_validate_json(row[0]).model_copy(update=updates)
+            conn.execute("UPDATE business_projects SET payload=? WHERE id=?", (project.model_dump_json(), project_id))
+            return project
 
     def create(self, record: RequirementRecord, *, side_effect=None) -> RequirementRecord:
         with self.connect(write=True) as conn:
