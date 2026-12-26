@@ -9,10 +9,12 @@ from typing import Any, Callable
 
 from agentforge.adapters.base import AgentAdapter
 from agentforge.adapters.runner import InvocationRunner, get_adapter
+from agentforge.config.build_profile import FrozenBuild
 from agentforge.config.external import ProjectExternalGovernanceConfig
 from agentforge.config.loader import build_role_resolver, load_config
 from agentforge.config.roles import RoleResolver
 from agentforge.config.schema import AgentForgeConfig
+from agentforge.config.toolchains import async_tool_scope
 from agentforge.kernel.artifacts import ArtifactManager
 from agentforge.kernel.command_runner import CommandRunner
 from agentforge.kernel.concurrency import get_resource_limiter
@@ -128,7 +130,11 @@ class WorkflowEngine:
             )
 
         event_log = EventLog(self.event_log_path(run.run_slug), run_id=run_id)
-        async with get_resource_limiter().run_slot(event_log=event_log):
+        raw = self.load_run_meta(run.run_slug).get("frozen_build")
+        build = FrozenBuild.model_validate(raw) if raw else None
+        async with get_resource_limiter().run_slot(event_log=event_log), async_tool_scope(
+            build.tools if build else {}, build.versions if build else {},
+        ):
             return await self._execute_run_locked(
                 run_id,
                 event_log=event_log,
@@ -226,10 +232,10 @@ class WorkflowEngine:
                 self.git.create_integration_worktree(
                     run.run_slug,
                     run.base_commit_sha,
-                    bootstrap=self.config.project.worktree_bootstrap,
+                    bootstrap=role_resolver.config.project.worktree_bootstrap,
                 )
             else:
-                self.git.ensure_worktree_bootstrap(integ_dir, self.config.project.worktree_bootstrap)
+                self.git.ensure_worktree_bootstrap(integ_dir, role_resolver.config.project.worktree_bootstrap)
 
             frozen_configuration = self._freeze_review_configuration(run, role_resolver)
             role_resolver = frozen_configuration.apply(role_resolver)
@@ -297,12 +303,16 @@ class WorkflowEngine:
             governance = self.external_policy_loader(Path(meta["external_hub_root"]), meta["requirement_id"])
             if not governance.resources:
                 raise ValueError("The project revoked its external resource bindings")
-        return build_role_resolver(
+        resolver = build_role_resolver(
             self.repo_root,
             project_agent_override=meta.get("project_agent_override"),
             config_override=self._explicit_config,
             external_resources=governance,
         )
+
+        if raw := meta.get("frozen_build"):
+            resolver.config = resolver.config.model_copy(update={"project": FrozenBuild.model_validate(raw).project})
+        return resolver
 
     def _pause_external(self, run: RunRecord, events: EventLog, kind: str, blocked: list[str]) -> RunRecord:
         context = {"kind": kind, "message": "External changes require recovery", "resources": blocked}
@@ -453,12 +463,14 @@ class WorkflowEngine:
         # Clean up temporary task/ro worktrees (preserve integration branch/worktree for inspection unless clean)
         wt_base = self.git.worktrees_base(run.run_slug)
         if wt_base.is_dir():
+            frozen = self.load_run_meta(run.run_slug).get("frozen_build")
+            project = FrozenBuild.model_validate(frozen).project if frozen else self.config.project
             for child in wt_base.iterdir():
                 if child.name == "integration":
                     continue
                 ok = self.git.remove_worktree(
                     child,
-                    symlinks=self.config.project.worktree_bootstrap.symlinks,
+                    symlinks=project.worktree_bootstrap.symlinks,
                     check_occupancy=True,
                 )
                 if not ok:

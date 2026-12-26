@@ -566,7 +566,7 @@ def run_placeholder_check(diff_text: str, run_slug: str) -> GateResult:
 # ---------------------------------------------------------------------------
 CONFIG_GUIDANCE_MSG = (
     "测试命令已执行但缺少可核验的结构化用例/断言证据（parse_mode=raw_output 或未匹配到通过用例）。"
-    "请在 `.agentforge/config.yaml` 的 `project.test_report` 中配置结构化测试报告"
+    "请在网页「构建环境」或 `.agentforge/config.yaml` 的 `project.test_report` 中配置结构化测试报告"
     "（如 `format: junit` + `output_path: reports/junit.xml`，或 `jest_json` / `go_json`，"
     "或将 `project.test` 配置为直接测试命令如 `pytest` / `go test ./...` / `npx vitest run` / `npx jest`），补齐证据后重验。"
 )

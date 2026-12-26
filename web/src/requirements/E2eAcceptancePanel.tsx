@@ -1,3 +1,4 @@
+import { formatCommandArgs, parseCommandArgs } from "../components/CommandInput";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   requirementsApi,
@@ -42,6 +43,7 @@ const SENSITIVE_KEY_RE = /(SECRET|TOKEN|PASSWORD|PASS|COOKIE|API_KEY)/i;
 
 const INITIAL_CONFIG: E2eConfigState = {
   frontendMode: "external",
+  managedPortMode: "fixed",
   baseUrl: "http://127.0.0.1:5173",
   backendUrl: "",
   devServerCommand: "npm run dev",
@@ -77,33 +79,6 @@ function formatKeyValueLines(map?: Record<string, string> | null): string {
   return Object.entries(map)
     .map(([k, v]) => `${k}=${v}`)
     .join("\n");
-}
-
-function parseCommandArgs(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (
-        Array.isArray(parsed) &&
-        parsed.length > 0 &&
-        parsed.every((item) => typeof item === "string" && item.trim().length > 0)
-      ) {
-        return parsed;
-      }
-    } catch {
-      // Fall through to shell-style token parsing
-    }
-  }
-  const args: string[] = [];
-  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(trimmed)) !== null) {
-    const token = match[1] ?? match[2] ?? match[3] ?? "";
-    if (token) args.push(token);
-  }
-  return args;
 }
 
 function snapshotsEqual(
@@ -164,8 +139,9 @@ export function E2eAcceptancePanel({
       baseUrl: cfg.base_url || prev.baseUrl,
       backendUrl: cfg.backend_url || "",
       frontendMode: cfg.frontend_service_mode || "external",
+      managedPortMode: cfg.managed_port_mode || "fixed",
       devServerCommand:
-        cfg.dev_server_command.length > 0 ? cfg.dev_server_command.join(" ") : prev.devServerCommand,
+        cfg.dev_server_command.length > 0 ? formatCommandArgs(cfg.dev_server_command) : prev.devServerCommand,
       devServerReadyUrl: cfg.dev_server_ready_url || "",
       devServerEnvText: formatKeyValueLines(cfg.dev_server_env),
       authMode: cfg.auth_mode || "none",
@@ -275,6 +251,7 @@ export function E2eAcceptancePanel({
         base_url: config.baseUrl.trim(),
         backend_url: config.backendUrl.trim(),
         frontend_service_mode: config.frontendMode,
+        managed_port_mode: config.frontendMode === "managed" ? config.managedPortMode : "fixed",
         dev_server_command:
           config.frontendMode === "managed"
             ? parseCommandArgs(config.devServerCommand.trim() || "npm run dev")
@@ -319,6 +296,7 @@ export function E2eAcceptancePanel({
         scope,
         environment_confirmed: environmentConfirmed,
         frontend_service_mode: config.frontendMode,
+        managed_port_mode: config.frontendMode === "managed" ? config.managedPortMode : "fixed",
         ...(config.frontendMode === "managed"
           ? {
               dev_server_command: parseCommandArgs(
@@ -495,6 +473,15 @@ export function E2eAcceptancePanel({
           >
             环境设置
           </button>
+          <button
+            type="button"
+            className="button ghost"
+            title="使用所选范围运行诊断，不计入正式验收"
+            disabled={busyKey.startsWith("run:")}
+            onClick={() => void launchRun("diagnostic")}
+          >
+            {busyKey === "run:diagnostic" ? "启动中..." : "运行诊断"}
+          </button>
           <div className="e2e-more-wrap">
             <button
               type="button"
@@ -519,14 +506,6 @@ export function E2eAcceptancePanel({
                     <option value="all">全量用例</option>
                   </select>
                 </div>
-                <button
-                  type="button"
-                  className="e2e-more-item"
-                  disabled={busyKey === "run:diagnostic"}
-                  onClick={() => void launchRun("diagnostic")}
-                >
-                  运行诊断调试（不影响正式门禁）
-                </button>
                 {!activeWaiver && currentAcceptance?.ready && (
                   <button
                     type="button"

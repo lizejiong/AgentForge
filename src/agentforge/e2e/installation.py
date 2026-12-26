@@ -8,8 +8,30 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from agentforge.e2e._runner_env import E2eRunConfig
 from agentforge.e2e.models import E2eRuntimeVersions
+from agentforge.kernel.command_runner import run_command
+from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.process import resolve_argv
+
+
+async def install_project_dependencies(config: E2eRunConfig) -> None:
+    """Only legacy configurations fall back to npm ci on a package lock."""
+    commands = config.install_commands
+    if commands is None:
+        if not (config.worktree_path / "package-lock.json").is_file():
+            return
+        commands = [["npm", "ci", "--no-audit", "--no-fund"]]
+    logs: list[str] = []
+    for index, command in enumerate(commands, start=1):
+        result = await run_command(
+            command, cwd=config.worktree_path, timeout_sec=int(config.timeout_sec), sandbox_network="host",
+        )
+        logs.append(f"[{index}] {result.stdout}\n{result.stderr}")
+        # Keep the existing artifact name used by the report viewer.
+        atomic_text(config.output_dir / "npm-install.log", "\n".join(logs))
+        if result.exit_code or result.timed_out:
+            raise RuntimeError(f"依赖安装命令 {index} 失败，请检查 npm-install.log。")
 
 
 def runner_directory() -> Path:

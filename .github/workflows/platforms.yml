@@ -75,6 +75,15 @@ jobs:
           docker compose exec -T -e AGENTFORGE_PLATFORM_TEST=1 agentforge python -m pytest \
             -o asyncio_mode=auto -o cache_dir=/tmp/af-pytest-cache --basetemp=/tmp/af-demo/acceptance \
             -q /tmp/test_refund_acceptance.py
+      - name: Verify deployment Phase 2 with real Git and managed HTTP process fixtures
+        run: |
+          container=$(docker compose ps -q agentforge)
+          docker cp tests/unit/test_deployment_managed.py "$container:/tmp/test_deployment_managed.py"
+          docker cp tests/unit/test_deployment_vcs.py "$container:/tmp/test_deployment_vcs.py"
+          docker cp tests/unit/test_e2e_dynamic_ports.py "$container:/tmp/test_e2e_dynamic_ports.py"
+          docker compose exec -T agentforge python -m pytest -o asyncio_mode=auto \
+            -o cache_dir=/tmp/af-pytest-cache --basetemp=/tmp/af-demo/deployment-phase2 \
+            -q /tmp/test_deployment_managed.py /tmp/test_deployment_vcs.py /tmp/test_e2e_dynamic_ports.py
       - name: Verify reports and recordings survive a container replacement
         run: |
           docker compose exec -T agentforge sh -ec 'test "$(id -u)" = 1000 && test "$(id -g)" = 1000'

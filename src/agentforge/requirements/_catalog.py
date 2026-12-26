@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,8 +14,12 @@ from agentforge.config.loader import (
     resolve_org_config_path,
 )
 from agentforge.config.secrets import reject_secret_literal
+from agentforge.kernel import remote_git
 from agentforge.kernel.git_manager import GitError, GitManager
 from agentforge.kernel.store import new_id, utc_now_iso
+from agentforge.requirements._builds import freeze_builds, repo_readiness
+from agentforge.requirements._managed_repos import ManagedRepo, RepositoryConflict
+from agentforge.requirements._verify_range import validate_range
 from agentforge.requirements.models import (
     AcceptanceItem,
     BusinessProject,
@@ -68,12 +74,38 @@ class RequirementCatalogMixin:
         return saved, slug
 
     def save_project(self, project: BusinessProject) -> BusinessProject:
+        with self._project_lock(project.project_id):
+            # A stale project form must not overwrite settings saved in the build drawer.
+            try:
+                current = self._repositories(project.project_id)
+            except KeyError:
+                current = {}
+            for repo in project.repositories:
+                saved = current.get(repo.repo_id)
+                if saved and saved.build_profile != repo.build_profile:
+                    raise RepositoryConflict("构建环境已变更，请刷新项目后重试。")
+            return self._save_project_locked(project)
+
+    def _save_project_locked(self, project: BusinessProject) -> BusinessProject:
         project.external_resources.validate_bindings(load_global_agent_config().mcps)
         repositories: list[Repository] = []
         for repo in project.repositories:
+            repo = self.validate_managed_binding(project.project_id, repo)
+            if repo.source_mode == "managed":
+                repositories.append(repo)
+                continue
             root = repository_root(repo.path)
+            self.validate_managed_binding(project.project_id, repo.model_copy(update={"path": root}))
             self._resolve_commit(root, repo.base_ref)
             repositories.append(repo.model_copy(update={"path": root}))
+        try:
+            existing = self.store.get_project(project.project_id)
+        except KeyError:
+            existing = None
+        if existing is not None:
+            for repo in existing.repositories:
+                if repo.source_mode == "managed" and not any(r.managed_repo_id == repo.managed_repo_id for r in repositories):
+                    raise RepositoryConflict("Project changed or managed repository removal is not supported; refresh first")
         if len({repo.repo_id for repo in repositories}) != len(repositories):
             raise ValueError("Repository identifiers must be unique in a business project.")
         if len({repo.path for repo in repositories}) != len(repositories):
@@ -87,7 +119,7 @@ class RequirementCatalogMixin:
         readiness: dict[str, dict[str, object]] = {}
         for proj in projects:
             for repo in proj.repositories:
-                readiness[f"{proj.project_id}:{repo.repo_id}"] = inspect_repo_commands(repo.path)
+                readiness[f"{proj.project_id}:{repo.repo_id}"] = repo_readiness(repo)
         org_path = resolve_org_config_path()
         return {
             "projects": projects,
@@ -102,7 +134,7 @@ class RequirementCatalogMixin:
     @staticmethod
     def _frozen_repositories(record: RequirementRecord) -> dict[str, Repository]:
         return {
-            item.repo_id: Repository(repo_id=item.repo_id, path=item.path, base_ref=item.base_ref)
+            item.repo_id: Repository(repo_id=item.repo_id, path=item.path, base_ref=item.base_ref, description=item.description, source_mode=item.source_mode, managed_repo_id=item.managed_repo_id, remote=item.remote)
             for item in record.candidates
         }
 
@@ -137,9 +169,9 @@ class RequirementCatalogMixin:
             AcceptanceItem(
                 id=f"AC-{index}",
                 description=(
-                    f"{repo_id} 仓内审查、测试与验收通过"
+                    f"{repo_id} 需通过仓内代码审查和自动化测试"
                     if request.entry_mode == "verify"
-                    else f"{repo_id} 完成实现并通过仓内审查与测试验收"
+                    else f"{repo_id} 需完成实现并通过仓内审查和自动化测试"
                 ),
                 req_ids=["REQ-1"],
                 repo_ids=[repo_id],
@@ -163,7 +195,30 @@ class RequirementCatalogMixin:
         )
 
     def create(
-        self, request: RequirementRequest, files: Sequence[tuple[str, bytes]]
+        self, request: RequirementRequest, files: Sequence[tuple[str, bytes]], *, requirement_id: str | None = None
+    ) -> RequirementRecord:
+        req_id = requirement_id or new_id("req")
+        if not re.fullmatch(r"req_[0-9a-f]{16,32}", req_id):
+            raise ValueError("Invalid preallocated requirement ID")
+        digest = hashlib.sha256(json.dumps({
+            "request": request.model_dump(mode="json"),
+            "files": [(name, hashlib.sha256(data).hexdigest()) for name, data in files],
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        with remote_git.repository_lock(self.store.root / "managed_locks" / f"create-{req_id}.lock"):
+            try:
+                existing = self.store.get(req_id)
+            except KeyError:
+                existing = None
+            if existing is not None:
+                if existing.request_digest != digest:
+                    raise RepositoryConflict("Requirement ID already used for a different request")
+                return existing
+            with self._freeze_pins(req_id) as pins:
+                return self._create_with_freeze(request, files, req_id, digest, pins)
+
+    def _create_with_freeze(
+        self, request: RequirementRequest, files: Sequence[tuple[str, bytes]], req_id: str,
+        digest: str, pins: list[tuple[ManagedRepo, str, str]],
     ) -> RequirementRecord:
         project = self.store.get_project(request.project_id)
         repositories = {repo.repo_id: repo for repo in project.repositories}
@@ -174,14 +229,19 @@ class RequirementCatalogMixin:
             raise ValueError(
                 "Select at least one repository. Each repository may be selected once."
             )
+        if request.entry_mode == "standard" and all(item.role == "reference" for item in selected):
+            raise ValueError("请至少选择一个改动仓库或由分析建议的仓库，不能仅选择只读参考仓。")
         candidates: list[Candidate] = []
-        for selection in selected:
+        for selection in sorted(selected, key=lambda item: (repositories[item.repo_id].managed_repo_id or item.repo_id)):
             repo = repositories[selection.repo_id]
             role = (
                 "write"
                 if selection.role == "suggest" and (request.entry_mode != "standard" or len(selected) == 1)
                 else selection.role
             )
+            if repo.source_mode == "managed":
+                candidates.append(self.freeze_managed(project.project_id, repo, selection, role, request.entry_mode == "verify" and role == "write", req_id, pins))
+                continue
             if request.entry_mode == "verify" and role == "write":
                 target_ref = (selection.target_ref or "HEAD").strip() or "HEAD"
                 target_sha = self._resolve_commit(repo.path, target_ref)
@@ -210,6 +270,13 @@ class RequirementCatalogMixin:
                 )
             )
 
+        if request.entry_mode == "verify":
+            selections = {item.repo_id: item for item in selected}
+            for candidate in candidates:
+                if candidate.role == "write":
+                    validate_range(candidate, selections[candidate.repo_id])
+        order = {item.repo_id: index for index, item in enumerate(selected)}
+        candidates.sort(key=lambda item: order[item.repo_id])
         if request.entry_mode != "standard" and not any(c.role == "write" for c in candidates):
             raise ValueError("Select at least one target repository (write role).")
 
@@ -247,21 +314,23 @@ class RequirementCatalogMixin:
             approved_at = utc_now_iso()
             run_ids = {c.repo_id: new_id("run") for c in candidates if c.role == "write"}
 
-        req_id = new_id("req")
         for link in request.external_doc_refs:
             reject_secret_literal(link.doc_url or link.doc_id or "", "external reference")
+
         created = self.store.create(
             RequirementRecord(
                 **request.model_dump(exclude={"candidates"}),
                 requirement_id=req_id,
+                request_digest=digest,
                 lineage_id=req_id,
                 created_at=utc_now_iso(),
                 candidates=candidates,
+                builds=freeze_builds(repositories, candidates),
                 sources=sources,
                 plan=plan,
                 approved_at=approved_at,
                 run_ids=run_ids,
-            )
+            ), side_effect=self._check_frozen_bindings,
         )
         mode_labels = {
             "standard": "标准交付",
@@ -286,6 +355,28 @@ class RequirementCatalogMixin:
             },
         )
         return created
+
+    @staticmethod
+    def _check_frozen_bindings(conn, record: RequirementRecord) -> None:
+        if not any(item.source_mode == "managed" for item in record.candidates):
+            return
+        row = conn.execute("SELECT payload FROM business_projects WHERE id=?", (record.project_id,)).fetchone()
+        if row is None:
+            raise ValueError("Project no longer exists")
+        active_project = BusinessProject.model_validate_json(row[0])
+        for item in record.candidates:
+            if item.source_mode != "managed":
+                continue
+            if not any(r.repo_id == item.repo_id and r.managed_repo_id == item.managed_repo_id
+                       and r.remote == item.remote and r.path == item.path for r in active_project.repositories):
+                raise RepositoryConflict("Managed repository binding changed during requirement creation")
+            row = conn.execute("SELECT payload FROM managed_repositories WHERE id=?", (item.managed_repo_id,)).fetchone()
+            if row is None:
+                raise RepositoryConflict("Managed repository identity no longer registered")
+            managed = ManagedRepo.model_validate_json(row[0])
+            if (managed.status != "ready" or managed.project_id != record.project_id
+                    or managed.repo_id != item.repo_id or managed.remote != item.remote):
+                raise RepositoryConflict("Managed repository became unavailable during requirement creation")
 
     def get_source_raw(self, requirement_id: str, source_id: str) -> tuple[bytes, str, str]:
         record = self.store.get(requirement_id)

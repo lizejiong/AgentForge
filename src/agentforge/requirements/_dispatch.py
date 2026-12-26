@@ -11,6 +11,7 @@ from agentforge.control.controller import WorkflowController
 from agentforge.control.models import FrozenRunSpec, RunRequest
 from agentforge.kernel import file_lock
 from agentforge.kernel.lock import RunLockBusyError
+from agentforge.kernel.storage import require_storage
 from agentforge.requirements.models import (
     DeliveryPlan,
     Repository,
@@ -28,6 +29,7 @@ from agentforge.requirements.prd import (
 
 class RequirementDispatchMixin:
     def _controller(self, repo: Repository) -> WorkflowController:
+        self.validate_frozen_checkout(repo)
         if not repo.path.is_dir():
             raise KeyError(f"Repository {repo.repo_id} is unavailable at {repo.path}.")
         if repo.path not in self._controllers:
@@ -119,6 +121,8 @@ class RequirementDispatchMixin:
                 ]
                 if any(progress[upstream].status != "COMPLETED" for upstream in dependencies):
                     continue
+                require_storage(self.store.root)
+                require_storage(repositories[scope.repo_id].path)
                 ctrl = self._controller(repositories[scope.repo_id])
                 if record.entry_mode == "standard":
                     spec = self._repository_spec(record, plan, scope.repo_id, progress, repositories)
@@ -137,7 +141,7 @@ class RequirementDispatchMixin:
                         requirement_text=req_text,
                         hitl_mode=record.hitl_mode,
                     )
-                run = ctrl.create_run(run_req, frozen=spec)
+                run = await asyncio.to_thread(ctrl.create_run, run_req, frozen=spec)
                 self._event_log(record.requirement_id).append(
                     "requirement.repo_dispatched",
                     step_key=f"R-Dispatch:{scope.repo_id}",
@@ -234,6 +238,7 @@ class RequirementDispatchMixin:
             run_id=record.run_ids[repo_id],
             base_ref=approved_repo.base_ref,
             base_commit_sha=approved_repo.base_commit_sha,
+            build=record.builds.get(repo_id),
             entry_mode=record.entry_mode,  # type: ignore[arg-type]
             branch_start_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
             submitted_commit_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
@@ -284,6 +289,7 @@ class RequirementDispatchMixin:
             run_id=record.run_ids[repo_id],
             base_ref=approved_repo.base_ref,
             base_commit_sha=approved_repo.base_commit_sha,
+            build=record.builds.get(repo_id),
             prd=prd,
             td=record.td_markdown,
             context=context,

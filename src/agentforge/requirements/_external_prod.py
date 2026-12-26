@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 
@@ -9,8 +10,7 @@ from agentforge.config.loader import load_global_agent_config, resolve_org_confi
 from agentforge.contracts.external import external_digest
 from agentforge.external_gate.manifest import ManifestEntry, ManifestError, build_merged_manifest
 from agentforge.external_gate.reconciler import binding_digest
-from agentforge.kernel import file_lock
-from agentforge.kernel.command_runner import run_command
+from agentforge.kernel import file_lock, remote_git
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import new_id, utc_now_iso
 from agentforge.mcp_runtime.client import McpClient
@@ -21,6 +21,7 @@ from agentforge.requirements._external_store import (
     table_exists,
 )
 from agentforge.requirements._publisher import safe_external_link
+from agentforge.requirements._vcs import provider_for, verified_report_head
 from agentforge.requirements.models import BusinessProject, RequirementRecord
 
 
@@ -111,36 +112,54 @@ class RequirementExternalProductionMixin:
             for repo in sorted(item.repo_id for item in record.plan.repositories if item.role == "write"):
                 delivery = record.deliveries.get(repo)
                 if (
-                    not delivery or delivery.mode != "pr" or not delivery.pr_url or delivery.draft
+                    repo in record.pending_deliveries or not delivery or delivery.mode != "pr" or not delivery.pr_url or delivery.draft
                     or delivery.commit_sha != versions.get(repo)
                 ):
                     issues.append(f"{repo} needs a non-draft PR for the verified commit")
                     continue
+                def qualify_remote():
+                    candidate = candidates[repo]
+                    managed = candidate.source_mode == "managed"
+                    if managed:
+                        item = self._managed(record.project_id, repo)
+                        if (item.managed_repo_id != candidate.managed_repo_id or item.remote != candidate.remote
+                                or self._managed_path(item) != candidate.path or item.status != "ready"):
+                            raise ValueError("Frozen remote mismatch")
+                        remote = remote_git.canonical_remote(candidate.remote or "")
+                    else:
+                        remote = remote_git.canonical_remote(
+                            remote_git.git(candidate.path, "config", "--local", "--get-all", "remote.origin.url"),
+                            require_allowed=False,
+                        )
+                    if delivery.remote and delivery.remote != remote:
+                        raise ValueError("Frozen delivery remote mismatch")
+                    remote_git.validate_checkout(candidate.path, remote, require_allowed=managed)
+                    receipt = provider_for(remote).get_pr(candidate.path, delivery.pr_url)
+                    ctrl = self.for_run(record.run_ids[repo])
+                    run = ctrl.store.get_run(record.run_ids[repo])
+                    if (run is None or run.verified_commit_sha != delivery.commit_sha
+                            or run.integration_branch != delivery.source_branch
+                            or not verified_report_head(candidate.path, run.run_slug, delivery.commit_sha, receipt.head)):
+                        raise ValueError("Remote head does not prove the verified archive chain")
+                    return receipt
+
                 try:
-                    remote = await run_command(
-                        ["gh", "pr", "view", safe_external_link(delivery.pr_url), "--json",
-                         "state,isDraft,headRefOid,mergeCommit,baseRefName,url"],
-                        cwd=candidates[repo].path, timeout_sec=20,
-                        sanitize_env=False, use_sandbox=False,
+                    receipt = await asyncio.to_thread(qualify_remote)
+                    valid = (
+                        not receipt.draft and receipt.base == delivery.target_branch
+                        and receipt.source == delivery.source_branch
+                        and receipt.url == delivery.pr_url
+                        and (not delivery.head_commit_sha or receipt.head == delivery.head_commit_sha)
+                        and ((receipt.state == "MERGED" and bool(receipt.merge_commit))
+                             or (trigger == "on_pr_opened" and receipt.state == "OPEN"))
                     )
-                    view = json.loads(remote.stdout) if remote.exit_code == 0 else {}
-                except (OSError, ValueError):
-                    view = {}
-                if not isinstance(view, dict):
-                    view = {}
-                merged = (view.get("mergeCommit") or {}).get("oid")
-                valid = (
-                    view.get("isDraft") is False and view.get("headRefOid") == delivery.commit_sha
-                    and view.get("baseRefName") == delivery.target_branch
-                    and view.get("url") == delivery.pr_url
-                    and ((view.get("state") == "MERGED" and merged) or (
-                        trigger == "on_pr_opened" and view.get("state") == "OPEN"
-                    ))
-                )
+                except (KeyError, OSError, ValueError):
+                    valid = False
                 if not valid:
                     issues.append(f"{repo} lacks an eligible remote PR receipt")
                 else:
-                    pr_states[repo] = {"commit": delivery.commit_sha, "url": delivery.pr_url, "merge_commit": merged}
+                    pr_states[repo] = {"commit": delivery.commit_sha, "head_commit": receipt.head,
+                                       "url": delivery.pr_url, "merge_commit": receipt.merge_commit}
         lineage = record.lineage_id or record.requirement_id
         for row in production_rows(self.store.db_path, lineage, lineage=True):
             if row["revision"] < record.version and (

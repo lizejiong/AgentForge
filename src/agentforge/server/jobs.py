@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import new_id, utc_now_iso
 
-JobKind = Literal["analyze", "td", "integration_feedback"]
+JobKind = Literal["analyze", "td", "integration_feedback", "clone", "fetch", "create"]
 JobStatus = Literal["running", "completed", "failed"]
 
 
@@ -24,6 +24,7 @@ class RequirementJob(BaseModel):
     started_at: str
     finished_at: str | None = None
     error: str | None = None
+    result: Any = None
 
 
 class JobConflictError(RuntimeError):
@@ -42,6 +43,12 @@ class RequirementJobManager:
     def is_running(self, requirement_id: str, kind: JobKind) -> bool:
         task = self._active_tasks.get((requirement_id, kind))
         return task is not None and not task.done()
+
+    def running_job(self, requirement_id: str, kind: JobKind) -> RequirementJob | None:
+        if self.is_running(requirement_id, kind):
+            return next((job for job in self.list_for_requirement(requirement_id)
+                         if job.kind == kind and job.status == "running"), None)
+        return None
 
     def active_count(self) -> int:
         return sum(1 for task in self._active_tasks.values() if not task.done())
@@ -68,7 +75,7 @@ class RequirementJobManager:
                 "td": "技术设计 (TD) 生成",
                 "integration_feedback": "跨仓联调问题分诊",
             }
-            raise JobConflictError(f"当前需求已有正在执行的{labels[kind]}任务，请等待完成。")
+            raise JobConflictError(f"当前需求已有正在执行的{labels.get(kind, kind)}任务，请等待完成。")
 
         job = RequirementJob(
             job_id=new_id("job"),
@@ -87,9 +94,9 @@ class RequirementJobManager:
 
         async def _runner() -> None:
             try:
-                await coro_factory()
+                result = await coro_factory()
                 self._jobs[job.job_id] = job.model_copy(
-                    update={"status": "completed", "finished_at": utc_now_iso()}
+                    update={"status": "completed", "finished_at": utc_now_iso(), "result": result if kind in {"clone", "fetch", "create"} else None}
                 )
                 if event_log is not None:
                     event_log.append(

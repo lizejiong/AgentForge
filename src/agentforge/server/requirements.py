@@ -1,5 +1,7 @@
 """Local console API for business projects and requirement delivery."""
 
+import asyncio
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Annotated, Literal
@@ -10,6 +12,7 @@ from pydantic import BaseModel
 
 from agentforge.config.loader import build_role_resolver
 from agentforge.control.controller import diagnose_roles
+from agentforge.kernel.store import new_id
 from agentforge.requirements.controller import RequirementController
 from agentforge.requirements.models import (
     BusinessProject,
@@ -17,6 +20,7 @@ from agentforge.requirements.models import (
     IntegrationEvidence,
     RequirementRequest,
 )
+from agentforge.server._deployment_routes import deployment_errors, register_deployment_routes
 from agentforge.server._e2e_routes import register_e2e_routes
 from agentforge.server.jobs import JobConflictError, RequirementJobManager
 from agentforge.server.runtime import ServerRuntimeConfig
@@ -76,6 +80,9 @@ def build_requirement_router(
     runtime: ServerRuntimeConfig | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
+    deployment_jobs = jobs or RequirementJobManager()
+
+    register_deployment_routes(router, controller, deployment_jobs, runtime)
 
     @router.get("/business-projects")
     def projects():
@@ -83,7 +90,7 @@ def build_requirement_router(
 
     @router.put("/business-projects")
     def save_project(project: BusinessProject):
-        with _errors():
+        with deployment_errors():
             if runtime is not None:
                 for repo in project.repositories:
                     runtime.validate_repo_path_allowed(repo.path)
@@ -120,15 +127,38 @@ def build_requirement_router(
     async def create_requirement(
         spec: Annotated[str, Form()],
         files: Annotated[list[UploadFile] | None, File()] = None,
+        requirement_id: Annotated[str | None, Form()] = None,
         auto_start: bool = True,
     ):
-        with _errors():
+        with deployment_errors():
             request = RequirementRequest.model_validate_json(spec)
             sources = [(file.filename or "document", await file.read()) for file in files or []]
-            requirement = controller.create(request, sources)
-            if auto_start and requirement.entry_mode != "standard" and requirement.approved_at:
-                controller.launch(requirement.requirement_id)
-            return controller.status(requirement.requirement_id)
+            project = controller.store.get_project(request.project_id)
+            selected = {candidate.repo_id for candidate in request.candidates}
+            managed = any(repo.source_mode == "managed" and (not selected or repo.repo_id in selected)
+                          for repo in project.repositories)
+            if requirement_id is not None and not re.fullmatch(r"req_[0-9a-f]{16,32}", requirement_id):
+                raise ValueError("Invalid preallocated requirement ID")
+
+            async def create():
+                requirement = await asyncio.to_thread(controller.create, request, sources, requirement_id=requirement_id)
+                if auto_start and requirement.entry_mode != "standard" and requirement.approved_at:
+                    controller.launch(requirement.requirement_id)
+                return requirement.requirement_id
+
+            if managed:
+                if runtime is not None:
+                    runtime.validate_repo_path_allowed(controller._managed_root())
+                requirement_id = requirement_id or new_id("req")
+                try:
+                    controller.store.get(requirement_id)
+                except KeyError:
+                    pass
+                else:
+                    return controller.status(await create())
+                job = deployment_jobs.start(requirement_id, "create", create)
+                return JSONResponse(status_code=202, content={"job": job.model_dump(mode="json"), "requirement_id": requirement_id})
+            return controller.status(await create())
 
     @router.get("/requirements/{requirement_id}")
     def status(requirement_id: str):
@@ -290,12 +320,23 @@ def build_requirement_router(
             return controller.status(requirement_id)
 
     @router.post("/requirements/{requirement_id}/revise")
-    def revise(requirement_id: str, auto_start: bool = True):
-        with _errors():
-            draft = controller.revise(requirement_id)
-            if auto_start and draft.entry_mode != "standard" and draft.approved_at:
-                controller.launch(draft.requirement_id)
-            return controller.status(draft.requirement_id)
+    async def revise(requirement_id: str, auto_start: bool = True):
+        with deployment_errors():
+            record = controller.store.get(requirement_id)
+            next_id = new_id("req")
+
+            async def create_revision():
+                draft = await asyncio.to_thread(controller.revise, requirement_id, revised_id=next_id)
+                if auto_start and draft.entry_mode != "standard" and draft.approved_at:
+                    controller.launch(draft.requirement_id)
+                return draft.requirement_id
+
+            if any(repo.source_mode == "managed" for repo in record.candidates):
+                if runtime is not None:
+                    runtime.validate_repo_path_allowed(controller._managed_root())
+                job = deployment_jobs.start(requirement_id, "create", create_revision)
+                return JSONResponse(status_code=202, content={"job": job.model_dump(mode="json"), "requirement_id": next_id})
+            return controller.status(await create_revision())
 
     @router.post("/requirements/{requirement_id}/run")
     async def dispatch(requirement_id: str, sync: bool = False):
@@ -352,7 +393,7 @@ def build_requirement_router(
 
     @router.post("/requirements/{requirement_id}/integration/feedback")
     async def integration_feedback(
-        requirement_id: str, request: Request, background: bool = False
+        requirement_id: str, request: Request, background: bool = False, manual: bool = False
     ):
         with _errors():
             description = ""
@@ -388,7 +429,7 @@ def build_requirement_router(
                     requirement_id,
                     "integration_feedback",
                     lambda: controller.submit_integration_feedback(
-                        requirement_id, description=description, logs=logs, images=images
+                        requirement_id, description=description, logs=logs, images=images, manual=manual
                     ),
                     event_log=controller._event_log(requirement_id),
                 )
@@ -400,7 +441,7 @@ def build_requirement_router(
                     },
                 )
             return await controller.submit_integration_feedback(
-                requirement_id, description=description, logs=logs, images=images
+                requirement_id, description=description, logs=logs, images=images, manual=manual
             )
 
     @router.post("/requirements/{requirement_id}/integration/feedback/{feedback_id}/fix")

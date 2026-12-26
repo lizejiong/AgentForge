@@ -18,6 +18,7 @@ from agentforge.config.loader import build_role_resolver, load_config
 from agentforge.config.roles import RoleResolutionError
 from agentforge.config.schema import ALL_ROLES, READONLY_ROLES
 from agentforge.config.skills import SkillLoadError
+from agentforge.config.toolchains import tool_scope
 from agentforge.contracts.base import ArtifactHeader
 from agentforge.contracts.spec import (
     DecisionEntry,
@@ -46,7 +47,6 @@ from agentforge.control.models import (
 from agentforge.control.resolver import WorkspaceResolver
 from agentforge.engine.workflow import WorkflowEngine, planned_stages
 from agentforge.kernel.artifacts import ArtifactManager
-from agentforge.kernel.gates import check_report_validity
 from agentforge.kernel.git_manager import GitError, GitManager, make_run_slug
 from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
 from agentforge.kernel.redactor import redact_text
@@ -58,6 +58,7 @@ from agentforge.kernel.store import (
     new_id,
     utc_now_iso,
 )
+from agentforge.kernel.test_evidence import check_accepted_report
 from agentforge.reviews.versions import ConfigurationSnapshot
 
 
@@ -260,11 +261,13 @@ class WorkflowController(ExternalRunActionsMixin):
         run_id = frozen.run_id if frozen else new_id("run")
         run_slug = f"requirement-{run_id.removeprefix('run_')}" if frozen else make_run_slug(hint)
         hitl_mode = req.hitl_mode or cfg.guardrails.hitl_mode
-        integ_branch, integration_dir = git.create_integration_worktree(
-            run_slug,
-            branch_start_sha,
-            bootstrap=cfg.project.worktree_bootstrap,
-        )
+        build = frozen.build if frozen else None
+        if build and build.commit != branch_start_sha:
+            raise ValueError("构建配置与冻结提交不一致")
+        with tool_scope(build.tools if build else {}, build.versions if build else {}):
+            integ_branch, integration_dir = git.create_integration_worktree(
+                run_slug, branch_start_sha, bootstrap=(build.project if build else cfg.project).worktree_bootstrap,
+            )
 
         now = utc_now_iso()
         entry_mode = frozen.entry_mode if frozen else req.entry_mode
@@ -295,6 +298,7 @@ class WorkflowController(ExternalRunActionsMixin):
                 "requirement_text": req.requirement_text,
                 "manual_spec_text": req.manual_spec_text,
                 "include_stage3": req.include_stage3,
+                **({"frozen_build": build.model_dump(mode="json")} if build else {}),
                 **({"requirement_id": frozen.requirement_id, "requirement_revision": frozen.version} if frozen else {}),
                 **(self.external_run_metadata(frozen) if frozen else {}),
                 **({"reference_paths": frozen.reference_paths} if frozen else {}),
@@ -473,8 +477,8 @@ class WorkflowController(ExternalRunActionsMixin):
         report_detail: str | None = None
         integ_dir = engine.git.integration_dir(run.run_slug)
         if run.verified_commit_sha and integ_dir.exists():
-            report_valid, report_detail = check_report_validity(
-                engine.git, integ_dir, run.run_slug, run.verified_commit_sha
+            report_valid, report_detail = check_accepted_report(
+                engine.git, integ_dir, run.run_slug, run.verified_commit_sha, run.run_id
             )
 
         # List existing artifact relative paths (inside .agentforge/runs/<run-slug>/)

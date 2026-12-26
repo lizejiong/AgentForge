@@ -336,6 +336,8 @@ export function E2eRunDetailView({
             {" · "}
             {scopeLabelMap[run.scope] ?? run.scope}
           </span>
+          {run.managed_port && <code className="muted">自动端口 {run.managed_port}</code>}
+          {run.cleanup_pending && <span className="pill warning">进程清理待确认，端口保留</span>}
           {isStaleFormal && <span className="pill neutral">历史快照</span>}
           {!run.environment_confirmed && run.purpose === "acceptance" && (
             <span className="pill warning">待确认环境</span>
@@ -387,6 +389,7 @@ export function E2eRunDetailView({
         </div>
       </div>
 
+      {run.base_url && <p className="muted">本次服务地址：<code>{run.base_url}</code></p>}
       {/* Run-level error & pre-case failure diagnosis */}
       {run.error_message && (
         <div className="e2e-error-box">

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import subprocess
 from pathlib import Path
 from typing import Literal
 
+from agentforge.kernel import remote_git
+from agentforge.kernel.git_manager import GitManager
+from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import utc_now_iso
+from agentforge.requirements._vcs import provider_for, verified_report_head
 from agentforge.requirements.models import (
     RepositoryDelivery,
     RequirementRecord,
@@ -47,7 +53,7 @@ class RequirementRepoDeliveryMixin:
         repo = self._frozen_repositories(record)[repo_id]
         ctrl = self._controller(repo)
         snap = ctrl.get_status(record.run_ids[repo_id])
-        if snap.status != "COMPLETED" or snap.report_valid is False:
+        if snap.status != "COMPLETED" or snap.report_valid is not True:
             raise ValueError(f"仓库 {repo_id} 尚未完成有效验收（当前状态：{snap.status}），暂不可交付。")
         source_branch = snap.integration_branch
         if not source_branch:
@@ -73,9 +79,36 @@ class RequirementRepoDeliveryMixin:
         target_branch: str | None = None,
     ) -> RequirementStatus:
         """Safely merge or squash-merge a verified repository delivery branch into its local target branch."""
-        record, repo_path, source_branch, target, _ = self._ready_delivery_target(
+        record = self.store.get(requirement_id)
+        repo = self._frozen_repositories(record)[repo_id]
+        if repo.source_mode == "managed":
+            raise ValueError("Managed repositories must be delivered through a remote PR")
+        with remote_git.repository_lock(self._delivery_lock_path(repo)):
+            return self._merge_repository_locked(requirement_id, repo_id, strategy, target_branch)
+
+    @staticmethod
+    def _qualified_head(repo_path, snap, source_branch, verified_sha):
+        """Pin the checked archive commit, including any report-only commits after verification."""
+        git = GitManager(repo_path)
+        head = git.get_ref_sha(f"refs/heads/{source_branch}")
+        if (not head or not verified_sha or snap.status != "COMPLETED" or snap.lock.locked
+                or snap.report_valid is not True or snap.integration_branch != source_branch
+                or snap.verified_commit_sha != verified_sha
+                or git.get_head_sha(git.integration_dir(snap.run_slug)) != head
+                or not verified_report_head(repo_path, snap.run_slug, verified_sha, head)):
+            raise ValueError("交付分支与验收记录不一致或仍在运行，请核对后重新验收。")
+        return head
+
+    def _merge_repository_locked(self, requirement_id, repo_id, strategy, target_branch):
+        record, repo_path, source_branch, target, verified_sha = self._ready_delivery_target(
             requirement_id, repo_id, target_branch
         )
+        if repo_id in record.pending_deliveries:
+            raise ValueError("RECONCILE_REQUIRED: resolve the pending remote PR before local merge")
+
+        repo = self._frozen_repositories(record)[repo_id]
+        snap = self._controller(repo).get_status(record.run_ids[repo_id])
+        head = self._qualified_head(repo_path, snap, source_branch, verified_sha)
 
         def _git(*args: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
@@ -109,7 +142,7 @@ class RequirementRepoDeliveryMixin:
 
         commit_title = f"feat({repo_id}): {record.title}"
         if strategy == "squash":
-            merged = _git("merge", "--squash", source_branch)
+            merged = _git("merge", "--squash", head)
             if merged.returncode != 0:
                 _git("reset", "--merge")
                 raise ValueError(
@@ -132,7 +165,7 @@ class RequirementRepoDeliveryMixin:
                 *author_flags,
                 "merge",
                 "--no-ff",
-                source_branch,
+                head,
                 "-m",
                 f"Merge {source_branch} into {target}: {record.title}",
             )
@@ -148,11 +181,13 @@ class RequirementRepoDeliveryMixin:
             target_branch=target,
             source_branch=source_branch,
             commit_sha=head_sha,
+            head_commit_sha=head,
             delivered_at=utc_now_iso(),
         )
 
         def _save(row: RequirementRecord) -> None:
             row.deliveries = {**row.deliveries, repo_id: delivery}
+            row.pending_deliveries.pop(repo_id, None)
 
         self.store.update(requirement_id, _save)
         self._event_log(requirement_id).append(
@@ -179,33 +214,54 @@ class RequirementRepoDeliveryMixin:
         draft: bool = False,
     ) -> RequirementStatus:
         """Push the verified delivery branch to origin and create a GitHub PR with structured acceptance summary."""
-        import re as _re
-        import shutil as _shutil
+        record = self.store.get(requirement_id)
+        repo = self._frozen_repositories(record)[repo_id]
+        with remote_git.repository_lock(self._delivery_lock_path(repo)):
+            return self._create_repository_pr_locked(requirement_id, repo_id, title, base_branch, draft)
 
+    def _delivery_lock_path(self, repo) -> Path:
+        if repo.source_mode == "managed":
+            name = repo.managed_repo_id + ".lock"
+        else:
+            identity = hashlib.sha256(os.path.normcase(str(repo.path.resolve())).encode()).hexdigest()
+            name = f"delivery-{identity}.lock"
+        return self.store.root / "managed_locks" / name
+
+    def _create_repository_pr_locked(self, requirement_id, repo_id, title, base_branch, draft):
         record, repo_path, source_branch, target, verified_sha = self._ready_delivery_target(
             requirement_id, repo_id, base_branch
         )
-        if not _shutil.which("gh"):
-            raise ValueError("当前环境未安装 GitHub CLI (`gh`)，请展开下方手动命令操作。")
-
-        remote_proc = subprocess.run(
-            ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if remote_proc.returncode != 0 or not remote_proc.stdout.strip():
-            raise ValueError(f"仓库 {repo_id} 未配置远端 `origin`，无法推送分支创建 PR。")
-
-        push_proc = subprocess.run(
-            ["git", "-C", str(repo_path), "push", "-u", "origin", source_branch],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if push_proc.returncode != 0:
-            raise ValueError(f"推送分支 `{source_branch}` 失败：{(push_proc.stderr or push_proc.stdout).strip()}")
-
+        repo = self._frozen_repositories(record)[repo_id]
+        managed = repo.source_mode == "managed"
+        ctrl = self._controller(repo)
+        snap = ctrl.get_status(record.run_ids[repo_id])
+        head = GitManager(repo_path).get_ref_sha(f"refs/heads/{source_branch}")
+        if not verified_sha or snap.report_valid is not True or not head or snap.status != "COMPLETED" or snap.lock.locked:
+            raise ValueError("Delivery requires a valid verified commit and integration branch")
+        if managed:
+            item = self._managed(record.project_id, repo_id)
+            if (item.managed_repo_id != repo.managed_repo_id or item.remote != repo.remote
+                    or self._managed_path(item) != repo_path or item.status != "ready"):
+                raise ValueError("Managed repository identity changed")
+            remote = remote_git.canonical_remote(repo.remote or "")
+        else:
+            remote = remote_git.canonical_remote(remote_git.git(repo_path, "config", "--local", "--get-all", "remote.origin.url"), require_allowed=False)
+        remote_git.validate_checkout(repo_path, remote, require_allowed=managed)
+        provider = provider_for(remote)
+        remote_git.branch_ref(source_branch)
+        remote_git.branch_ref(target)
+        frozen_base = next(c.base_ref for c in record.candidates if c.repo_id == repo_id)
+        if source_branch in {target, frozen_base, snap.orig_branch}:
+            raise ValueError("Cannot push the delivery to the target branch")
+        if self._qualified_head(repo_path, snap, source_branch, verified_sha) != head:
+            raise ValueError("Delivery changed during qualification")
+        pending = RepositoryDelivery(mode="pr", target_branch=target, source_branch=source_branch,
+                                     commit_sha=verified_sha, head_commit_sha=head, remote=remote,
+                                     provider="github", draft=draft, delivered_at=utc_now_iso(), state="reconcile_required")
+        intent_fields = ("target_branch", "source_branch", "commit_sha", "head_commit_sha", "remote", "provider", "draft")
+        previous = record.pending_deliveries.get(repo_id)
+        if previous is not None and any(getattr(previous, key) != getattr(pending, key) for key in intent_fields):
+            raise ValueError("RECONCILE_REQUIRED: previous pending delivery has a different identity; resolve it first")
         overview = self.acceptance_overview(requirement_id)
         repo_ov = next((r for r in overview.get("repositories", []) if r.get("repo_id") == repo_id), None)
         body_lines = [
@@ -231,45 +287,41 @@ class RequirementRepoDeliveryMixin:
                     f"### 自动化测试：{ts['passed']}/{ts['total']} 通过（通过率 {ts['pass_rate']}%）",
                 ]
             )
-        pr_title = (title or record.title).strip()
-        pr_body = "\n".join(body_lines) + "\n"
+        pr_title = redact_text((title or record.title).strip())[:250]
+        pr_body = redact_text("\n".join(body_lines))[:12000] + "\n"
 
-        cmd = [
-            "gh",
-            "pr",
-            "create",
-            "--base",
-            target,
-            "--head",
-            source_branch,
-            "--title",
-            pr_title,
-            "--body",
-            pr_body,
-        ]
-        if draft:
-            cmd.append("--draft")
-        pr_proc = subprocess.run(cmd, cwd=str(repo_path), capture_output=True, text=True, check=False)
-        output_text = (pr_proc.stdout + "\n" + pr_proc.stderr).strip()
-        url_match = _re.search(r"https?://\S+/pull/(\d+)", output_text)
-        if pr_proc.returncode != 0 and not url_match:
-            raise ValueError(f"创建 PR 失败：{output_text}")
-
-        pr_url = url_match.group(0) if url_match else ""
-        pr_number = int(url_match.group(1)) if url_match else None
-        delivery = RepositoryDelivery(
-            mode="pr",
-            target_branch=target,
-            source_branch=source_branch,
-            commit_sha=verified_sha,
-            pr_url=pr_url,
-            pr_number=pr_number,
-            draft=draft,
-            delivered_at=utc_now_iso(),
-        )
-
+        marker = f"<!-- agentforge:{requirement_id}:{repo_id}:{verified_sha} -->"
+        pr_body += "\n" + marker
+        identity = dict(source=source_branch, target=target, head=head, draft=draft, marker=marker)
+        self.store.update(requirement_id, lambda row: row.pending_deliveries.update({repo_id: pending}))
+        # Reconcile an existing PR before pushing. In particular, a merged PR's
+        # branch may already have been deleted and must not be recreated.
+        receipt = provider.find_pr(repo_path, **identity)
+        if receipt is None:
+            actual = remote_git.remote_head(repo_path, remote, source_branch, managed=managed)
+            if actual is not None and actual != head:
+                raise ValueError("STALE_HEAD: remote delivery branch differs from the verified delivery intent")
+            if actual is None:
+                # Push the exact qualified object, never a mutable branch ref.
+                # Re-check acceptance and ensure no branch movement after qualification.
+                latest = ctrl.get_status(record.run_ids[repo_id])
+                if (latest.status != "COMPLETED" or latest.lock.locked or latest.report_valid is not True
+                        or latest.verified_commit_sha != verified_sha or latest.integration_branch != source_branch
+                        or GitManager(repo_path).get_ref_sha(f"refs/heads/{source_branch}") != head):
+                    raise ValueError("Delivery changed before push")
+                try:
+                    remote_git.push(repo_path, remote, head, source_branch, target, managed=managed)
+                except (OSError, ValueError):
+                    if remote_git.remote_head(repo_path, remote, source_branch, managed=managed) != head:
+                        raise ValueError("RECONCILE_REQUIRED: remote push result is uncertain; retry to reconcile") from None
+                if remote_git.remote_head(repo_path, remote, source_branch, managed=managed) != head:
+                    raise ValueError("RECONCILE_REQUIRED: remote head could not be confirmed")
+            receipt = provider.create_or_find_pr(repo_path, title=pr_title, body=pr_body, **identity)
+        pr_url, pr_number = receipt.url, receipt.number
+        delivery = pending.model_copy(update={"pr_url": pr_url, "pr_number": pr_number, "state": receipt.state})
         def _save(row: RequirementRecord) -> None:
             row.deliveries = {**row.deliveries, repo_id: delivery}
+            row.pending_deliveries.pop(repo_id, None)
 
         self.store.update(requirement_id, _save)
         self._event_log(requirement_id).append(

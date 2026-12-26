@@ -167,20 +167,20 @@ CLI 候选为 `af requirement repo clone/fetch/branches`。Web 与 CLI 调用同
 - E2E 环境设置在现有抽屉增加固定/自动端口选择和契约示例；结果展示实际端口及失败诊断，不把 ephemeral URL 保存为默认值。
 - 仓库页展示剩余空间及失败克隆清理入口。危险操作二次确认。遵循 [DESIGN.md](../DESIGN.md)，刷新构建产物，不手改 ui_dist。
 
-## 9. 实施批次与依赖
+## 9. 一次性实施与集成验收
 
-各批次均在独立可 review 的提交/PR 内完成，保持现有主分支行为，允许暂停。每批发布必要的 README/.env 示例与对应测试，不将未实现 API 描述成可用。
+本轮直接完成全部已批准的阶段 2 范围，独立模块可并行实现、联调和审查，但不拆分为 2A/2B 等独立开发或发版阶段。不引入新的基础设施，交付为一个完整 PR；合入前集中检查安全边界、兼容性及下列测试矩阵。
 
-| 批次 | 需求 | 实现及退出条件 |
+| 功能 | 对应需求 | 完成条件 |
 | --- | --- | --- |
-| 2A 托管仓底座 | DEP2-01/02 | 安全 remote transport、仓库登记与恢复、克隆/Fetch/refs、建档冻结与 pin、CLI/API/项目 UI；仓库重启/离线/并发/分支删除测试 |
-| 2B VCS 交付 | DEP2-03 | provider capability、GitHub 适配、远端 head vs verified SHA 双绑定、幂等 PR、生产资格复用；其他远端清晰降级 |
-| 2C E2E 端口 | DEP2-04 | 跨进程端口租约、命令注入、严格身份/释放/恢复、Web 配置、实际 managed dev-server 验收；兼容 fixed/external |
-| 2D 存储治理 | DEP2-05 | 可用空间准入、收紧 E2E 滚动清理、失败临时克隆安全回收 |
-| 2E 通知 | DEP2-06 | 延期，不安排开发，不作为 2F 前置条件 |
-| 2F 综合验收 | DEP2-07 | 旧库迁移、README/.env、Web 构建、真实 Git、Windows 普通账号、Docker Compose 实跑及重启验证 |
+| 托管仓及冻结 | DEP2-01/02 | 安全 remote transport、仓库登记与恢复、克隆/Fetch/refs、建档冻结与 pin、CLI/API/项目 UI |
+| VCS 交付 | DEP2-03 | GitHub provider、远端 head 与 verified SHA 双绑定、幂等 PR、生产资格复用、其他远端明确降级 |
+| E2E 端口 | DEP2-04 | 跨进程租约、命令注入、严格监听身份与恢复、Web 配置、兼容 fixed/external |
+| 容量与清理 | DEP2-05 | 空间准入、正式证据保留、失败临时克隆安全回收 |
+| Webhook | DEP2-06 | 按已确认决策延期，本期不实现 |
+| 综合验收 | DEP2-07 | 旧库兼容、README/.env、Web 构建、真实 Git、Windows 普通账号及 Docker Compose 回归 |
 
-2A 必须先完成；2B 依赖 2A；2C 可在冻结接口稳定后推进；2D 需要兼容 2A/2C 的对象生命周期；2F 覆盖 2A–2D。不要在 2A 同时塞入 Stage 3 重构。
+托管仓冻结身份是 VCS 交付依据；端口和清理依赖现有运行、进程及文件锁契约。实现过程并行，最终按依赖做一次统一验收，不将未实现能力标为可用。Stage 3 重构和真实业务评测均保留为下一轮 P0 专项，不扩大本轮范围。
 
 ## 10. 测试矩阵与正式验收
 
@@ -196,7 +196,7 @@ CLI 候选为 `af requirement repo clone/fetch/branches`。Web 与 CLI 调用同
 | AC-DEP2-08 回归与兼容 | 老 SQLite/配置升级前后项目、Run、E2E、review、prod 记录可用；现有 local/fixed/external 不变；环境无外部凭证仍能非 live 测试 |
 | AC-DEP2-09 平台演练 | Compose 4C8G 一次运维配置后，全程不进容器、不登录主机，仅通过 Web 接入真实 Git fixture、同步并冻结需求、测试/验收/模拟 PR、清理失败克隆、容器重建；验证数据、租约与恢复；Windows 普通账号执行适用的平台回归 |
 
-批次自测以 `ruff check src tests`、`pytest tests/unit/test_architecture_guardrails.py -q`、`pytest -m "not live" -q`、`pnpm --dir web run build`、Runner 测试和现有平台 workflow 为基线，新增单元/集成测试覆盖表中场景，生成物由 build 刷新。使用受控 fixture/替身和真实 Git、实际进程/HTTP 测试，明确区分真实外部 provider 与模拟回执。未经授权不运行付费 CLI live 测试，GitHub 实仓 PR/真实企业 Provider 接入试点需用户另行授权，不能用 mock 假称已验证真实平台。
+统一自测以 `ruff check src tests`、`pytest tests/unit/test_architecture_guardrails.py -q`、`pytest -m "not live" -q`、`pnpm --dir web run build`、Runner 测试和现有平台 workflow 为基线，新增单元/集成测试覆盖表中场景，生成物由 build 刷新。使用受控 fixture/替身和真实 Git、实际进程/HTTP 测试，明确区分真实外部 provider 与模拟回执。未经授权不运行付费 CLI live 测试，GitHub 实仓 PR/真实企业 Provider 接入试点需用户另行授权，不能用 mock 假称已验证真实平台。
 
 ## 11. 评审决策、上线与回退
 
@@ -209,4 +209,4 @@ CLI 候选为 `af requirement repo clone/fetch/branches`。Web 与 CLI 调用同
 
 发布前备份 `/data/agentforge` 的 Hub/仓库/必要配置及版本（不明文导出凭证），验证恢复；阶段 2 子功能通过组织配置逐项开启，发生异常时暂停托管新建和清理，保留已冻结身份，禁止自动降级为 local 或静默跳过 Fetch；新 E2E 可选 fixed。数据迁移原则是只追加、可兼容读取；降级旧版本前停止新 worker、释放租约、导出/保留新元数据，按备份演练确认，不直接回退 SQLite 或删除托管仓。部署文档需说明升级前置条件、最小权限、备份、排障和新旧配置差异。
 
-**出期标准**：2A–2D 与 2F 的对应验收项有可核验的实跑证据，主分支 CI 与 Windows/Docker 平台验收通过；未配置外部认证的功能明确标记待试点，不阻断离线回归。随后开始路线图中两个 P0 质量专项，先建立真实业务基线再推进 Stage 3。
+**出期标准**：DEP2-01 至 DEP2-05 及 DEP2-07 的对应验收项有可核验的实跑证据，主分支 CI 与 Windows/Docker 平台验收通过；未配置外部认证的功能明确标记待试点，不阻断离线回归。随后开始路线图中两个 P0 质量专项，先建立真实业务基线再推进 Stage 3。

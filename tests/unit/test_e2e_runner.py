@@ -846,7 +846,7 @@ time.sleep(5)
 
 @pytest.mark.asyncio
 async def test_c11_lease_safe_startup_recovery_and_rolling_cleanup(tmp_path: Path) -> None:
-    """C11: Lease-safe startup recovery skips active locks, kills orphan pgids, and prunes diagnostics first."""
+    """C11: Lease-safe startup recovery skips active locks, kills orphan pgids, and conservatively retains diagnostics."""
     store, _, worktree_path, _ = _setup_store_with_req(tmp_path)
     t0 = datetime.now(timezone.utc) - timedelta(seconds=5)
 
@@ -918,7 +918,7 @@ async def test_c11_lease_safe_startup_recovery_and_rolling_cleanup(tmp_path: Pat
     assert store.get_e2e_run("req_run_1", "e2e_busy")[0].status == "running"
     assert store.get_e2e_run("req_run_1", "e2e_orphan")[0].status == "interrupted"
 
-    # 3. Rolling cleanup: diagnostic run pruned first
+    # 3. Cleanup: no proof that old diagnostic evidence is unreferenced
     diag_dir = store.root / "e2e_runs" / "req_run_1" / "e2e_diag"
     diag_dir.mkdir(parents=True)
     (diag_dir / "summary.json").write_text("{}", encoding="utf-8")
@@ -946,8 +946,8 @@ async def test_c11_lease_safe_startup_recovery_and_rolling_cleanup(tmp_path: Pat
         )
     )
     removed = cleanup_e2e_artifacts(store, "req_run_1", keep_last=2)
-    assert diag_dir in removed
-    assert not diag_dir.exists()
+    assert removed == []
+    assert diag_dir.exists()
     assert len(store.list_e2e_runs("req_run_1")) == 3
 
 

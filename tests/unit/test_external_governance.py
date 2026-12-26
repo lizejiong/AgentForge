@@ -452,7 +452,6 @@ async def test_production_preview_draft_gate_and_ticket_receipt(tmp_path, monkey
     from types import SimpleNamespace
 
     from agentforge.control.controller import WorkflowController
-    from agentforge.kernel.command_runner import RawCommandResult
     from agentforge.requirements.controller import RequirementController
     from agentforge.requirements.models import Repository, RepositoryDelivery
 
@@ -476,7 +475,8 @@ async def test_production_preview_draft_gate_and_ticket_receipt(tmp_path, monkey
         repositories=[Repository(repo_id="orders", path=repo)],
     ))
     requirements = RequirementController(workflow, store)
-    pr_link = "https://mock.invalid/team/orders/pull/1"
+    pr_link = "https://github.com/team/orders/pull/1"
+    _git(repo, "remote", "add", "origin", "https://github.com/team/orders.git")
     template = _record()
     record = store.create(template.model_copy(update={
         "candidates": [template.candidates[0].model_copy(update={"path": repo, "base_commit_sha": base})],
@@ -496,13 +496,14 @@ async def test_production_preview_draft_gate_and_ticket_receipt(tmp_path, monkey
     ))
     monkeypatch.setattr(requirements, "_queue_delivery_publications", lambda _: None)
 
-    async def remote_receipt(*_args, **_kwargs):
-        return RawCommandResult("gh pr view", 0, 1, json.dumps({
+    def remote_receipt(*_args, **_kwargs):
+        return json.dumps({
             "state": "OPEN", "isDraft": False, "headRefOid": head, "mergeCommit": None,
-            "baseRefName": "main", "url": pr_link,
-        }), "")
+            "baseRefName": "main", "url": pr_link, "number": 1, "headRefName": "af/orders",
+            "isCrossRepository": False,
+        })
 
-    monkeypatch.setattr("agentforge.requirements._external_prod.run_command", remote_receipt)
+    monkeypatch.setattr("agentforge.requirements._vcs.GitHubProvider._gh", remote_receipt)
     draft = await requirements.preview_production(record.requirement_id)
     assert not draft["eligible"]
     draft_plan, = draft["plans"]

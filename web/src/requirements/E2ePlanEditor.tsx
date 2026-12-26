@@ -82,10 +82,11 @@ export function E2ePlanEditor({
   const reqSlug = normalizeRequirementSlug(requirementId);
   const idPrefix = reqSlug.toUpperCase();
   const writableRepos = plan.repositories.filter((r) => r.role === "write").map((r) => r.repo_id);
+  const soleTarget = writableRepos.length === 1 ? writableRepos[0] : null;
   const allAcIds = plan.acceptance.map((a) => a.id);
   const e2e: E2eTestPlan = plan.e2e_test_plan ?? {
     enabled: false,
-    target_repo_id: writableRepos[0] ?? null,
+    target_repo_id: soleTarget,
     cases: [],
     regression_tags: [],
     notes: "",
@@ -103,7 +104,7 @@ export function E2ePlanEditor({
       const targetRepo =
         e2e.target_repo_id && writableRepos.includes(e2e.target_repo_id)
           ? e2e.target_repo_id
-          : (writableRepos[0] ?? null);
+          : soleTarget;
       const cases = e2e.cases.length > 0 ? e2e.cases : [makeDefaultE2eCase(plan, requirementId, [])];
       patchE2e({ ...e2e, enabled: true, target_repo_id: targetRepo, cases });
     } else {
@@ -186,6 +187,7 @@ export function E2ePlanEditor({
                     value={e2e.target_repo_id ?? ""}
                     onChange={(event) => patchE2e({ ...e2e, target_repo_id: event.target.value || null })}
                   >
+                    <option value="" disabled>请选择存放 E2E 用例的仓库</option>
                     {writableRepos.map((rid) => (
                       <option key={rid} value={rid}>
                         {rid}

@@ -16,7 +16,6 @@ import yaml
 
 from agentforge.config.external import McpProviderConfig, ProjectExternalGovernanceConfig
 from agentforge.control.controller import WorkflowController
-from agentforge.kernel.command_runner import RawCommandResult
 from agentforge.kernel.store import RunRecord, utc_now_iso
 from agentforge.requirements._publisher import ArtifactPublisher, enqueue_publications
 from agentforge.requirements.controller import RequirementController
@@ -115,7 +114,8 @@ async def test_prod_on_pr_merged_revise_disposition_and_crash_reconcile(
         repositories=[Repository(repo_id="orders", path=repo)],
     ))
     requirements = RequirementController(workflow, store)
-    pr_link = "https://mock.invalid/team/orders/pull/10"
+    pr_link = "https://github.com/team/orders/pull/10"
+    _git(repo, "remote", "add", "origin", "https://github.com/team/orders.git")
     template = _record()
     rec1 = store.create(template.model_copy(update={
         "candidates": [template.candidates[0].model_copy(update={"path": repo, "base_commit_sha": base})],
@@ -136,12 +136,14 @@ async def test_prod_on_pr_merged_revise_disposition_and_crash_reconcile(
     ))
     monkeypatch.setattr(requirements, "_queue_delivery_publications", lambda _id: None)
 
-    pr_payload = {"state": "OPEN", "isDraft": False, "headRefOid": head, "mergeCommit": None, "baseRefName": "main", "url": pr_link}
+    pr_payload = {"state": "OPEN", "isDraft": False, "headRefOid": head, "mergeCommit": None,
+                  "baseRefName": "main", "url": pr_link, "number": 10, "headRefName": "af/orders",
+                  "isCrossRepository": False}
 
-    async def fake_gh(*_args, **_kwargs):
-        return RawCommandResult("gh pr view", 0, 1, json.dumps(pr_payload), "")
+    def fake_gh(*_args, **_kwargs):
+        return json.dumps(pr_payload)
 
-    monkeypatch.setattr("agentforge.requirements._external_prod.run_command", fake_gh)
+    monkeypatch.setattr("agentforge.requirements._vcs.GitHubProvider._gh", fake_gh)
 
     # Local merge (not PR) is ineligible
     local_merge = await requirements.preview_production(rec1.requirement_id)
@@ -155,9 +157,28 @@ async def test_prod_on_pr_merged_revise_disposition_and_crash_reconcile(
     open_pr = await requirements.preview_production(rec1.requirement_id)
     assert not open_pr["eligible"]
 
-    # MERGED PR becomes eligible and creates ready ticket
+    # A legal archive commit can be the actual remote head while the verified
+    # commit remains the business acceptance snapshot. Legacy rows without the
+    # head field still require proof of the full archive chain.
+    archive = repo / ".agentforge/runs/orders/verify/acceptance-report.md"
+    archive.parent.mkdir(parents=True)
+    archive.write_text("Verified acceptance", encoding="utf-8")
+    _git(repo, "add", str(archive))
+    _git(repo, "commit", "-qm", "archive", "-m", "AgentForge-Commit-Kind: report-archive")
+    archive_sha = _git(repo, "rev-parse", "HEAD")
     pr_payload["state"] = "MERGED"
     pr_payload["mergeCommit"] = {"oid": "f" * 40}
+    pr_payload["headRefOid"] = archive_sha
+    legacy = await requirements._prod_qualification(store.get(rec1.requirement_id), store.get_project("demo"))
+    assert legacy["eligible"] and legacy["prs"]["orders"]["head_commit"] == archive_sha
+
+    store.update(rec1.requirement_id, lambda row: setattr(row.deliveries["orders"], "head_commit_sha", archive_sha))
+    # The remote receipt may not drift to another SHA, even if a recorded
+    # verified SHA remains unchanged.
+    pr_payload["headRefOid"] = head
+    stale = await requirements._prod_qualification(store.get(rec1.requirement_id), store.get_project("demo"))
+    assert not stale["eligible"]
+    pr_payload["headRefOid"] = archive_sha
     merged_preview = await requirements.preview_production(rec1.requirement_id)
     assert merged_preview["eligible"]
     plan1, = [r for r in merged_preview["plans"] if r["status"] == "PREVIEW"]
@@ -187,6 +208,7 @@ async def test_prod_on_pr_merged_revise_disposition_and_crash_reconcile(
         )),
     ))
     pr_payload["headRefOid"] = head2
+    pr_payload["headRefName"] = "af/orders-v2"
     monkeypatch.setattr(requirements, "status", lambda _id: SimpleNamespace(
         status="accepted", repositories=[SimpleNamespace(repo_id="orders", verified_commit_sha=head2)],
     ))

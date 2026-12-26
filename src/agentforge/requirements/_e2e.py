@@ -84,9 +84,7 @@ class RequirementE2eMixin(RequirementE2eExecMixin):
     def save_project_e2e_config(
         self, project_id: str, config: ProjectE2eConfig
     ) -> BusinessProject:
-        project = self.store.get_project(project_id)
-        updated = project.model_copy(update={"e2e_config": config})
-        return self.store.save_project(updated)
+        return self.store.update_project(project_id, e2e_config=config)
 
     def _auto_resolve_e2e_feedbacks_if_passed(
         self,

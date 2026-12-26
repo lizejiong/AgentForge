@@ -85,6 +85,7 @@ class RequirementIntegrationTriageMixin:
             repos_dir = workspace / "repos"
             repos_dir.mkdir()
             for repo_id, sha in versions.items():
+                self.validate_frozen_checkout(repositories[repo_id])
                 self._export_commit(repositories[repo_id].path, sha, repos_dir / repo_id, read_only=True)
 
             raw_dir = self.store.root / "sources"

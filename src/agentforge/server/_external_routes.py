@@ -74,9 +74,8 @@ def build_external_router(controller: RequirementController) -> APIRouter:
     @router.put("/projects/{project_id}/external-resources")
     def save_resources(project_id: str, body: ProjectExternalGovernanceConfig):
         with _errors():
-            project = controller.store.get_project(project_id)
             body.validate_bindings(load_global_agent_config().mcps)
-            controller.store.save_project(project.model_copy(update={"external_resources": body}))
+            controller.store.update_project(project_id, external_resources=body)
             return body
 
     @router.post("/projects/{project_id}/external-resources/{resource_id}/probe")

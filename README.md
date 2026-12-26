@@ -7,7 +7,7 @@ AgentForge 不自研 LLM 对话循环，也不自研 Coding Agent。它采用 **
 - 详细需求规范：[docs/PRD.md](./docs/PRD.md)（`v1.2.4` 基线）
 - 详细技术设计：[docs/TD.md](./docs/TD.md)（`v1.1.2` 基线）
 - 角色与治理设计：[docs/TD-roles.md](./docs/TD-roles.md)
-- 近期开发顺序：[docs/ROADMAP.md](./docs/ROADMAP.md) · 当前专项：[单机部署阶段 2 详细设计（待实施）](./docs/TD-single-machine-deployment-phase2.md)
+- 近期开发顺序：[docs/ROADMAP.md](./docs/ROADMAP.md) · 当前专项：[单机部署阶段 2 详细设计与验收条件](./docs/TD-single-machine-deployment-phase2.md)
 - 工程协作与架构规范：[AGENTS.md](./AGENTS.md) · 前端视觉规范：[DESIGN.md](./DESIGN.md)
 
 ---
@@ -137,9 +137,10 @@ docker compose up -d --build
 # 3. 检查轻量健康接口（不触发外部 CLI 探针）
 curl http://127.0.0.1:8767/api/healthz
 
-# 4. 在托管仓库目录检出业务仓，并按需完成 CLI 设备码登录（凭据已挂载命名卷持久化）
-docker compose exec agentforge git clone <repository-url> /data/agentforge/repos/orders
+# 4. 运维按需完成 CLI 与 GitHub 一次性登录（凭据已挂载命名卷持久化）
 docker compose exec agentforge codex login --device-auth
+docker compose exec agentforge gh auth login --hostname github.com
+# 业务用户之后在 Web 「项目与仓库」内克隆和同步，无需进入容器
 ~~~
 
 - **对外 HTTPS 与反向代理**：`compose.yaml` 默认仅绑定 `127.0.0.1:8767`，建议前挂 Caddy 或 Nginx 终结 HTTPS（参考 [deploy/Caddyfile.example](./deploy/Caddyfile.example) 与 [deploy/nginx.conf.example](./deploy/nginx.conf.example)），并在 `.env` 中配置 `AGENTFORGE_PUBLIC_URL`、`AGENTFORGE_TRUST_PROXY=true` 与 `AGENTFORGE_AUTH_MODE=simple`（开启极简 Cookie 登录与操作人审计）。
@@ -148,10 +149,66 @@ docker compose exec agentforge codex login --device-auth
 - **原生 CLI 远程监听**：本地 `af ui` 默认仅监听 `127.0.0.1:8765`（无登录）；如需直接作为裸机单机服务监听，可传 `af ui --host 0.0.0.0 --port 8767 --public-url https://af.example.com` 并配合 `.env` 中的 `AGENTFORGE_AUTH_MODE=simple` 使用。
 - 容器以 UID/GID 1000 与 `init: true` 运行，配置 `restart: unless-stopped`；若服务重启导致运行中断，启动时会自动标记失锁的 `RUNNING` 任务供页面一键断点恢复（默认人工触发，设置 `AGENTFORGE_AUTO_RESUME_ON_RESTART=true` 可自动恢复）。
 
+### 单机托管仓：日常操作与恢复
+
+- 运维一次性设置 `AGENTFORGE_REPO_ROOT`（Compose 默认持久化 repos 数据卷）和 `AGENTFORGE_GIT_ALLOWED_HOSTS`，例如 `github.com,git.example.org:8443`。只允许 HTTPS 或受信任的 Git SSH 地址；不能在 URL 内填写账号密码/token、使用 `file://`、任意 refspec 或本机路径。SSH 由运维预配受信任 host key 与私钥/agent，GitHub 可用持久化 gh 登录或部署凭据；业务用户不要在页面输入凭据。
+- 在控制台「项目与仓库」新建项目（可以先没有仓库），展开「托管远端仓库」，填写仓库 ID、Git URL、默认分支并克隆。失败可重试；临时克隆只有在服务端核实身份、未被进程使用后才允许确认清理。原有本地路径仓库仍可注册，始终不自动 Fetch 或删除。
+- CLI 使用同一个登记服务：`af requirement repo clone sales orders https://github.com/example/orders.git --branch main`、`af requirement repo fetch sales orders --branch main`、`af requirement repo branches sales orders` 与 `af requirement repo list sales`。清理失败克隆需从 list 取得当前对象的身份，再运行 `af requirement repo cleanup sales orders --identity <identity>` 并确认。
+- 建需求可读取远端分支与 SHA 预览；确认时仍重新 Fetch 并冻结实际提交，远端分支变化需要重新确认。以往已冻结的 commit 不因后来同步而变化。长操作后台执行，重启时按仓库/需求状态确认结果，而不是把任务消失视为成功。
+- 托管仓通过 GitHub PR 交付，不直接在容器内合入基准分支。服务端记录受验 SHA 和实际 PR Head，失败时查询真实回执后再重试；其他 Git 远端支持同步，暂不自动创建 PR/MR。不会自动合并。
+- 页面展示目标文件系统的可用空间；`AGENTFORGE_MIN_FREE_BYTES` 默认 2 GiB，低于阈值禁止新的重写入操作，已运行任务可收尾。正式验收证据不再按滚动数量删除；无法证明诊断产物可安全删除时也会保留，不自动清理用户仓、Worktree、pin 或数据库。
+- 升级前停止服务并备份 Hub、仓库数据卷和必要配置，确认凭据卷和仓库卷仍挂载；不要删除命名卷或把托管目录重新登记为 local。重启后按页面状态重试，不直接修改 SQLite、远端标识或冻结 ref。需要回退时先确认运行停止、进程释放和备份恢复能力。
+
+### 在网页按仓库选择 JDK、Node 与构建命令
+
+同一台机器可同时服务不同技术栈。例如订单服务选 JDK 17，结算服务选 JDK 21，管理端选 Node 20。各仓库独立保存，用户无需切换服务器的全局环境。
+
+1. 运维在 Compose 的 `AGENTFORGE_TOOLS_DIR`（默认 `./toolchains`）下放置可信的 Linux 发行包，容器将该目录只读挂载至 `/opt/agentforge-tools`。裸机部署设置 `AGENTFORGE_TOOLCHAINS_ROOT` 为绝对路径。工具目录须由管理员维护，不能放在业务工作区内或允许业务进程写入。版本标识由运维命名，保留旧目录以便恢复历史运行。
+2. 在「项目仓库 → 构建环境」选择预装版本，可用模板填充安装、构建、静态检查、自检和测试命令。简单命令可直接填写，含空格的参数可用 `["python","-m","pytest","tests/order flow"]`。每行一条安装命令，按参数执行，不展开管道或环境变量，禁止填写密码、令牌。请仅向受信任的团队成员开放配置和运行权限。
+3. 点击「检查环境」查看版本和入口提示。检查不会执行仓库脚本或验证远端推送权限。测试包装命令需明确报告格式与相对路径，如 Maven 的 `target/surefire-reports/TEST-*.xml` 或 Gradle 的 `build/test-results/test/TEST-*.xml`。仅 JUnit 文件名支持星号，不跨子目录。系统忽略未更新的文件，本轮报告缺失、为空或无法解析时不能据此自动通过。
+4. 保存后，新需求和新修订复用配置。手动配置直接采用表单中的命令，安装留空即跳过，不复用软链接依赖或自动复制环境文件。选择「恢复继承」重新使用仓库与组织配置及自动探测。托管仓按本次冻结的提交读取构建配置。详情里的「本次构建环境」可核对提交、版本和命令。选择「系统环境」时版本随服务器变化，显式选择的工具则会在执行时复核版本及入口摘要，发生变化须恢复原安装或创建新修订。
+
+| 工具 | 预装目录下的入口示例 |
+| --- | --- |
+| JDK | `jdk/17/bin/java` 与 `jdk/17/bin/javac` |
+| Node.js | `node/20/bin/node` 与 `node/20/bin/npm` |
+| Maven、Gradle | `maven/3.9/bin/mvn`、`gradle/8/bin/gradle` |
+| pnpm、Yarn | `pnpm/9/bin/pnpm`、`yarn/1/bin/yarn` |
+
+**前端项目的测试入口**
+
+检测到改动仓使用 npm、pnpm 或 Yarn 的测试脚本时，网页会提示先配置「构建环境」。只读参考仓无需配置。可以保留原有 `test` 脚本，配置脚本实际输出的 JUnit XML 或 Jest JSON 路径，并让 Git 忽略报告目录。如果脚本没有额外的初始化步骤，也可以选择「直接运行 Vitest」或「直接运行 Jest」，由系统收集临时报告。请先在项目内安装对应的测试框架。仅日志模式只能用于诊断。
+
+**验收与历史报告**
+
+所有交付模式都要求测试命令成功、本轮结构化报告至少一个用例通过、没有失败或错误，且已配置的 E2E 检查没有失败。全部跳过、缺少报告或明细与汇总不一致都会阻止自动验收。独立验收只核对代码审查和测试结果，不评判需求覆盖。审批和交付时会核对归档测试证据，历史报告不满足条件时需要重新验收。仓库配置变更后需新建修订才会使用新配置。
+
+显式报告请放在 Git 忽略的输出目录。运行前会暂存其中可识别的旧报告，因此重新生成相同的结果也能正常验收。其他路径要求文件内容发生变化，仅修改权限或时间戳无效。使用 `TEST-*.xml` 时，合法空套件不影响其他用例，任意一份新报告损坏或统计矛盾都会阻止自动验收。
+
+本地合入与压缩合入都会核对交付分支、集成工作树和验收归档，并锁定合入的提交。交付分支增加了未经验证的代码时，请重新验收。
+
+仅完整安装目录会出现在清单中，入口软链接必须指向同一安装目录内部。程序不下载工具链。业务命令与托管前端服务使用所选环境，平台 E2E Runner 保留自己的 Node。项目脚本自行指定绝对路径或另行切换工具时须由维护者核对。
+
+### 需求范围与日常处理
+
+- 克隆失败且分支填错时，先按页面提示清理已核实的临时目录，再「撤销登记并更正」。已就绪、被占用或被引用的仓库不可撤销。
+- 多仓默认排除，逐仓选择改动或只读参考。标准交付至少选择一个改动仓库或「由分析建议」的仓库。「独立验收」选择基准和目标后点「预览变更」，检查提交与文件统计。空差异无法建档，预览后分支移动需要重新确认。
+- 「运行中心」汇总未完成需求，显示当前资源占用。进入任务查看日志、审批、恢复或取消。联调问题已知归属时直接提交并勾选可写仓库，归属不明时可开启 AI 辅助定位。重新验收后再确认联调通过。
+
 ### E2E 接入和验收
 
 - 业务仓提交测试 YAML、自定义节点和可选的前端启动脚本。 `af e2e init` 默认保留 `package.json`，需要在业务仓直接开发 Runner 时再传入 `--core-spec`。使用 npm 的项目提交 `package-lock.json`，Runner 在受验 worktree 中安装业务依赖。
-- 托管模式填写 `["npm", "run", "dev"]` 形式的启动参数和就绪 URL。外部模式填写已部署地址，由运行者确认部署与受验提交一致。登录凭据在单次运行时填写。
+- 托管固定端口模式保留 `["npm", "run", "dev"]` 形式的启动参数和就绪 URL。并发运行建议选择自动端口模式，由 AgentForge 从 `AGENTFORGE_E2E_PORT_RANGE` 租用 loopback 端口；服务必须显式绑定分配的端口，不能自动换端口。示例（Vite）：
+
+  ~~~yaml
+  frontend_service_mode: managed
+  managed_port_mode: auto
+  dev_server_command: ["npm", "run", "dev", "--", "--host", "{AF_E2E_HOST}", "--port", "{AF_E2E_PORT}", "--strictPort"]
+  base_url: "http://{AF_E2E_HOST}:{AF_E2E_PORT}"
+  dev_server_ready_url: "http://{AF_E2E_HOST}:{AF_E2E_PORT}/"
+  ~~~
+
+  自动模式只替换固定标记，也注入同名环境变量；不会发布业务端口。服务监听归属不可验证、端口池用尽或就绪异常时拒绝验收。外部模式填写已部署地址，由运行者确认部署与受验提交一致。登录凭据在单次运行时填写。
 - Runner 随 AgentForge checkout 安装，自定义位置可用 `AGENTFORGE_E2E_RUNNER` 指定。浏览器安装与运行共用 `PLAYWRIGHT_BROWSERS_PATH`。Node 可通过 `NODE_EXTRA_CA_CERTS` 补充受信任的内部 CA。
 - 正式验收记录受验提交、必跑用例和预期 Runner 版本。报告记录实际 Runner、Playwright、浏览器版本、录屏状态与失败证据。纯 API 用例无需浏览器。
 
@@ -159,7 +216,7 @@ docker compose exec agentforge codex login --device-auth
 
 ### 用一条需求交付多个仓库
 
-在本地控制台打开「需求工作台」，通过「项目仓库」登记业务项目及其本地 Git 仓库。新建需求时，可以直接输入说明、**`Ctrl+V` 粘贴页面截图**，或导入 Markdown、Word、PDF、YAML/JSON/Proto/SQL 及 PNG/JPG/WebP 截图（截图会直接提供给 Claude Code / Codex 多模态查看）。
+在本地控制台打开「需求工作台」，通过「项目仓库」登记业务项目及其本地 Git 仓库或远端托管 Git 仓库。新建需求时，可以直接输入说明、**`Ctrl+V` 粘贴页面截图**，或导入 Markdown、Word、PDF、YAML/JSON/Proto/SQL 及 PNG/JPG/WebP 截图（截图会直接提供给 Claude Code / Codex 多模态查看）。
 
 为本次需求选择改动仓、只读参考仓和基准分支，或让 Agent 从候选仓中分析影响范围。基准分支在建档时解析为具体提交。分析会把任意非结构化输入统一整理成**企业标准多仓 PRD**（含背景与目标、仓库分工、需求清单 `REQ-*`、共享契约、验收标准 `AC-*` 与待澄清项）。审阅者可以直接在页面上确认澄清、输入修改意见让 AI 修订 PRD、复制/导出 Markdown，批准冻结后系统会按依赖启动各仓的 Run。
 

@@ -48,6 +48,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        await asyncio.to_thread(requirements.recover_managed)
         await recover_stale_e2e_runs(requirements.store, requirements.store.root / "e2e_runs")
         await recover_interrupted_runs(requirements, auto_resume=rt.auto_resume_on_restart)
         worker = asyncio.create_task(requirements.publication_worker())

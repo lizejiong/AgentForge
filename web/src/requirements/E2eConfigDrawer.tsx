@@ -1,7 +1,9 @@
+import { CommandInput } from "../components/CommandInput";
 import { Drawer } from "../components/Drawer";
 
 export interface E2eConfigState {
   frontendMode: "external" | "managed";
+  managedPortMode: "fixed" | "auto";
   baseUrl: string;
   backendUrl: string;
   devServerCommand: string;
@@ -80,7 +82,15 @@ export function E2eConfigDrawer({
               <button
                 type="button"
                 className={config.frontendMode === "external" ? "is-active" : ""}
-                onClick={() => onChange("frontendMode", "external")}
+                onClick={() => {
+                  onChange("frontendMode", "external");
+                  if (config.managedPortMode === "auto") {
+                    onChange("managedPortMode", "fixed");
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.baseUrl)) onChange("baseUrl", "");
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.devServerReadyUrl)) onChange("devServerReadyUrl", "");
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.loginUrl)) onChange("loginUrl", "");
+                  }
+                }}
               >
                 外部已启动服务
               </button>
@@ -97,7 +107,7 @@ export function E2eConfigDrawer({
           <label className="form-stack">
             <span className="field-label">前端访问地址 *</span>
             <input
-              type="url"
+              type={config.frontendMode === "managed" && config.managedPortMode === "auto" ? "text" : "url"}
               value={config.baseUrl}
               onChange={(e) => onChange("baseUrl", e.target.value)}
               placeholder="http://127.0.0.1:5173"
@@ -108,20 +118,38 @@ export function E2eConfigDrawer({
           {config.frontendMode === "managed" && (
             <div className="e2e-config-grid">
               <label className="form-stack">
+                <span className="field-label">端口分配</span>
+                <select value={config.managedPortMode} onChange={e => {
+                  const mode = e.target.value as "fixed" | "auto";
+                  onChange("managedPortMode", mode);
+                  if (mode === "auto") {
+                    onChange("baseUrl", "http://{AF_E2E_HOST}:{AF_E2E_PORT}");
+                    onChange("devServerReadyUrl", "");
+                  } else {
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.baseUrl)) onChange("baseUrl", "");
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.devServerReadyUrl)) onChange("devServerReadyUrl", "");
+                    if (/\{AF_E2E_(HOST|PORT)\}/.test(config.loginUrl)) onChange("loginUrl", "");
+                  }
+                }}>
+                  <option value="fixed">固定端口（兼容已有配置）</option>
+                  <option value="auto">自动分配独立端口（推荐并发使用）</option>
+                </select>
+                {config.managedPortMode === "auto" && <span className="field-hint">启动命令必须显式使用 AF_E2E_HOST / AF_E2E_PORT，并禁止自动换端口。例如 Vite：npm run dev -- --host {"{AF_E2E_HOST}"} --port {"{AF_E2E_PORT}"} --strictPort</span>}
+              </label>
+              <label className="form-stack">
                 <span className="field-label">本地启动命令</span>
-                <input
-                  type="text"
+                <CommandInput
                   value={config.devServerCommand}
-                  onChange={(e) => onChange("devServerCommand", e.target.value)}
+                  onChange={(value) => onChange("devServerCommand", value)}
                   placeholder="npm run dev"
                 />
-                <span className="field-hint">直接输入命令（如 npm run dev），无需手写 JSON</span>
+                <span className="field-hint">可直接输入命令。含空格的参数加引号，复杂参数可用 JSON 数组。</span>
               </label>
 
               <label className="form-stack">
                 <span className="field-label">就绪探测地址（可选）</span>
                 <input
-                  type="url"
+                  type={config.managedPortMode === "auto" ? "text" : "url"}
                   value={config.devServerReadyUrl}
                   onChange={(e) => onChange("devServerReadyUrl", e.target.value)}
                   placeholder="默认与前端访问地址相同"

@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from agentforge.contracts.spec import SpecBundleArtifact
@@ -692,6 +693,29 @@ async def test_single_repo_requirement_skips_impact_normalizes_integration_and_u
         assert delivered["status"] == "accepted", delivered
         assert delivered["integration"] == []
 
+        # A detached worktree can still contain the approved archive while the branch moves.
+        integration = next((orders / ".agentforge/worktrees").glob("*/integration"))
+        source = git_command(integration, "branch", "--show-current").strip()
+        archived = git_command(integration, "rev-parse", "HEAD").strip()
+        git_command(integration, "switch", "--detach")
+        other = tmp_path / "other"
+        git_command(orders, "worktree", "add", str(other), source)
+        (other / "unreviewed.txt").write_text("not verified")
+        git_command(other, "add", "unreviewed.txt")
+        git_command(other, "commit", "-m", "additional change")
+        original = git_command(orders, "rev-parse", "main")
+        for strategy in ("merge", "squash"):
+            blocked = await api.post(
+                f"/api/requirements/{req_id}/repos/orders/merge", json={"strategy": strategy}
+            )
+            assert blocked.status_code == 422 and "交付分支" in blocked.text
+            assert git_command(orders, "rev-parse", "main") == original
+            assert not (orders / "unreviewed.txt").exists()
+
+        # Keep the extra commit on a separate branch and restore the verified source.
+        git_command(other, "branch", "-m", "manual-edit")
+        git_command(integration, "switch", "-c", source, archived)
+
         # One-click local squash merge into base branch records delivery state
         merged = await api.post(
             f"/api/requirements/{req_id}/repos/orders/merge",
@@ -699,11 +723,13 @@ async def test_single_repo_requirement_skips_impact_normalizes_integration_and_u
         )
         assert merged.status_code == 200, merged.text
         delivery_rec = merged.json()["requirement"]["deliveries"]["orders"]
+        assert delivery_rec["head_commit_sha"] == archived
         assert delivery_rec["mode"] == "squash" and delivery_rec["commit_sha"]
         assert "def cancel_order" in (orders / "src/orders.py").read_text(encoding="utf-8")
 
 
-async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: Path) -> None:
+@pytest.mark.parametrize("manual", [False, True])
+async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: Path, manual: bool) -> None:
     """Multi-repo requirements use unified cross-repo integration signoff + AI triage -> targeted fix -> approve."""
     web_repo = init_sample_git_repo(tmp_path / "web")
     api_repo = init_sample_git_repo(tmp_path / "api")
@@ -713,6 +739,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
     def reply(d) -> MockResponse:
         nonlocal plan_calls
         if d.step_key.startswith("R-IntegrationTriage:"):
+            assert not manual
             assert d.mode == "read_only"
             assert (d.workspace_path / "repos" / "web" / "src" / "orders.py").is_file()
             assert (d.workspace_path / "repos" / "api" / "src" / "orders.py").is_file()
@@ -827,7 +854,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
 
         # 2. User submits integration feedback with screenshot -> AI cross-repo triage runs
         fb_resp = await api.post(
-            f"/api/requirements/{req_id}/integration/feedback",
+            f"/api/requirements/{req_id}/integration/feedback?manual={str(manual).lower()}",
             data={
                 "description": "联调页面显示共 0 台，F12 看到后端返回 totalCount=2",
                 "logs": '{"totalCount": 2, "items": ["A", "B"]}',
@@ -839,11 +866,14 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
         assert triaged["status"] == "blocked", triaged
         assert triaged["cross_repo_integration"]["status"] == "issue_open"
         fb = triaged["cross_repo_integration"]["feedbacks"][0]
-        assert fb["triage"]["classification"] == "single_repo"
-        # Reference repo `api` must be sanitized to no_change
-        plan_by_repo = {fp["repo_id"]: fp for fp in fb["triage"]["fix_plans"]}
-        assert plan_by_repo["web"]["action"] == "fix"
-        assert plan_by_repo["api"]["action"] == "no_change"
+        if manual:
+            assert fb["triage"] is None and fb["triage_error"] is None
+        else:
+            assert fb["triage"]["classification"] == "single_repo"
+            # Reference repo `api` must be sanitized to no_change
+            plan_by_repo = {fp["repo_id"]: fp for fp in fb["triage"]["fix_plans"]}
+            assert plan_by_repo["web"]["action"] == "fix"
+            assert plan_by_repo["api"]["action"] == "no_change"
         att_id = fb["attachments"][0]["attachment_id"]
         raw_img = await api.get(f"/api/requirements/{req_id}/evidence-attachments/{att_id}/raw")
         assert raw_img.status_code == 200 and raw_img.content == _PNG_1X1
@@ -851,7 +881,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
         # 3. User confirms & dispatches fix -> web re-runs Stage 2 + Stage 3 -> status becomes retest
         fixed_resp = await api.post(
             f"/api/requirements/{req_id}/integration/feedback/{fb['feedback_id']}/fix",
-            json={"sync": True},
+            json={"sync": True, **({"repo_ids": ["web"]} if manual else {})},
         )
         assert fixed_resp.status_code == 200, fixed_resp.text
         fixed = fixed_resp.json()
@@ -873,3 +903,33 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
 
 
 
+
+
+async def test_web_build_profile_unblocks_automatic_script_detection(tmp_path: Path) -> None:
+    repo = tmp_path / "web"
+    repo.mkdir()
+    git_command(repo, "init", "-b", "main")
+    (repo / "package.json").write_text('{"scripts":{"test":"vitest run"}}')
+    git_command(repo, "add", "package.json")
+    git_command(repo, "commit", "-m", "frontend")
+    app = create_app(mock_workflow(repo, lambda _: MockResponse()), session_token="web-token",
+                     requirement_store=RequirementStore(tmp_path / "hub"))
+    async with api_client(app, "web-token") as api:
+        await _register_project(api, "store", {"web": repo})
+        projects = "/api/business-projects"
+        endpoint = projects + "/store/repositories/web/build-profile"
+        readiness = (await api.get(projects)).json()["repo_readiness"]["store:web"]
+        assert not readiness["ready"] and "构建环境" in readiness["warning"]
+        request = {"spec": json.dumps({"project_id": "store", "title": "cart", "description": "add cart"})}
+        blocked = await api.post("/api/requirements?auto_start=false", data=request)
+        assert blocked.status_code == 422 and "Vitest" in blocked.text
+        current = (await api.get(endpoint)).json()
+        saved = await api.put(endpoint, json={
+            "previous": None, "commit": current["commit"],
+            "profile": {"test": ["npx", "--no-install", "vitest", "run"]},
+        })
+        assert saved.status_code == 200, saved.text
+        assert (await api.get(projects)).json()["repo_readiness"]["store:web"]["ready"]
+        created = await api.post("/api/requirements?auto_start=false", data=request)
+        assert created.status_code == 200, created.text
+        assert created.json()["requirement"]["builds"]["web"]["project"]["test"][-2:] == ["vitest", "run"]

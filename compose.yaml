@@ -30,8 +30,12 @@ services:
       AGENTFORGE_API_TOKEN: "${AGENTFORGE_API_TOKEN:-}"
       AGENTFORGE_SESSION_SECRET: "${AGENTFORGE_SESSION_SECRET:-}"
       AGENTFORGE_HUB: "${AGENTFORGE_HUB:-/data/agentforge/hub}"
+      AGENTFORGE_TOOLCHAINS_ROOT: /opt/agentforge-tools
       AGENTFORGE_REPO_ROOT: "${AGENTFORGE_REPO_ROOT:-/data/agentforge/repos}"
       AGENTFORGE_ALLOWED_REPO_ROOTS: "${AGENTFORGE_ALLOWED_REPO_ROOTS:-/data/agentforge/repos:/workspace}"
+      AGENTFORGE_GIT_ALLOWED_HOSTS: "${AGENTFORGE_GIT_ALLOWED_HOSTS:-}"
+      AGENTFORGE_MIN_FREE_BYTES: "${AGENTFORGE_MIN_FREE_BYTES:-2147483648}"
+      AGENTFORGE_E2E_PORT_RANGE: "${AGENTFORGE_E2E_PORT_RANGE:-18000-18999}"
       AGENTFORGE_RESOURCE_PROFILE: "${AGENTFORGE_RESOURCE_PROFILE:-light}"
       AGENTFORGE_SANDBOX_BACKEND: "${AGENTFORGE_SANDBOX_BACKEND:-bwrap}"
       AGENTFORGE_SANDBOX_TEST_NET: "${AGENTFORGE_SANDBOX_TEST_NET:-none}"
@@ -48,6 +52,7 @@ services:
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
       NO_PROXY: "${NO_PROXY:-}"
     volumes:
+      - ${AGENTFORGE_TOOLS_DIR:-./toolchains}:/opt/agentforge-tools:ro
       - hub_data:/data/agentforge/hub
       - repos_data:/data/agentforge/repos
       - claude_creds:/home/agentforge/.claude

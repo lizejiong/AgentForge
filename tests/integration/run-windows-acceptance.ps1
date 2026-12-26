@@ -28,4 +28,4 @@ $venv = Join-Path $PWD '.venv\Scripts'
 & "$venv\python.exe" -m pip install -e '.[dev]'
 & "$venv\af.exe" doctor --json | ConvertFrom-Json | Out-Null
 & "$venv\af.exe" e2e setup
-& "$venv\python.exe" -m pytest -q --basetemp=.pytest_cache/platform tests/unit/test_platform_locks.py tests/unit/test_command_resolution.py tests/unit/test_e2e_scaffold.py tests/integration/test_e2e_batch2c_cross_language.py
+& "$venv\python.exe" -m pytest -q --basetemp=.pytest_cache/platform tests/unit/test_platform_locks.py tests/unit/test_command_resolution.py tests/unit/test_e2e_scaffold.py tests/unit/test_deployment_vcs.py tests/unit/test_e2e_dynamic_ports.py tests/integration/test_e2e_batch2c_cross_language.py

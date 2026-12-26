@@ -326,12 +326,12 @@ def inspect_repo_commands(
     )
     has_test = bool(cfg.project.test)
     warning = (
-        None
+        cfg.project.test_report.script_warning(cfg.project.test)
         if has_test
         else "未检测到测试入口（project.test）；请在仓库 .agentforge/config.yaml 或公司 org-config.yaml 中配置。"
     )
     return {
-        "ready": has_test,
+        "ready": warning is None,
         "profile": cfg.project.profile,
         "org_profile_applied": org_applied,
         "has_repo_config": (repo_root / CONFIG_REL_PATH).is_file(),

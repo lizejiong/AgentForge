@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
 
 from agentforge.config.argv import Argv
+from agentforge.config.build_profile import BuildProfile, FrozenBuild
 from agentforge.config.external import DataClassification, ProjectExternalGovernanceConfig
 from agentforge.config.schema import AgentOverrideConfig
 from agentforge.contracts.external import (
@@ -25,10 +26,14 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class Repository(BaseModel):
+    build_profile: BuildProfile | None = None
     repo_id: Identifier
     path: Path
     base_ref: Text = "HEAD"
     description: str = ""
+    source_mode: Literal["local", "managed"] = "local"
+    managed_repo_id: Identifier | None = None
+    remote: str | None = None
 
 
 class IntegrationPreset(BaseModel):
@@ -63,6 +68,8 @@ class CandidateRequest(BaseModel):
     repo_id: Identifier
     base_ref: Text | None = None
     target_ref: Text | None = None
+    expected_base_commit_sha: Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")] | None = None
+    expected_target_commit_sha: Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")] | None = None
     role: Literal["suggest", "write", "reference"] = "suggest"
 
 
@@ -73,6 +80,10 @@ class Candidate(CandidateRequest):
     target_commit_sha: str | None = None
     path: Path
     description: str = ""
+    source_mode: Literal["local", "managed"] = "local"
+    managed_repo_id: Identifier | None = None
+    remote: str | None = None
+    fetched_at: str | None = None
 
 
 class RequirementRequest(BaseModel):
@@ -250,6 +261,10 @@ class RepositoryDelivery(BaseModel):
     target_branch: str
     source_branch: str
     commit_sha: str = ""
+    head_commit_sha: str = ""
+    remote: str = ""
+    provider: str = ""
+    state: str = ""
     pr_url: str = ""
     pr_number: int | None = None
     draft: bool = False
@@ -257,8 +272,10 @@ class RepositoryDelivery(BaseModel):
 
 
 class RequirementRecord(RequirementRequest):
+    builds: dict[str, FrozenBuild] = Field(default_factory=dict)
     lineage_id: str = ""
     requirement_id: str
+    request_digest: str | None = None
     created_at: str
     candidates: list[Candidate]
     sources: list[SourceDocument]
@@ -271,6 +288,7 @@ class RequirementRecord(RequirementRequest):
     evidence: dict[str, EvidenceRecord] = Field(default_factory=dict)
     integration_review: IntegrationReviewState = Field(default_factory=IntegrationReviewState)
     deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
+    pending_deliveries: dict[str, RepositoryDelivery] = Field(default_factory=dict)
     dispatch_error: str | None = None
     e2e_snapshot_revision: int = Field(default=1, ge=1)
     external_test_baseline: dict[str, ExternalStateObservation] = Field(default_factory=dict)
@@ -318,6 +336,7 @@ class RequirementStatus(BaseModel):
 
 
 class RequirementSummary(BaseModel):
+    tasks: list[RepositoryProgress] = Field(default_factory=list)
     requirement_id: str
     title: str
     project_id: str

@@ -7,3 +7,5 @@ packages/e2e-core/node_modules
 packages/e2e-core/dist
 .pytest_cache
 .ruff_cache
+
+toolchains/
