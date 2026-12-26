@@ -656,8 +656,10 @@ function NewRequirementDrawer({
         return;
       }
 
-      if (entryMode !== "standard" && !candidates.some((c) => c.role === "write")) {
-        setError(entryMode === "verify" ? "请至少选择一个待验收仓库。" : "请至少选择一个改动仓库。");
+      if (!candidates.some(c => c.role === "write" || (entryMode === "standard" && c.role === "suggest"))) {
+        setError(entryMode === "standard"
+          ? "请至少选择一个改动仓库或由分析建议的仓库，不能仅选择只读参考仓。"
+          : entryMode === "verify" ? "请至少选择一个待验收仓库。" : "请至少选择一个改动仓库。");
         setSaving(false);
         return;
       }

@@ -212,3 +212,57 @@ async def test_triage_reviews_fix_before_retesting(tmp_path: Path, review_passes
     if review_passes:
         findings = read_run_artifact(ctrl, run.run_id, "verify/findings.yaml", FindingsArtifact)
         assert next(f.status for f in findings.findings if f.id == "FND-TRIAGE-1") == "verified"
+
+
+@pytest.mark.parametrize("mode, xml, reason", [
+    ("verify", None, "缺少本轮"),
+    ("verify", "<testcase name='bad'><failure/></testcase>", "用例失败"),
+    ("verify", "<testcase name='ignored'><skipped/></testcase>", "全部测试"),
+    ("lite", "<testcase name='ok'/><testcase name='bad'><error/></testcase>", "用例失败"),
+])
+async def test_successful_wrapper_does_not_override_evidence(tmp_path, mode, xml, reason):
+    repo = init_sample_git_repo(tmp_path)
+    config = load_config(repo)
+    # The project writes generated reports to a gitignored directory, including during Stage 2.
+    (repo / ".gitignore").write_text("reports/\n" + (repo / ".gitignore").read_text())
+    git_command(repo, "commit", "-am", "Ignore generated test results")
+    # Simulate a wrapper swallowing a failed test runner's exit code.
+    script = "print('OK')"
+    if xml:
+        payload = f"<testsuite>{xml}</testsuite>"
+        script = ("from pathlib import Path; Path('reports').mkdir(exist_ok=True); "
+                  f"Path('reports/result.xml').write_text({payload!r})")
+    config.project.test = [sys.executable, "-c", script]
+    config.project.test_report.format = "junit"
+    config.project.test_report.output_path = "reports/result.xml"
+    save_config(repo, config)
+    steps = []
+
+    def respond(d):
+        steps.append(d.step_key)
+        if d.step_key == "S2-LiteClarify":
+            return MockResponse(text_output="```markdown\n# Context\nSimple repo\n```\n```yaml\nquestions: []\n```")
+        if d.step_key == "S2-Plan":
+            return plan_response(planned_task("TASK-001", "src/orders.py"))
+        if d.step_key == "S2-Task:TASK-001":
+            return MockResponse(files_to_write={"src/orders.py": sample_order_source() + "\ndef ping(): return True\n"})
+        if d.step_key == "S3-CR":
+            return clean_review()
+        if d.step_key == "S3-Audit":
+            return passing_audit("ok")
+        return MockResponse()
+
+    ctrl = mock_workflow(repo, respond)
+    run = create_run(ctrl, mode, "evidence-check", requirement_text="Check orders")
+    final = await ctrl.execute_run(run.run_id)
+    assert final.status == "ESCALATED", final
+    assert ctrl.store.get_step(run.run_id, 1, "S3-AutoTests").status == "FAILED"
+    report = read_run_artifact(ctrl, run.run_id, "verify/test-report.yaml", ReportArtifact)
+    assert report.exit_code == 0
+    acc = read_run_artifact(ctrl, run.run_id, "verify/acceptance-report.yaml", AcceptanceReportArtifact)
+    assert not acc.passed and reason in acc.result_line and "测试已通过" not in acc.result_line
+    assert "S3-Audit" not in steps and not any(s.startswith("S3-Triage") for s in steps)
+    # Reproduce a legacy run that had been marked completed with this evidence.
+    ctrl.store.update_run(run.run_id, status="COMPLETED")
+    snapshot = ctrl.get_status(run.run_id)
+    assert snapshot.report_valid is False and reason in snapshot.report_validity_detail

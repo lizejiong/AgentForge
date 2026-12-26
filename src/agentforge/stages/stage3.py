@@ -26,8 +26,8 @@ from agentforge.contracts.verify import (
     VerificationRulesArtifact,
 )
 from agentforge.kernel.gates import (
+    CONFIG_GUIDANCE_MSG,
     MISSING_TEST_CMD_GUIDANCE,
-    check_report_validity,
     enforce_evidence_sufficiency,
     run_diff_secret_scan,
     run_scope_guard,
@@ -35,6 +35,7 @@ from agentforge.kernel.gates import (
     run_test_scope_guard,
 )
 from agentforge.kernel.store import new_id
+from agentforge.kernel.test_evidence import check_accepted_report, evidence_blockers
 from agentforge.prompts.stage3 import (
     build_audit_prompt,
     build_code_review_prompt,
@@ -550,8 +551,7 @@ async def _run_tests_and_triage_loop(
         ctx.artifacts.write_text("verify", "test-report.md", ctx.artifacts.render_test_report_md(test_report))
 
         await check_external_evidence(ctx, "S3-AutoTests")
-        tests_passed = test_report.exit_code == 0 and test_report.e2e_status != "Failed"
-        if tests_passed:
+        if not evidence_blockers(test_report):
             ctx.upsert_step("S3-AutoTests", "stage3", status="COMPLETED", commit_sha=verified_sha)
             return test_report
 
@@ -564,6 +564,10 @@ async def _run_tests_and_triage_loop(
                 f"Re-verification after manual commit failed tests (exit_code={test_report.exit_code}): {test_report.redacted_excerpt[:500]}",
             )
 
+        # A green exit with missing or contradictory evidence needs an explicit check,
+        # not an AI repair based on a seemingly successful command log.
+        if test_report.exit_code == 0 and test_report.e2e_status != "Failed":
+            return test_report
         if t_round >= max_triage:
             return test_report
 
@@ -718,7 +722,7 @@ def _try_complete_final_approval(ctx: StageContext) -> tuple[AcceptanceReportArt
     if target_report_sha and head_sha != target_report_sha:
         return None, f"集成分支 HEAD 已从 {target_report_sha[:8]} 变更为 {head_sha[:8]}"
 
-    valid, detail = check_report_validity(ctx.git, ctx.integration_dir, ctx.run.run_slug, verified_sha)
+    valid, detail = check_accepted_report(ctx.git, ctx.integration_dir, ctx.run.run_slug, verified_sha, ctx.run.run_id)
     if not valid:
         return None, f"报告有效性复核未通过: {detail}"
 
@@ -787,60 +791,51 @@ async def run_stage3(ctx: StageContext) -> AcceptanceReportArtifact:
     config_guidance: str | None = None
     unverifiable_req_acs: list[str] = []
 
-    if test_report.parse_mode == "not_configured":
-        blocking_reasons.append("未执行自动化测试（未配置 project.test 测试命令）")
-        config_guidance = MISSING_TEST_CMD_GUIDANCE
+    test_blockers = evidence_blockers(test_report)
+    if test_blockers:
+        blocking_reasons.extend(test_blockers)
+        if test_report.parse_mode == "not_configured":
+            config_guidance = MISSING_TEST_CMD_GUIDANCE
+        elif test_report.parse_mode == "raw_output" or not test_report.cases:
+            config_guidance = CONFIG_GUIDANCE_MSG
         if rules.entry_mode != "verify":
-            all_acs = [(ac, True) for ac in rules.required_acs] + [(ac, False) for ac in rules.optional_acs]
-            for ac_id, is_req in all_acs:
-                verdicts.append(
-                    ACVerdict(
-                        ac_id=ac_id,
-                        required=is_req,
-                        status="Unverifiable",
-                        evidence_case_ids=[],
-                        rationale="未配置自动化测试命令，未执行自动化测试，无法核验该验收标准。",
-                        config_guidance=MISSING_TEST_CMD_GUIDANCE,
-                    )
-                )
-                if is_req:
-                    unverifiable_req_acs.append(ac_id)
-    else:
-        if test_report.exit_code != 0:
-            blocking_reasons.append(f"自动化测试未通过（退出码 {test_report.exit_code}）")
-        if test_report.e2e_status == "Failed":
-            blocking_reasons.append("端到端测试未通过")
-
-        if rules.entry_mode != "verify":
-            audit_adapter, resolved_role = ctx.resolve_role("auditor")
-            findings_summary = _format_compact_findings_for_audit(findings_art)
-            test_evidence = _format_compact_test_evidence_for_audit(test_report)
-            audit_draft, _ = await invoke_structured_with_self_heal(
-                ctx=ctx,
-                role="auditor",
-                step_key="S3-Audit",
-                stage="stage3",
-                objective="Audit AC satisfaction against real test evidence",
-                assembled=build_audit_prompt(
-                    required_acs=rules.required_acs,
-                    optional_acs=rules.optional_acs,
-                    spec_summary=spec_summary,
-                    findings_yaml=findings_summary,
-                    test_report_yaml=test_evidence,
-                    role=resolved_role,
-                ),
-                payload_model=AuditDraft,
-                session_id=None,
-                resolved_pair=(audit_adapter, resolved_role),
-            )
-            verdicts, ac_blocking, config_guidance = enforce_evidence_sufficiency(
-                audit_draft=audit_draft,
-                test_report=test_report,
+            for ac, required in [(ac, True) for ac in rules.required_acs] + [(ac, False) for ac in rules.optional_acs]:
+                verdicts.append(ACVerdict(
+                    ac_id=ac, required=required, status="Unverifiable",
+                    rationale="；".join(test_blockers), config_guidance=config_guidance,
+                ))
+                if required:
+                    unverifiable_req_acs.append(ac)
+    elif rules.entry_mode != "verify":
+        audit_adapter, resolved_role = ctx.resolve_role("auditor")
+        findings_summary = _format_compact_findings_for_audit(findings_art)
+        test_evidence = _format_compact_test_evidence_for_audit(test_report)
+        audit_draft, _ = await invoke_structured_with_self_heal(
+            ctx=ctx,
+            role="auditor",
+            step_key="S3-Audit",
+            stage="stage3",
+            objective="Audit AC satisfaction against real test evidence",
+            assembled=build_audit_prompt(
                 required_acs=rules.required_acs,
                 optional_acs=rules.optional_acs,
-            )
-            blocking_reasons.extend(ac_blocking)
-            unverifiable_req_acs = [v.ac_id for v in verdicts if v.required and v.status == "Unverifiable"]
+                spec_summary=spec_summary,
+                findings_yaml=findings_summary,
+                test_report_yaml=test_evidence,
+                role=resolved_role,
+            ),
+            payload_model=AuditDraft,
+            session_id=None,
+            resolved_pair=(audit_adapter, resolved_role),
+        )
+        verdicts, ac_blocking, config_guidance = enforce_evidence_sufficiency(
+            audit_draft=audit_draft,
+            test_report=test_report,
+            required_acs=rules.required_acs,
+            optional_acs=rules.optional_acs,
+        )
+        blocking_reasons.extend(ac_blocking)
+        unverifiable_req_acs = [v.ac_id for v in verdicts if v.required and v.status == "Unverifiable"]
 
     passed = len(blocking_reasons) == 0
     check_line, result_line = ctx.artifacts.build_homepage_lines(

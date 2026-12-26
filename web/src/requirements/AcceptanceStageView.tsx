@@ -154,7 +154,7 @@ function RepoDeliveryCard({
   const [busy, setBusy] = useState<"" | "merge" | "pr">("");
   const [error, setError] = useState("");
 
-  const isDone = repo.status === "COMPLETED" && (managed ? repo.report_valid === true : repo.report_valid !== false);
+  const isDone = repo.status === "COMPLETED" && repo.report_valid === true;
   const githubSupported = !managed || /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)[\w.-]+\/[\w.-]+$/i.test(remote || "");
   const isAttention = ["PAUSED_HITL", "ESCALATED", "FAILED", "STALE", "UNAVAILABLE"].includes(
     repo.status,
@@ -290,6 +290,9 @@ function RepoDeliveryCard({
         </div>
       </div>
 
+      {repo.acceptance_passed === false && repo.result_line && (
+        <p className="notice danger" role="alert">{repo.result_line}</p>
+      )}
       {/* Compact Repo Acceptance Items */}
       {localAcs.length > 0 && (
         <div className="repo-acc-verdict-list">

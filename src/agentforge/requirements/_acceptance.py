@@ -213,6 +213,10 @@ class RequirementAcceptanceMixin:
                 row["result_line"] = acc.result_line
                 row["check_scope_line"] = acc.check_scope_line
                 row["blocking_reasons"] = list(acc.blocking_reasons)
+                if acc.passed and snap.report_valid is not True:
+                    row["acceptance_passed"] = False
+                    row["result_line"] = snap.report_validity_detail or "验收报告无效，请重新验收"
+                    row["blocking_reasons"].append(row["result_line"])
                 row["fix_trail_count"] = len(acc.fix_trail)
                 row["verdicts"] = [v.model_dump(mode="json") for v in acc.verdicts]
                 for v in acc.verdicts:

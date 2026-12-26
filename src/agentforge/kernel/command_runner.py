@@ -129,10 +129,13 @@ def _detect_direct_test_kind(tokens: list[str]) -> str | None:
         return "pytest"
     if first == "go" and len(tokens) >= 2 and tokens[1] == "test":
         return "go_test"
-    if first == "vitest" or (first in ("npx", "pnpm", "yarn") and len(tokens) >= 2 and tokens[1] == "vitest"):
-        return "vitest"
-    if first == "jest" or (first in ("npx", "pnpm", "yarn") and len(tokens) >= 2 and tokens[1] == "jest"):
-        return "jest"
+    if first in ("npx", "pnpm", "yarn"):
+        args = tokens[1:]
+        if (first == "npx" and args[:1] == ["--no-install"]) or (first == "pnpm" and args[:1] == ["exec"]):
+            args = args[1:]
+        first = args[0] if args else ""
+    if first in ("vitest", "jest"):
+        return first
     return None
 
 
@@ -147,13 +150,17 @@ def parse_junit_xml(xml_path: Path) -> list[TestCaseEvidence]:
     cases: list[TestCaseEvidence] = []
 
     def _collect_suite(suite) -> None:
+        # junitparser may recompute *all* counters on access to a missing one.
+        reported_failures = sum(int(suite._elem.get(key, 0)) for key in ("failures", "errors"))
+        start = len(cases)
         for item in suite:
             if hasattr(item, "classname"):
                 cid = f"{item.classname}::{item.name}" if item.classname else str(item.name)
                 status = "passed"
                 assertion_summary = "passed"
                 if item.result:
-                    first = item.result[0] if isinstance(item.result, list) else item.result
+                    results = item.result if isinstance(item.result, list) else [item.result]
+                    first = next((r for r in results if isinstance(r, (Failure, Error))), results[0])
                     if isinstance(first, Failure):
                         status = "failed"
                         assertion_summary = redact_text(str(first.message or first.text or "failed"))[:300]
@@ -177,7 +184,14 @@ def parse_junit_xml(xml_path: Path) -> list[TestCaseEvidence]:
             else:
                 _collect_suite(item)
 
-    _collect_suite(xml)
+        # A failing suite with missing case details must never look like a green subset.
+        if reported_failures and not any(c.status in ("failed", "error") for c in cases[start:]):
+            raise ValueError("Incomplete JUnit failure details")
+
+    try:
+        _collect_suite(xml)
+    except (TypeError, ValueError, OverflowError):
+        return []
     return cases
 
 
@@ -197,6 +211,10 @@ def parse_go_test_json(stdout: str) -> list[TestCaseEvidence]:
         test = ev.get("Test")
         action = ev.get("Action")
         if not test:
+            if action == "fail" and not any(c.file == pkg and c.status == "failed" for c in cases):
+                # Package setup/build failed without an individual test event.
+                cases.append(TestCaseEvidence(id=f"{pkg}::package", name=pkg or "package", status="error",
+                                              file=pkg or None, assertion_summary="Go package failed"))
             continue
         key = (pkg, test)
         if action == "output":
@@ -228,9 +246,16 @@ def parse_jest_json(json_path: Path) -> list[TestCaseEvidence]:
         return []
 
     cases: list[TestCaseEvidence] = []
-    for suite in data.get("testResults", []):
+    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
+        return []
+    for suite in data["testResults"]:
+        if not isinstance(suite, dict) or not isinstance(suite.get("assertionResults"), list):
+            return []
         suite_file = suite.get("name")
+        start = len(cases)
         for assertion in suite.get("assertionResults", []):
+            if not isinstance(assertion, dict):
+                return []
             full_name = assertion.get("fullName") or assertion.get("title") or "unknown"
             raw_status = assertion.get("status", "failed")
             if raw_status == "passed":
@@ -251,6 +276,13 @@ def parse_jest_json(json_path: Path) -> list[TestCaseEvidence]:
                     assertion_summary=summary,
                 )
             )
+        if suite.get("status") == "failed" and not any(c.status == "failed" for c in cases[start:]):
+            cases.append(TestCaseEvidence(id=f"{suite_file}::suite", name=suite_file or "suite", status="error",
+                                          file=suite_file, assertion_summary="Jest suite failed"))
+    if (data.get("success") is False or data.get("numFailedTests") or data.get("numFailedTestSuites")) and not any(
+        c.status in ("failed", "error") for c in cases
+    ):
+        return []
     return cases
 
 

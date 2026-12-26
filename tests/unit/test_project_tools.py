@@ -88,3 +88,29 @@ async def test_fresh_junit_reports_and_workspace_boundary(tmp_path: Path):
 def test_invalid_manual_report_path(path):
     with pytest.raises(ValueError):
         BuildProfile(test=["pytest"], test_report=ReportConfig(format="junit", output_path=path))
+
+
+@pytest.mark.parametrize("launcher", [["npx", "--no-install"], ["pnpm", "exec"], ["yarn"]])
+@pytest.mark.parametrize("runner", ["vitest", "jest"])
+async def test_web_runner_presets_collect_structured_evidence(tmp_path, monkeypatch, launcher, runner):
+    import json
+
+    from agentforge.kernel import command_runner
+
+    async def fake_command(argv, **kwargs):
+        assert argv[:len(launcher)] == launcher
+        if runner == "vitest":
+            assert "--reporter=junit" in argv
+            Path(argv[-1].split("=", 1)[1]).write_text('<testsuite><testcase name="orders"/></testsuite>')
+        else:
+            assert "--json" in argv
+            Path(argv[-1].split("=", 1)[1]).write_text(json.dumps({
+                "testResults": [{"assertionResults": [{"title": "orders", "status": "passed"}]}],
+            }))
+        return command_runner.RawCommandResult(command="test", exit_code=0, duration_ms=10,
+                                                stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(command_runner, "run_command", fake_command)
+    command = [*launcher, runner, "run" if runner == "vitest" else "--ci"]
+    result = await CommandRunner().run_tests_with_evidence("run_tests", "a"*40, command, tmp_path)
+    assert result.summary.passed == 1 and result.parse_mode == f"{runner}_{'junit' if runner == 'vitest' else 'json'}"

@@ -204,7 +204,7 @@ class ArtifactManager:
                 parts: list[str] = []
                 if not_configured:
                     parts.append("未执行自动化测试（请先在 `.agentforge/config.yaml` 配置 `project.test` 测试命令）")
-                elif test_report.exit_code == 0 and unverifiable_required_acs:
+                elif test_report.exit_code == 0 and unverifiable_required_acs and test_report.parse_mode == "raw_output":
                     parts.append(
                         f"测试命令通过；但必选 AC（{', '.join(unverifiable_required_acs)}）缺少可核验证据被判为 Unverifiable，请配置结构化测试报告后重验"
                     )
@@ -226,7 +226,7 @@ class ArtifactManager:
                 parts = []
                 if not_configured:
                     parts.append("未执行自动化测试（请先在 `.agentforge/config.yaml` 配置 `project.test` 测试命令）")
-                elif test_report.exit_code == 0 and unverifiable_required_acs:
+                elif test_report.exit_code == 0 and unverifiable_required_acs and test_report.parse_mode == "raw_output":
                     parts.append(
                         f"测试命令通过；但必选 AC（{', '.join(unverifiable_required_acs)}）缺少可核验证据被判为 Unverifiable，请配置结构化测试报告后重验"
                     )

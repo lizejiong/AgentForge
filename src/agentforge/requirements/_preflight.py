@@ -20,6 +20,10 @@ def delivery_check(remote: str | None) -> str:
 
 
 def check_profile(repo: Repository, profile: BuildProfile) -> dict:
+    test = profile.test or []
+    if (profile.test_report.format == "auto" and test and os.path.basename(test[0]).lower() in {"npm", "pnpm", "yarn"}
+            and (test[1:2] == ["test"] or test[1:3] == ["run", "test"])):
+        raise ValueError("无法自动收集项目 test 脚本的报告。请选择 Vitest、Jest，或填写脚本输出的报告格式和路径。")
     env = os.environ.copy()
     versions = resolve_tools(profile.tools, env=env)
     checks = []
@@ -35,4 +39,6 @@ def check_profile(repo: Repository, profile: BuildProfile) -> dict:
                 checks.append(f"{command[0]} · 当前未找到入口，请核对工具或安装步骤")
     if not profile.test:
         checks.append("未配置测试命令，无法生成自动测试证据")
+    elif profile.test_report.format == "raw_output":
+        checks.append("仅日志模式用于诊断，无法通过自动验收")
     return {"checks": checks, "versions": versions}

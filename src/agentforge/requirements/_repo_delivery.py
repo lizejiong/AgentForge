@@ -53,7 +53,7 @@ class RequirementRepoDeliveryMixin:
         repo = self._frozen_repositories(record)[repo_id]
         ctrl = self._controller(repo)
         snap = ctrl.get_status(record.run_ids[repo_id])
-        if snap.status != "COMPLETED" or snap.report_valid is False:
+        if snap.status != "COMPLETED" or snap.report_valid is not True:
             raise ValueError(f"仓库 {repo_id} 尚未完成有效验收（当前状态：{snap.status}），暂不可交付。")
         source_branch = snap.integration_branch
         if not source_branch:

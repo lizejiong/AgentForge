@@ -6,6 +6,7 @@ import { Drawer } from "./Drawer";
 const toolNames: Record<string,string> = { jdk:"JDK", node:"Node.js（含 npm）", maven:"Maven", gradle:"Gradle", pnpm:"pnpm", yarn:"Yarn" };
 const fields = {build:"构建", lint:"静态检查", self_check:"开发自检", test:"自动测试"};
 const keys = Object.keys(fields) as (keyof typeof fields)[];
+const jsLaunchers: Record<string,string> = {npm:"npx --no-install", pnpm:"pnpm exec", yarn:"yarn"};
 const templates: Record<string,string[]> = {
   "Maven":["","mvn -DskipTests compile","mvn test"],
   "Maven Wrapper":["","./mvnw -DskipTests compile","./mvnw test"],
@@ -40,6 +41,15 @@ export function BuildEnvironment({project,repo,close,refresh}: {
     }).catch(e=>setError(e.message));
     return ()=>{mounted=false;};
   },[project,repo]);
+  const packageManager = /^(npm|pnpm|yarn)\s+(?:run\s+)?test(?:\s|$)/.exec(commands.test?.trim() || "")?.[1];
+  function useRunner(test: string) {
+    if (!packageManager) return;
+    setCommands({...commands, test: `${jsLaunchers[packageManager]} ${test}`});
+    setFormat("auto");
+    setPath("");
+    setResult(undefined);
+    setError("");
+  }
   function profile():BuildProfile {
     const argv=(key:string)=>commands[key]?.trim()?parseCommandArgs(commands[key]):null;
     return {tools, install:commands.install.split("\n").filter(s=>s.trim()).map(parseCommandArgs),
@@ -99,6 +109,15 @@ export function BuildEnvironment({project,repo,close,refresh}: {
       <div className="req-input-grid">{keys.map(k=><label key={k} className="field-label">{fields[k]}
         <CommandInput value={commands[k]} onChange={v=>setCommands({...commands,[k]:v})} placeholder={k==="self_check"?"留空复用测试命令":"留空跳过"}/>
       </label>)}</div>
+      {packageManager && format === "auto" && <div className="notice warning">
+        <strong>请选择测试报告来源</strong>
+        <p>保留项目 test 脚本时，请在下方选择脚本实际生成的报告格式并填写路径。也可直接运行已安装的测试框架，系统会收集临时报告，跳过项目脚本的额外步骤。</p>
+        <div className="inline-actions">
+          <button type="button" className="secondary compact" onClick={()=>useRunner("vitest run")}>直接运行 Vitest</button>
+          <button type="button" className="secondary compact" onClick={()=>useRunner("jest --ci")}>直接运行 Jest</button>
+        </div>
+      </div>}
+      {format === "raw_output" && <span className="notice warning">仅日志可用于诊断，无法通过自动验收。</span>}
       <span className="field-hint">命令按参数数组执行，不展开 Shell 语法。禁止填写凭据。手动配置不自动复制环境文件或链接依赖目录。</span>
       <div className="req-input-grid">
         <label className="field-label">报告格式<select value={format} onChange={e=>{setFormat(e.target.value);setPath("");}}>
@@ -108,7 +127,7 @@ export function BuildEnvironment({project,repo,close,refresh}: {
         </select></label>
         {!["auto","raw_output"].includes(format)&&<label className="field-label">报告相对路径<input value={path} onChange={e=>setPath(e.target.value)} placeholder="target/surefire-reports/TEST-*.xml"/></label>}
       </div>
-      {format==="auto" && /^(npm|pnpm|yarn|mvn|gradle|\.\/mvnw|\.\/gradlew)\s/.test(commands.test || "") &&
+      {format==="auto" && /^(mvn|gradle|\.\/mvnw|\.\/gradlew)\s/.test(commands.test || "") &&
         <span className="field-hint">包装命令需显式配置报告。请让测试脚本生成报告并填写对应的格式和路径。</span>}
       {result&&<section role="status" className="form-stack"><strong>环境检查结果</strong>
         {Object.entries(result.versions).map(([k,v])=><code key={k}>{v.replace(/ sha256:[a-f0-9]+/g,"")}</code>)}

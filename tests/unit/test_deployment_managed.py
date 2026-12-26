@@ -380,11 +380,20 @@ def test_web_build_profile_freezes_fetched_inputs_and_commands(https_remote):
         assert git(fixture.store.get_project("p").repositories[0].path, "rev-parse", "HEAD") == fixture.initial
         spec = RequirementRequest(project_id="p", title="Tests", description="test",
                                   candidates=[CandidateRequest(repo_id="api", role="write")])
+        readonly = spec.model_copy(update={"candidates": [CandidateRequest(repo_id="api", role="reference")]})
+        with pytest.raises(ValueError, match="只读参考仓"):
+            ctrl.create(readonly, [])
         old = ctrl.create(spec, [])
         assert old.builds["api"].project.test == info["profile"]["test"]
         profile = {"test": ["python", "-m", "pytest", "with space"]}
         stale_project = fixture.store.get_project("p")
         change = {"previous": None, "commit": info["commit"], "profile": profile}
+        for manager in ("npm", "pnpm", "yarn"):
+            wrapper = {"test": [manager, "test"]}
+            assert client.post(endpoint, json=wrapper).status_code == 422
+            assert client.put(endpoint, json={**change, "profile": wrapper}).status_code == 422
+            wrapper["test_report"] = {"format": "junit", "output_path": "reports/test.xml"}
+            assert client.post(endpoint, json=wrapper).status_code == 200
         assert client.post(endpoint, json=profile).json()["checks"]
         assert client.put(endpoint, json=change).status_code == 200
         assert client.put(endpoint, json=change).status_code == 409

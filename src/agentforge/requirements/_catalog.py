@@ -169,9 +169,9 @@ class RequirementCatalogMixin:
             AcceptanceItem(
                 id=f"AC-{index}",
                 description=(
-                    f"{repo_id} 仓内审查、测试与验收通过"
+                    f"{repo_id} 需通过仓内代码审查和自动化测试"
                     if request.entry_mode == "verify"
-                    else f"{repo_id} 完成实现并通过仓内审查与测试验收"
+                    else f"{repo_id} 需完成实现并通过仓内审查和自动化测试"
                 ),
                 req_ids=["REQ-1"],
                 repo_ids=[repo_id],
@@ -229,6 +229,8 @@ class RequirementCatalogMixin:
             raise ValueError(
                 "Select at least one repository. Each repository may be selected once."
             )
+        if request.entry_mode == "standard" and all(item.role == "reference" for item in selected):
+            raise ValueError("请至少选择一个改动仓库或由分析建议的仓库，不能仅选择只读参考仓。")
         candidates: list[Candidate] = []
         for selection in sorted(selected, key=lambda item: (repositories[item.repo_id].managed_repo_id or item.repo_id)):
             repo = repositories[selection.repo_id]

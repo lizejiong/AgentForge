@@ -300,3 +300,16 @@ def test_diff_prompt_truncation_notice_and_compact_audit_evidence() -> None:
     assert normalized[0].fixed_in_commit is None
     assert normalized[0].verified_in_round is None
 
+
+
+def test_suite_failures_are_not_lost_when_individual_cases_pass(tmp_path):
+    report = tmp_path / "result.xml"
+    report.write_text('<testsuite errors="1"><testcase name="ok"/></testsuite>')
+    assert not parse_junit_xml(report)
+    report.write_text(json.dumps({"success": False, "testResults": [
+        {"assertionResults": [{"status": "passed", "title": "ok"}]},
+        {"status": "failed", "name": "orders", "assertionResults": []},
+    ]}))
+    assert [case.status for case in parse_jest_json(report)] == ["passed", "error"]
+    stream = '{"Package":"a","Test":"ok","Action":"pass"}\n{"Package":"b","Action":"fail"}'
+    assert [case.status for case in parse_go_test_json(stream)] == ["passed", "error"]

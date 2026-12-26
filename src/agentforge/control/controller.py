@@ -47,7 +47,6 @@ from agentforge.control.models import (
 from agentforge.control.resolver import WorkspaceResolver
 from agentforge.engine.workflow import WorkflowEngine, planned_stages
 from agentforge.kernel.artifacts import ArtifactManager
-from agentforge.kernel.gates import check_report_validity
 from agentforge.kernel.git_manager import GitError, GitManager, make_run_slug
 from agentforge.kernel.lock import RunLock, RunLockBusyError, inspect_run_lock
 from agentforge.kernel.redactor import redact_text
@@ -59,6 +58,7 @@ from agentforge.kernel.store import (
     new_id,
     utc_now_iso,
 )
+from agentforge.kernel.test_evidence import check_accepted_report
 from agentforge.reviews.versions import ConfigurationSnapshot
 
 
@@ -477,8 +477,8 @@ class WorkflowController(ExternalRunActionsMixin):
         report_detail: str | None = None
         integ_dir = engine.git.integration_dir(run.run_slug)
         if run.verified_commit_sha and integ_dir.exists():
-            report_valid, report_detail = check_report_validity(
-                engine.git, integ_dir, run.run_slug, run.verified_commit_sha
+            report_valid, report_detail = check_accepted_report(
+                engine.git, integ_dir, run.run_slug, run.verified_commit_sha, run.run_id
             )
 
         # List existing artifact relative paths (inside .agentforge/runs/<run-slug>/)
