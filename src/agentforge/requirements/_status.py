@@ -411,6 +411,7 @@ class RequirementStatusMixin:
                 next_action = "已完成验收"
 
         return RequirementSummary(
+            tasks=writable,
             requirement_id=record.requirement_id,
             title=record.title,
             project_id=record.project_id,

@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from agentforge.adapters.base import CapabilityMatrix
+from agentforge.config.build_profile import FrozenBuild
 from agentforge.config.external import ProjectExternalGovernanceConfig
 from agentforge.kernel.store import StepStateRecord
 
@@ -33,6 +34,7 @@ class FrozenRunSpec:
     base_ref: str
     base_commit_sha: str
     entry_mode: Literal["requirement", "lite", "manual", "verify"] = "requirement"
+    build: FrozenBuild | None = None
     branch_start_sha: str | None = None
     submitted_commit_sha: str | None = None
     prd: str = ""

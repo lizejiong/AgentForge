@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -17,6 +16,7 @@ from junitparser import Error, Failure, JUnitXml, Skipped
 
 from agentforge.config.loader import without_provider_credentials
 from agentforge.config.schema import TestReportConfig
+from agentforge.config.toolchains import apply_tools
 from agentforge.contracts.base import ArtifactHeader, sha256_file
 from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
@@ -56,6 +56,7 @@ async def run_command(
     """Execute a command in its own process group with optional sandbox and env whitelist."""
     if sanitize_env:
         env = build_sanitized_command_env(os.environ, env_extra)
+        apply_tools(env)
     else:
         env = os.environ.copy()
         if env_extra:
@@ -268,60 +269,25 @@ def summarize_cases(cases: list[TestCaseEvidence]) -> TestSummary:
     )
 
 
-def _is_git_tracked(file_path: Path, cwd: Path) -> bool:
-    try:
-        rel = file_path.resolve().relative_to(cwd.resolve())
-    except ValueError:
-        return False
-    res = subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", rel.as_posix()],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return res.returncode == 0
-
-
-def _prepare_explicit_report(
-    out_file: Path,
-    cwd: Path,
-) -> tuple[bool, tuple[int, int, int, int, str] | None]:
-    """Ensure stale report files at explicit output_path cannot be mistaken for current-run output.
-
-    Returns `(removed_or_absent, prior_snapshot)`:
-    - If `out_file` does not exist or is successfully removed (when untracked), returns `(True, None)`.
-    - If `out_file` is git-tracked or cannot be unlinked, preserves it and records its pre-run stat+sha256 snapshot.
-    """
-    if not out_file.is_file():
-        return True, None
-
-    if not _is_git_tracked(out_file, cwd):
-        try:
-            out_file.unlink()
-            return True, None
-        except OSError:
-            pass
-
-    st = out_file.stat()
-    return False, (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(out_file))
-
-
-def _is_fresh_explicit_report(
-    out_file: Path,
-    removed_before: bool,
-    prior_snapshot: tuple[int, int, int, int, str] | None,
-) -> bool:
-    """Return True ONLY when `out_file` is confirmed to have been written during the current test execution."""
-    if not out_file.is_file():
-        return False
-    if removed_before:
-        return True
-    if prior_snapshot is None:
-        return True
-    st = out_file.stat()
-    cur = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(out_file))
-    return cur != prior_snapshot
+def _report_files(root: Path, path: Path, fmt: str) -> dict[Path, tuple]:
+    """Reject escapes before granting sandbox access and again after the command."""
+    if not path.is_relative_to(root) or ".." in path.parts or path == root:
+        raise ValueError("测试报告须位于工作区内")
+    relative = path.relative_to(root)
+    if (any(c in str(relative) for c in "?[]") or "*" in str(relative.parent)
+            or "**" in path.name or ("*" in path.name and (fmt != "junit" or path.suffix != ".xml"))):
+        raise ValueError("仅 JUnit XML 文件名支持 *")
+    if path.parent.resolve() != path.parent:
+        raise ValueError("测试报告目录不能经过符号链接")
+    paths = sorted(path.parent.glob(path.name)) if "*" in path.name else [path]
+    stamps = {}
+    for file in paths:
+        if file.is_symlink() or file.resolve() != file:
+            raise ValueError("测试报告不能是符号链接")
+        if file.is_file():
+            st = file.stat()
+            stamps[file] = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(file))
+    return stamps
 
 
 class CommandRunner:
@@ -366,40 +332,35 @@ class CommandRunner:
             tmp_path = Path(tmpdir)
 
             # Tier 1: Explicit config (must verify report file is freshly generated in THIS run)
-            if cfg.format != "auto" and cfg.output_path:
-                out_file = (cwd / cfg.output_path) if not Path(cfg.output_path).is_absolute() else Path(cfg.output_path)
+            if cfg.format not in {"auto", "raw_output"} and cfg.output_path:
+                root = cwd.resolve()
+                out_file = root / cfg.output_path
+                before = _report_files(root, out_file, cfg.format)
                 out_file.parent.mkdir(parents=True, exist_ok=True)
-                removed_before, prior_snapshot = _prepare_explicit_report(out_file, cwd)
-                raw_res = await run_command(
-                    test_cmd,
-                    cwd=cwd,
-                    timeout_sec=self.timeout_sec,
-                    sandbox_writable_paths=(out_file.parent,),
-                )
-
-                if _is_fresh_explicit_report(out_file, removed_before, prior_snapshot):
-                    if cfg.format == "junit":
-                        cases = parse_junit_xml(out_file)
-                        parse_mode = "explicit_junit" if cases else "raw_output"
-                    elif cfg.format == "jest_json":
-                        cases = parse_jest_json(out_file)
-                        parse_mode = "explicit_jest_json" if cases else "raw_output"
-                    elif cfg.format == "go_json":
-                        text = out_file.read_text(encoding="utf-8", errors="ignore")
-                        cases = parse_go_test_json(text)
-                        parse_mode = "explicit_go_json" if cases else "raw_output"
-                    else:
-                        parse_mode = "raw_output"
-                else:
-                    cases = []
-                    parse_mode = "raw_output"
+                raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec,
+                                            sandbox_writable_paths=(out_file.parent,))
+                after = _report_files(root, out_file, cfg.format)
+                fresh = [file for file, stamp in after.items() if before.get(file) != stamp]
+                if not fresh:
                     report_notice = (
                         f"[AgentForge] 未检测到本轮新生成的测试报告文件（{cfg.output_path}），"
                         "已忽略旧报告并按缺少本轮用例证据处理。"
                     )
+                elif cfg.format == "junit":
+                    reports = [parse_junit_xml(file) for file in fresh]
+                    if all(reports):
+                        cases = [case for report in reports for case in report]
+                    else:
+                        report_notice = "[AgentForge] 本轮有 JUnit 报告为空或无法解析，无法确认完整证据。"
+                elif cfg.format == "jest_json":
+                    cases = parse_jest_json(fresh[0])
+                elif cfg.format == "go_json":
+                    cases = parse_go_test_json(fresh[0].read_text(encoding="utf-8", errors="ignore"))
+                if cases:
+                    parse_mode = f"explicit_{cfg.format}"
             else:
                 # Tier 2: Whitelisted direct command
-                direct_kind = _detect_direct_test_kind(test_cmd)
+                direct_kind = _detect_direct_test_kind(test_cmd) if cfg.format == "auto" else None
                 if direct_kind == "pytest" and not any(arg.startswith("--junitxml") for arg in test_cmd):
                     xml_out = tmp_path / "junit.xml"
                     aug_cmd = [*test_cmd, f"--junitxml={xml_out}"]

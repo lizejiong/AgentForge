@@ -314,6 +314,7 @@ export function CrossRepoIntegrationPanel({
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [description, setDescription] = useState("");
   const [logs, setLogs] = useState("");
+  const [manual, setManual] = useState(true);
   const [images, setImages] = useState<File[]>([]);
   const [busy, setBusy] = useState<"" | "approve" | "feedback">("");
   const [error, setError] = useState("");
@@ -358,6 +359,7 @@ export function CrossRepoIntegrationPanel({
         description.trim(),
         logs.trim(),
         images,
+        manual,
       );
       onUpdate(next);
       setFeedbackOpen(false);
@@ -419,13 +421,13 @@ export function CrossRepoIntegrationPanel({
         {cross.status === "passed" && cross.approval
           ? `已于 ${formatDateTime(cross.approval.approved_at)} 确认当前版本组合联调通过，可直接合入交付。`
           : cross.status === "stale"
-            ? "相关仓库已产出新受验版本，请在本地或 E2E 环境复测以下分支/提交，确认无误后点击「联调通过」，发现问题可直接反馈给 AI 分诊修复。"
+            ? "相关仓库已产出新受验版本，请在本地或 E2E 环境复测以下分支/提交，确认无误后点击「联调通过」，发现问题可提交反馈并选择修复仓库。"
             : cross.status === "fixing"
               ? "已按联调反馈向相关仓库派发增量修复，等待对应仓库完成修复与仓内重验后再次联调。"
               : cross.status === "issue_open"
-                ? "AI 已完成跨仓根因分诊，请确认下方修复方案并派发，或忽略后直接通过。"
+                ? "请选择修复仓库并确认派发，或忽略该反馈。"
                 : cross.ready
-                  ? "各仓库仓内验收已全部通过。请在本地或集成/E2E 环境拉取以下分支联调：没问题直接点「联调通过」；有问题点「反馈联调问题」附报错与截图，由 AgentForge 跨仓定位并自动修复。"
+                  ? "各仓库仓内验收已全部通过。请在本地或集成/E2E 环境拉取以下分支联调：没问题直接点「联调通过」；有问题点「反馈联调问题」附报错与截图，选择修复仓库或使用 AI 辅助定位。"
                   : "等待所有相关仓库完成仓内验收后解锁跨仓联调。"}
       </p>
 
@@ -476,7 +478,7 @@ export function CrossRepoIntegrationPanel({
         open={feedbackOpen}
         size="md"
         title="反馈跨仓联调问题"
-        subtitle="贴入报错现象、日志或截图，AgentForge 将只读分析所有相关仓库的源码与改动 Diff，自动判断根因并生成定向修复方案。"
+        subtitle="贴入报错现象、日志或截图，提交后勾选要修复的仓库。归属不明确时可启用 AI 分诊。"
         footer={
           <div className="inline-actions">
             <button
@@ -493,7 +495,7 @@ export function CrossRepoIntegrationPanel({
               className="primary"
               disabled={busy !== "" || !description.trim()}
             >
-              {busy === "feedback" ? "AI 正在跨仓诊断…" : "提交并 AI 诊断"}
+              {busy === "feedback" ? "处理中…" : manual ? "提交并选择仓库" : "提交并 AI 诊断"}
             </button>
           </div>
         }
@@ -512,6 +514,7 @@ export function CrossRepoIntegrationPanel({
           onPaste={handleFeedbackPaste}
           onSubmit={handleSubmitFeedback}
         >
+          <label><input type="checkbox" checked={!manual} onChange={e => setManual(!e.target.checked)} /> 使用 AI 辅助定位</label>
           <label className="field-label">
             <span>问题现象描述（必填）</span>
             <textarea

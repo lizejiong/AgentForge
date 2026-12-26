@@ -187,8 +187,13 @@ class ManagedRepositoryMixin:
 
     def clone_managed(self, project_id: str, request: ManagedRepoRequest, actor: str = "local") -> ManagedRepo:
         reserved = self.reserve_managed(project_id, request, actor)
+        return self.clone_reserved(reserved, actor)
+
+    def clone_reserved(self, reserved: ManagedRepo, actor: str) -> ManagedRepo:
         with self._repo_lock(reserved):
-            item = self._managed(project_id, request.repo_id)
+            item = self._managed(reserved.project_id, reserved.repo_id)
+            if item.managed_repo_id != reserved.managed_repo_id:
+                raise RepositoryConflict("登记已变化，请刷新仓库列表。")
             target = self._managed_path(item)
             temporary = target.with_name(target.name + ".clone")
             _check_directory_chain(self._managed_root(), temporary)
@@ -392,6 +397,32 @@ class ManagedRepositoryMixin:
                 self._managed_event(item, "cleanup_failed", actor, error=item.error)
                 raise
             return item
+
+    def withdraw_failed_clone(self, project_id: str, repo_id: str, expected_id: str, actor: str) -> None:
+        """Retire only a failed registration. Never delete or repoint any files here."""
+        item = self._managed(project_id, repo_id)
+        with self._repo_lock(item), self._project_lock(project_id):
+            current = self._managed(project_id, repo_id)
+            if (current.managed_repo_id != item.managed_repo_id or expected_id != current.managed_repo_id
+                    or current.status != "error" or current.checkout_identity
+                    or current.cleanup_identity or current.temporary_identity):
+                raise RepositoryConflict("仅允许撤销已清理、未绑定的失败登记，请刷新后检查。")
+            target = self._managed_path(current)
+            for suffix in ("", ".clone", ".clone.cleanup"):
+                path = target.with_name(target.name + suffix)
+                _check_directory_chain(self._managed_root(), path)
+                if path.exists() or find_processes_using_dir(path):
+                    raise RepositoryConflict("仓库目录仍存在或正被占用，不能撤销。")
+            with self.store.connect(write=True) as conn:
+                for table, field in (("business_projects", "repositories"), ("requirements", "candidates")):
+                    if conn.execute(
+                        f"SELECT 1 FROM {table}, json_each(payload,'$.{field}') AS r "
+                        "WHERE json_extract(r.value,'$.managed_repo_id')=? LIMIT 1", (expected_id,),
+                    ).fetchone():
+                        raise RepositoryConflict("该登记已被项目或历史需求引用。")
+                conn.execute("DELETE FROM managed_repositories WHERE id=? AND project_id=? AND repo_id=?",
+                             (expected_id, project_id, repo_id))
+            self._managed_event(current, "withdrawn", actor)
 
     def validate_managed_binding(self, project_id: str, repo: Repository) -> Repository:
         if repo.source_mode == "managed":

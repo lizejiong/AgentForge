@@ -104,6 +104,7 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
         logs: str = "",
         images: Sequence[tuple[str, bytes]] = (),
         *,
+        manual: bool = False,
         allow_single_repo: bool = False,
         feedback_id: str | None = None,
         source: Literal["manual", "integration", "e2e"] = "integration",
@@ -121,38 +122,42 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
         plan = record.plan
         assert plan is not None
 
+        if manual and await self._observe_external_test(record, "R-IntegrationTriage", require_lease=False):
+            raise ValueError("外部环境已变化，请先恢复环境并重新验证。")
+
         attachments = [
             EvidenceAttachment.model_validate(item)
             for item in store_feedback_attachments(self.store.root, list(images))
         ]
         feedback_id = (feedback_id or "").strip() or new_id("ifb")
         event_log = self._event_log(requirement_id)
-        event_log.append(
-            "requirement.integration_triage_started",
-            step_key=f"R-IntegrationTriage:{feedback_id}",
-            payload={
-                "stage": "stage3",
-                "feedback_id": feedback_id,
-                "message": "收到跨仓联调问题反馈，正在执行只读跨仓根因分诊…",
-            },
-        )
-
         triage: IntegrationTriagePayload | None = None
         triage_error: str | None = None
-        try:
-            triage = await self._run_integration_triage(
-                record=record,
-                versions=versions,
-                writable=writable,
-                references=references,
-                description=clean_desc,
-                logs=logs.strip(),
-                attachments=attachments,
-                feedback_id=feedback_id,
-                event_log=event_log,
+        if not manual:
+            event_log.append(
+                "requirement.integration_triage_started",
+                step_key=f"R-IntegrationTriage:{feedback_id}",
+                payload={
+                    "stage": "stage3",
+                    "feedback_id": feedback_id,
+                    "message": "收到跨仓联调问题反馈，正在执行只读跨仓根因分诊…",
+                },
             )
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
-            triage_error = str(exc)
+
+            try:
+                triage = await self._run_integration_triage(
+                    record=record,
+                    versions=versions,
+                    writable=writable,
+                    references=references,
+                    description=clean_desc,
+                    logs=logs.strip(),
+                    attachments=attachments,
+                    feedback_id=feedback_id,
+                    event_log=event_log,
+                )
+            except (ValueError, KeyError, OSError, RuntimeError) as exc:
+                triage_error = str(exc)
 
         fb_record = IntegrationFeedbackRecord(
             feedback_id=feedback_id,
@@ -177,7 +182,7 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
 
         self.store.update(requirement_id, _save)
         event_log.append(
-            "requirement.integration_triage_completed",
+            "requirement.integration_feedback_received" if manual else "requirement.integration_triage_completed",
             step_key=f"R-IntegrationTriage:{feedback_id}",
             payload={
                 "stage": "stage3",
@@ -188,7 +193,7 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
                 "message": (
                     f"跨仓根因分诊完成：{triage.root_cause_summary[:120]}"
                     if triage
-                    else f"跨仓根因分诊失败：{triage_error}"
+                    else f"跨仓根因分诊失败：{triage_error}" if triage_error else "已登记联调反馈，请选择修复仓库。"
                 ),
             },
         )
@@ -221,6 +226,14 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
             and any(item.observation_status == "confirmed_drift" for item in feedback.triage.external_drift)
         ):
             raise ValueError("检测到受管外部环境漂移证据，禁止误派代码修复；请先恢复环境并重新验证。")
+        if feedback.status != "triaged":
+            raise ValueError("该反馈已处理，请刷新后重试。")
+        if feedback.triage is None and feedback.source != "e2e":
+            current, _, _ = self._require_multi_repo_ready(self.status(requirement_id))
+            if feedback.versions != current:
+                raise ValueError("反馈对应的受验版本已变化，请重新验证。")
+            if await self._observe_external_test(record, "R-IntegrationFix", require_lease=False):
+                raise ValueError("外部环境已变化，请先恢复环境并重新验证。")
         if feedback.source == "e2e":
             status_snap = self.status(requirement_id)
             fb_snap = feedback.e2e_snapshot
@@ -250,7 +263,7 @@ class RequirementIntegrationMixin(RequirementIntegrationTriageMixin):
             fp.repo_id: fp for fp in (feedback.triage.fix_plans if feedback.triage else [])
         }
         if repo_ids is not None:
-            targets = [r for r in repo_ids if r in writable_set]
+            targets = list(dict.fromkeys(r for r in repo_ids if r in writable_set))
         else:
             targets = [
                 fp.repo_id

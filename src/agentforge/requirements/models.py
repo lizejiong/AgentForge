@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
 
 from agentforge.config.argv import Argv
+from agentforge.config.build_profile import BuildProfile, FrozenBuild
 from agentforge.config.external import DataClassification, ProjectExternalGovernanceConfig
 from agentforge.config.schema import AgentOverrideConfig
 from agentforge.contracts.external import (
@@ -25,6 +26,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class Repository(BaseModel):
+    build_profile: BuildProfile | None = None
     repo_id: Identifier
     path: Path
     base_ref: Text = "HEAD"
@@ -270,6 +272,7 @@ class RepositoryDelivery(BaseModel):
 
 
 class RequirementRecord(RequirementRequest):
+    builds: dict[str, FrozenBuild] = Field(default_factory=dict)
     lineage_id: str = ""
     requirement_id: str
     request_digest: str | None = None
@@ -333,6 +336,7 @@ class RequirementStatus(BaseModel):
 
 
 class RequirementSummary(BaseModel):
+    tasks: list[RepositoryProgress] = Field(default_factory=list)
     requirement_id: str
     title: str
     project_id: str

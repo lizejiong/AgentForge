@@ -141,7 +141,7 @@ class RequirementDispatchMixin:
                         requirement_text=req_text,
                         hitl_mode=record.hitl_mode,
                     )
-                run = ctrl.create_run(run_req, frozen=spec)
+                run = await asyncio.to_thread(ctrl.create_run, run_req, frozen=spec)
                 self._event_log(record.requirement_id).append(
                     "requirement.repo_dispatched",
                     step_key=f"R-Dispatch:{scope.repo_id}",
@@ -238,6 +238,7 @@ class RequirementDispatchMixin:
             run_id=record.run_ids[repo_id],
             base_ref=approved_repo.base_ref,
             base_commit_sha=approved_repo.base_commit_sha,
+            build=record.builds.get(repo_id),
             entry_mode=record.entry_mode,  # type: ignore[arg-type]
             branch_start_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
             submitted_commit_sha=approved_repo.target_commit_sha if record.entry_mode == "verify" else None,
@@ -288,6 +289,7 @@ class RequirementDispatchMixin:
             run_id=record.run_ids[repo_id],
             base_ref=approved_repo.base_ref,
             base_commit_sha=approved_repo.base_commit_sha,
+            build=record.builds.get(repo_id),
             prd=prd,
             td=record.td_markdown,
             context=context,

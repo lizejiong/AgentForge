@@ -17,7 +17,9 @@ from agentforge.config.secrets import reject_secret_literal
 from agentforge.kernel import remote_git
 from agentforge.kernel.git_manager import GitError, GitManager
 from agentforge.kernel.store import new_id, utc_now_iso
+from agentforge.requirements._builds import freeze_builds, repo_readiness
 from agentforge.requirements._managed_repos import ManagedRepo, RepositoryConflict
+from agentforge.requirements._verify_range import validate_range
 from agentforge.requirements.models import (
     AcceptanceItem,
     BusinessProject,
@@ -73,6 +75,15 @@ class RequirementCatalogMixin:
 
     def save_project(self, project: BusinessProject) -> BusinessProject:
         with self._project_lock(project.project_id):
+            # A stale project form must not overwrite settings saved in the build drawer.
+            try:
+                current = self._repositories(project.project_id)
+            except KeyError:
+                current = {}
+            for repo in project.repositories:
+                saved = current.get(repo.repo_id)
+                if saved and saved.build_profile != repo.build_profile:
+                    raise RepositoryConflict("构建环境已变更，请刷新项目后重试。")
             return self._save_project_locked(project)
 
     def _save_project_locked(self, project: BusinessProject) -> BusinessProject:
@@ -108,7 +119,7 @@ class RequirementCatalogMixin:
         readiness: dict[str, dict[str, object]] = {}
         for proj in projects:
             for repo in proj.repositories:
-                readiness[f"{proj.project_id}:{repo.repo_id}"] = inspect_repo_commands(repo.path)
+                readiness[f"{proj.project_id}:{repo.repo_id}"] = repo_readiness(repo)
         org_path = resolve_org_config_path()
         return {
             "projects": projects,
@@ -257,6 +268,11 @@ class RequirementCatalogMixin:
                 )
             )
 
+        if request.entry_mode == "verify":
+            selections = {item.repo_id: item for item in selected}
+            for candidate in candidates:
+                if candidate.role == "write":
+                    validate_range(candidate, selections[candidate.repo_id])
         order = {item.repo_id: index for index, item in enumerate(selected)}
         candidates.sort(key=lambda item: order[item.repo_id])
         if request.entry_mode != "standard" and not any(c.role == "write" for c in candidates):
@@ -307,6 +323,7 @@ class RequirementCatalogMixin:
                 lineage_id=req_id,
                 created_at=utc_now_iso(),
                 candidates=candidates,
+                builds=freeze_builds(repositories, candidates),
                 sources=sources,
                 plan=plan,
                 approved_at=approved_at,

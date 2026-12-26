@@ -393,7 +393,7 @@ def build_requirement_router(
 
     @router.post("/requirements/{requirement_id}/integration/feedback")
     async def integration_feedback(
-        requirement_id: str, request: Request, background: bool = False
+        requirement_id: str, request: Request, background: bool = False, manual: bool = False
     ):
         with _errors():
             description = ""
@@ -429,7 +429,7 @@ def build_requirement_router(
                     requirement_id,
                     "integration_feedback",
                     lambda: controller.submit_integration_feedback(
-                        requirement_id, description=description, logs=logs, images=images
+                        requirement_id, description=description, logs=logs, images=images, manual=manual
                     ),
                     event_log=controller._event_log(requirement_id),
                 )
@@ -441,7 +441,7 @@ def build_requirement_router(
                     },
                 )
             return await controller.submit_integration_feedback(
-                requirement_id, description=description, logs=logs, images=images
+                requirement_id, description=description, logs=logs, images=images, manual=manual
             )
 
     @router.post("/requirements/{requirement_id}/integration/feedback/{feedback_id}/fix")

@@ -29,7 +29,7 @@ from agentforge.e2e._runner_helpers import (
     cleanup_e2e_artifacts,
     recover_stale_e2e_runs,
 )
-from agentforge.e2e.installation import resolve_runner
+from agentforge.e2e.installation import install_project_dependencies, resolve_runner
 from agentforge.e2e.models import (
     E2eAcceptanceManifestV1,
     E2eCounts,
@@ -37,7 +37,6 @@ from agentforge.e2e.models import (
     E2eRunSummary,
 )
 from agentforge.kernel import process
-from agentforge.kernel.command_runner import run_command
 from agentforge.kernel.filesystem import atomic_text
 from agentforge.kernel.lock import (
     TerminationResult,
@@ -236,14 +235,7 @@ class E2eRunner:
 
             require_storage(config.output_dir)
             require_storage(config.worktree_path)
-            if (config.worktree_path / "package-lock.json").is_file():
-                install = await run_command(
-                    ["npm", "ci", "--no-audit", "--no-fund"], cwd=config.worktree_path,
-                    timeout_sec=int(config.timeout_sec), sandbox_network="host",
-                )
-                atomic_text(config.output_dir / "npm-install.log", install.stdout + "\n" + install.stderr)
-                if install.exit_code:
-                    raise RuntimeError("npm ci failed in the accepted worktree. See npm-install.log.")
+            await install_project_dependencies(config)
             if port_lease:
                 pid_payload["dev_spawn_pending"] = True
                 _write_pid_file(config.output_dir, pid_payload)

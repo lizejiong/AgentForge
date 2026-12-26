@@ -527,6 +527,8 @@ async def test_e2e_drift_triage_block_and_requirement_review_evidence(
     with store.connect(write=True) as conn:
         enqueue_publications(conn, rec, project, "on_spec_frozen")
 
+    with pytest.raises(ValueError, match="外部环境"):
+        await req_ctrl.submit_integration_feedback("req_1", "Refund failed", manual=True, allow_single_repo=True)
     triaged = await req_ctrl.submit_integration_feedback(
         "req_1", "Refund timeout mismatch in test env", allow_single_repo=True,
     )

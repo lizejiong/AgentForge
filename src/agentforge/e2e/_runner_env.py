@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from agentforge.config.argv import Argv
 from agentforge.config.loader import without_provider_credentials
+from agentforge.config.toolchains import apply_tools
 from agentforge.e2e._dynamic_port import listener_identity, managed_url
 from agentforge.e2e.models import (
     E2eAcceptanceSnapshot,
@@ -109,6 +110,7 @@ class E2eRunConfig(BaseModel):
     output_dir: Path
     cache_dir: Path | None = None
     nodes_module: str | None = None
+    install_commands: list[Argv] | None = None
     purpose: Literal["acceptance", "diagnostic"] = "acceptance"
     scope: Literal["req", "p0", "all"] = "req"
     base_url: str = Field(min_length=1)
@@ -222,6 +224,7 @@ def _build_dev_server_env(config: E2eRunConfig) -> dict[str, str]:
         if key in os.environ:
             env[key] = os.environ[key]
     env.update(config.dev_server_env)
+    apply_tools(env)
     return without_provider_credentials(env)
 
 

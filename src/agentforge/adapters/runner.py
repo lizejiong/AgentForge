@@ -26,6 +26,7 @@ from agentforge.adapters.claude_code import ClaudeCodeAdapter
 from agentforge.adapters.codex import CodexAdapter
 from agentforge.adapters.mcp_policy import claude_registry_event, verify_cli_registry
 from agentforge.config.loader import load_global_agent_config, resolve_org_config_path
+from agentforge.config.toolchains import active_versions, apply_tools
 from agentforge.kernel import process
 from agentforge.kernel.lock import (
     RunLock,
@@ -36,6 +37,18 @@ from agentforge.kernel.redactor import redact_text
 from agentforge.kernel.store import ActivePgidEntry, EventLog, StateStore, new_id, utc_now_iso
 from agentforge.mcp_runtime.bridge import AgentToolScope, open_bridge
 from agentforge.mcp_runtime.secrets import SecretBroker
+
+
+def _agent_command(argv: list[str], env: dict[str, str], cwd: Path) -> list[str]:
+    """Pin the CLI executable and its Node interpreter before selecting project tools."""
+    command = process.resolve_argv(argv, env=env, cwd=cwd)
+    if "node" in active_versions():
+        with Path(command[0]).open("rb") as handle:
+            shebang = handle.readline(256).strip()
+        if shebang in {b"#!/usr/bin/env node", b"#!/usr/bin/env -S node"}:
+            command = process.resolve_argv(["node", *command], env=env, cwd=cwd)
+    apply_tools(env)
+    return command
 
 
 def get_adapter(name: str) -> AgentAdapter:
@@ -214,7 +227,7 @@ class InvocationRunner:
                     adapter.cli_name, plan, endpoints, env, tmp_dir / "cli-home", delegation.workspace_path,
                 )
 
-            launch_argv = process.resolve_argv(
+            launch_argv = _agent_command(
                 [plan.program, *plan.args], env=env, cwd=delegation.workspace_path
             )
             if adapter.cli_name in {"claude-code", "agy"}:

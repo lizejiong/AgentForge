@@ -5,6 +5,7 @@ import {
   type BusinessProject,
   type CandidateRequest,
   type CandidateRole,
+  type VerifyPreview,
   type RepoCommandReadiness,
   type Repository,
   type RequirementEntryMode,
@@ -12,6 +13,8 @@ import {
   type RequirementLifecycleStatus,
   type RequirementRequest,
 } from "../api/requirements";
+import { formatCommandArgs } from "../components/CommandInput";
+import { BuildEnvironment } from "../components/BuildEnvironment";
 import { ManagedRepositories } from "../components/ManagedRepositories";
 import { Drawer } from "../components/Drawer";
 import { RolesConfigDrawer } from "../components/RolesConfigDrawer";
@@ -35,7 +38,7 @@ import {
   type Tone,
 } from "../run/model";
 
-type PanelMode = "list" | "new" | "projects" | "roles";
+type PanelMode = "list" | "new" | "projects" | "roles" | "tasks";
 type FilterKey = "all" | "active" | "waiting" | "completed";
 
 const shortStageLabel = {
@@ -201,6 +204,9 @@ function ProjectManager({
     }
   }
 
+  const [build, setBuild] = useState<{project: BusinessProject; repo: string} | null>(null);
+  if (build) return <BuildEnvironment project={build.project.project_id} repo={build.repo}
+    refresh={async () => { await onSaved(build.project); }} close={() => setBuild(null)} />;
   if (externalProject) return <ExternalResourcesDrawer project={externalProject} close={() => setExternalProject(null)} onSaved={onSaved} />;
   if (!editing) {
     return (
@@ -298,10 +304,12 @@ function ProjectManager({
                             </code>
                           </div>
                           <div className="project-repo-status">
+                            <button className="secondary compact" type="button"
+                              onClick={() => setBuild({project, repo: repo.repo_id})}>构建环境</button>
                             {readiness ? (
                               readiness.ready ? (
-                                <span className="repo-cmd-hint mono" title={readiness.test ?? undefined}>
-                                  测试：{readiness.test}
+                                <span className="repo-cmd-hint mono" title={formatCommandArgs(readiness.test ?? [])}>
+                                  测试：{formatCommandArgs(readiness.test ?? [])}
                                 </span>
                               ) : (
                                 <span className="repo-cmd-warn">{readiness.warning}</span>
@@ -480,7 +488,7 @@ function NewRequirementDrawer({
   initialProjectId,
   onCreatedRequirement,
   onRefreshProjects,
-  onManageProjects,
+  canImportWorkspace,
   onCancel,
 }: {
   projects: BusinessProject[];
@@ -488,7 +496,7 @@ function NewRequirementDrawer({
   initialProjectId: string;
   onCreatedRequirement: (id: string) => void;
   onRefreshProjects: () => Promise<void>;
-  onManageProjects: () => void;
+  canImportWorkspace: boolean;
   onCancel: () => void;
 }) {
   const [entryMode, setEntryMode] = useState<RequirementEntryMode>("standard");
@@ -566,15 +574,33 @@ function NewRequirementDrawer({
   const project = projects.find((item) => item.project_id === projectId) ?? projects[0];
   const currentModeMeta = REQUIREMENT_MODES.find((m) => m.value === entryMode) ?? REQUIREMENT_MODES[0];
 
-  const defaultRoleForRepo = (): CandidateRole => {
-    if (entryMode !== "standard") return "write";
-    return (project?.repositories.length ?? 0) === 1 ? "write" : "suggest";
+  const [managing, setManaging] = useState(false);
+  const onManageProjects = () => setManaging(true);
+  const [previews, setPreviews] = useState<Record<string, VerifyPreview>>({});
+  const [previewing, setPreviewing] = useState("");
+  const rangeFor = (repo: Repository) => {
+    const base = (refs[repo.repo_id] ?? repo.base_ref).trim();
+    const target = (targetRefs[repo.repo_id] ?? (repo.source_mode === "managed" ? "" : "HEAD")).trim();
+    const key = JSON.stringify([project.project_id, repo.repo_id, base, target]);
+    return {base, target, key, preview: previews[key]};
   };
-
+  async function previewChanges(repo: Repository) {
+    const {base, target, key} = rangeFor(repo);
+    setPreviewing(key);
+    setError("");
+    setPreviews(old => { const next = {...old}; delete next[key]; return next; });
+    try {
+      const data = await requirementsApi.verifyPreview(project.project_id, repo.repo_id, base, target);
+      setPreviews(old => ({...old, [key]: data}));
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPreviewing("");
+    }
+  }
   const effectiveRoleFor = (repoId: string): CandidateRole | "excluded" => {
-    const raw = roles[repoId] ?? defaultRoleForRepo();
-    if (entryMode !== "standard" && raw === "suggest") return "write";
-    return raw;
+    const raw = roles[repoId] ?? (project.repositories.length === 1 ? "write" : "excluded");
+    return entryMode !== "standard" && raw === "suggest" ? "excluded" : raw;
   };
 
   async function importCurrentWorkspace() {
@@ -604,15 +630,13 @@ function NewRequirementDrawer({
         const role = effectiveRoleFor(repo.repo_id);
         if (role === "excluded") return [];
         if (entryMode === "verify" && role === "write") {
-          const explicitBase = refs[repo.repo_id]?.trim() || "";
-          const targetRef = targetRefs[repo.repo_id]?.trim() || (repo.source_mode === "managed" ? repo.base_ref : "HEAD");
+          const {base, target, preview} = rangeFor(repo);
+          if (!preview) throw new Error(`请先预览 ${repo.repo_id} 的验收变更。`);
           return [
             {
-              repo_id: repo.repo_id,
-              role,
-              ...(explicitBase ? { base_ref: explicitBase } : {}),
-              target_ref: targetRef,
-              ...(repo.source_mode === "managed" ? {expected_base_commit_sha: remoteBranches[repo.repo_id]?.[explicitBase || repo.base_ref], expected_target_commit_sha: remoteBranches[repo.repo_id]?.[targetRef]} : {}),
+              repo_id: repo.repo_id, role, base_ref: base, target_ref: target,
+              expected_base_commit_sha: preview.base_commit_sha,
+              expected_target_commit_sha: preview.target_commit_sha,
             },
           ];
         }
@@ -666,6 +690,19 @@ function NewRequirementDrawer({
     }
   }
 
+  if (managing) return <ProjectManager projects={projects} repoReadiness={repoReadiness}
+    canImportWorkspace={canImportWorkspace} onSaved={onRefreshProjects} onClose={() => setManaging(false)}
+    onCreateRequirement={id => {
+      if (id !== projectId) {
+        setProjectId(id);
+        setRoles({});
+        setRefs({});
+        setTargetRefs({});
+        setRemoteBranches({});
+      }
+      setManaging(false);
+    }} />;
+
   return (
     <Drawer
       open
@@ -707,17 +744,17 @@ function NewRequirementDrawer({
       {projects.length === 0 ? (
         <div className="form-stack" style={{ padding: "24px 0", alignItems: "center", textAlign: "center" }}>
           <p className="empty-state" style={{ margin: 0 }}>
-            尚未登记业务项目。请先将当前工作区导入为项目，或前往项目仓库管理手动新建项目。
+            尚未登记业务项目。请在「管理项目仓库」中新建项目并接入仓库。
           </p>
           <div className="inline-actions">
-            <button
+            {canImportWorkspace && <button
               type="button"
               className="primary"
               disabled={importing}
               onClick={importCurrentWorkspace}
             >
               {importing ? "正在导入…" : "一键导入当前工作区"}
-            </button>
+            </button>}
             <button type="button" className="secondary" onClick={onManageProjects}>
               管理项目仓库
             </button>
@@ -810,6 +847,9 @@ function NewRequirementDrawer({
                 管理项目仓库
               </button>
             </div>
+            {(project?.repositories.length ?? 0) > 1 && (
+              <p className="field-hint">请选择各仓角色。未选择的仓库默认排除，只读参考仓不派发实现任务。</p>
+            )}
             <div className={`repo-pick-table ${entryMode === "verify" ? "verify-mode" : ""}`.trim()}>
               <div className="repo-pick-head" aria-hidden="true">
                 <span>仓库与职责</span>
@@ -817,7 +857,7 @@ function NewRequirementDrawer({
                 {entryMode === "verify" ? (
                   <>
                     <span>待验收分支或提交</span>
-                    <span>对照基准（留空自动）</span>
+                    <span>对照基准</span>
                   </>
                 ) : (
                   <span>基准分支或提交</span>
@@ -825,6 +865,7 @@ function NewRequirementDrawer({
               </div>
               {project?.repositories.map((repo) => {
                 const roleValue = effectiveRoleFor(repo.repo_id);
+                const {base, target, key, preview} = rangeFor(repo);
                 const readiness = repoReadiness[`${project.project_id}:${repo.repo_id}`];
                 return (
                   <div key={repo.repo_id} className="repo-pick-row">
@@ -832,12 +873,19 @@ function NewRequirementDrawer({
                       <strong>{repo.repo_id}</strong>
                       {repo.source_mode === "managed" && <RemoteBranches key={project.project_id + repo.repo_id} projectId={project.project_id} repoId={repo.repo_id} onRead={branches => setRemoteBranches(old => ({...old, [repo.repo_id]: branches}))} />}
                       {repo.source_mode === "managed" && remoteBranches[repo.repo_id]?.[refs[repo.repo_id]?.trim() || repo.base_ref] && <code className="muted">基准预览 {remoteBranches[repo.repo_id][refs[repo.repo_id]?.trim() || repo.base_ref].slice(0, 12)}</code>}
-                      {repo.source_mode === "managed" && entryMode === "verify" && remoteBranches[repo.repo_id]?.[targetRefs[repo.repo_id]?.trim() || repo.base_ref] && <code className="muted">目标预览 {remoteBranches[repo.repo_id][targetRefs[repo.repo_id]?.trim() || repo.base_ref].slice(0, 12)}</code>}
+                      {entryMode === "verify" && roleValue === "write" && <>
+                        <button type="button" className="secondary compact"
+                          disabled={!base || !target || !!previewing || saving} onClick={() => void previewChanges(repo)}>
+                          {previewing === key ? "正在核对…" : "预览变更"}
+                        </button>
+                        {preview && <span role="status">{preview.base_commit_sha.slice(0,8)} → {preview.target_commit_sha.slice(0,8)}
+                          · {preview.commits} 次提交 · {preview.files} 个文件 · +{preview.additions} −{preview.deletions}</span>}
+                      </>}
                       {repo.description && <span className="muted">{repo.description}</span>}
                       {readiness && (
                         <span className={readiness.ready ? "repo-cmd-hint mono" : "repo-cmd-warn"}>
                           {readiness.ready
-                            ? `测试入口：${readiness.test}${readiness.profile ? ` · ${readiness.profile}` : ""}`
+                            ? `测试入口：${formatCommandArgs(readiness.test ?? [])}${readiness.profile ? ` · ${readiness.profile}` : ""}`
                             : readiness.warning}
                         </span>
                       )}
@@ -860,8 +908,8 @@ function NewRequirementDrawer({
                           list={repo.source_mode === "managed" ? `branches-${repo.repo_id}` : undefined}
                           aria-label={`${repo.repo_id} 待验收分支或提交`}
                           disabled={roleValue !== "write"}
-                          placeholder="HEAD"
-                          value={roleValue === "write" ? targetRefs[repo.repo_id] ?? (repo.source_mode === "managed" ? repo.base_ref : "HEAD") : "—"}
+                          placeholder="待验收分支"
+                          value={roleValue === "write" ? targetRefs[repo.repo_id] ?? (repo.source_mode === "managed" ? "" : "HEAD") : "—"}
                           onChange={(event) =>
                             setTargetRefs({ ...targetRefs, [repo.repo_id]: event.target.value })
                           }
@@ -870,12 +918,8 @@ function NewRequirementDrawer({
                           list={repo.source_mode === "managed" ? `branches-${repo.repo_id}` : undefined}
                           aria-label={`${repo.repo_id} 对照基准分支或提交`}
                           disabled={roleValue === "excluded"}
-                          placeholder={roleValue === "write" ? "自动推导或填 main" : repo.base_ref}
-                          value={
-                            roleValue === "write"
-                              ? refs[repo.repo_id] ?? ""
-                              : refs[repo.repo_id] ?? repo.base_ref
-                          }
+                          placeholder={repo.base_ref}
+                          value={refs[repo.repo_id] ?? repo.base_ref}
                           onChange={(event) => setRefs({ ...refs, [repo.repo_id]: event.target.value })}
                         />
                       </>
@@ -1198,6 +1242,9 @@ export function RequirementsPage({
           </div>
         </div>
         <div className="inline-actions">
+          <button type="button" className="secondary" onClick={() => { setDoctorVersion(n => n+1); setMode("tasks"); }}>
+            运行中心
+          </button>
           <button
             type="button"
             className="secondary"
@@ -1235,6 +1282,26 @@ export function RequirementsPage({
         </p>
       )}
 
+      {mode === "tasks" && <Drawer open title="运行中心" subtitle="未完成的需求与仓库任务。进入任务可查看日志、审批或恢复执行。"
+        onClose={() => setMode("list")}>
+        <div className="form-stack">
+          <div className="inline-actions">
+            {concurrencyDiag?.runs ? <span>运行 {concurrencyDiag.runs.active}/{concurrencyDiag.runs.limit}
+              {concurrencyDiag.worktrees && ` · 工作树 ${concurrencyDiag.worktrees.active}/${concurrencyDiag.worktrees.limit}`}
+              {concurrencyDiag.e2e && ` · E2E ${concurrencyDiag.e2e.active}/${concurrencyDiag.e2e.limit}`}</span> : "并发信息暂不可用"}
+            <button type="button" className="text-button" onClick={() => setDoctorVersion(n => n+1)}>刷新资源</button>
+          </div>
+          {requirements?.every(r => r.status === "accepted") && <p>暂无待处理需求</p>}
+          {requirements?.filter(r => r.status !== "accepted").map(r => <section className="form-stack" key={r.requirement_id}>
+            <button className="secondary" onClick={() => onSelectRequirement(r.requirement_id)}>{r.project_name} · {r.title}</button>
+            <span>{r.next_action}</span>
+            {r.tasks?.map(t => <div className="inline-actions" key={t.repo_id}>
+              <strong>{t.repo_id}</strong><span>{statusInfo(t.status.toUpperCase()).label} {t.current_step} {t.pause_kind}</span>
+              {t.run_id && t.status !== "UNAVAILABLE" && <a href={`?requirement=${encodeURIComponent(r.requirement_id)}&run=${encodeURIComponent(t.run_id)}`}>查看任务</a>}
+            </div>)}
+          </section>)}
+        </div>
+      </Drawer>}
       {mode === "roles" && (
         <RolesConfigDrawer
           projects={projects}
@@ -1267,7 +1334,7 @@ export function RequirementsPage({
           initialProjectId={selectedNewProjectId}
           onCreatedRequirement={onSelectRequirement}
           onRefreshProjects={reloadProjects}
-          onManageProjects={() => setMode("projects")}
+          canImportWorkspace={canImportWorkspace}
           onCancel={() => setMode("list")}
         />
       )}

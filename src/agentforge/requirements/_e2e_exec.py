@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from agentforge.config.toolchains import async_tool_scope
 from agentforge.e2e._runner_env import _collect_secret_values
 from agentforge.e2e.config import resolve_e2e_execution_env
 from agentforge.e2e.models import E2eCounts, E2eRunSummary
@@ -160,7 +161,9 @@ class RequirementE2eExecMixin:
 
         require_storage(self.store.root)
         require_storage(repo_path)
+        build = record.builds.get(target_repo_id)
         config = E2eRunConfig(
+            install_commands=build.project.worktree_bootstrap.commands if build and build.manual else None,
             requirement_id=requirement_id,
             e2e_run_id=e2e_run_id,
             repo_id=target_repo_id,
@@ -235,7 +238,8 @@ class RequirementE2eExecMixin:
                 async def check_environment():
                     return await self._observe_external_test(record, "R-E2EAfter")
 
-                summary = await self.e2e_runner.execute(config, check_environment=check_environment) if governed else await self.e2e_runner.execute(config)
+                async with async_tool_scope(build.tools if build else {}, build.versions if build else {}):
+                    summary = await self.e2e_runner.execute(config, check_environment=check_environment) if governed else await self.e2e_runner.execute(config)
                 if governed and not summary.external_drift:
                     self.store.update(requirement_id, lambda row: setattr(row, "external_drift", []))
                 event_log.append(

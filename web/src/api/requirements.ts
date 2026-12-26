@@ -41,12 +41,12 @@ export interface IntegrationPreset {
 export interface RepoCommandReadiness {
   ready: boolean;
   profile: string | null;
-  org_profile_applied: boolean;
-  has_repo_config: boolean;
-  build: string | null;
-  lint: string | null;
-  self_check: string | null;
-  test: string | null;
+  org_profile_applied?: boolean;
+  has_repo_config?: boolean;
+  build: string[] | null;
+  lint: string[] | null;
+  self_check: string[] | null;
+  test: string[] | null;
   warning: string | null;
 }
 
@@ -94,6 +94,15 @@ export interface ProjectsResponse {
 export type CandidateRole = "suggest" | "write" | "reference";
 export type RequirementEntryMode = "standard" | "lite" | "verify";
 
+export interface VerifyPreview {
+  base_commit_sha: string;
+  target_commit_sha: string;
+  commits: number;
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
 export interface CandidateRequest {
   repo_id: string;
   role: CandidateRole;
@@ -139,6 +148,7 @@ export type RequirementLifecycleStatus =
   | "accepted";
 
 export interface RequirementInfo {
+  tasks?: RepositoryProgress[];
   requirement_id: string;
   title: string;
   project_id: string;
@@ -215,6 +225,13 @@ export interface RepositoryDelivery {
 }
 
 export interface RequirementRecord {
+  builds?: Record<string, {
+    commit: string;
+    manual: boolean;
+    tools: Record<string, string>;
+    versions: Record<string, string>;
+    project: {test: string[] | null; build: string[] | null};
+  }>;
   requirement_id: string;
   title: string;
   project_id: string;
@@ -684,6 +701,14 @@ export const requirementsApi = {
   },
   managedBranches: (project: string, repo: string) =>
     apiFetch<{ branches: Record<string, string> }>(managedUrl(project, repo) + "/branches"),
+  verifyPreview: (project: string, repo: string, base_ref: string, target_ref: string) =>
+    apiFetch<VerifyPreview>(`/api/business-projects/${encodeURIComponent(project)}/repositories/${encodeURIComponent(repo)}/verify-preview`, {
+      method: "POST", body: JSON.stringify({base_ref, target_ref}),
+    }),
+  withdrawManaged: (project: string, repo: string, managed_repo_id: string) =>
+    apiFetch<{withdrawn: boolean}>(managedUrl(project, repo) + "/withdraw", {
+      method: "POST", body: JSON.stringify({managed_repo_id}),
+    }),
   cleanupManaged: (project: string, repo: string, identity: string) =>
     apiFetch<ManagedRepository>(managedUrl(project, repo) + "/cleanup", {method: "POST", body: JSON.stringify({identity})}),
   storage: () => apiFetch<{hub: {free_bytes: number; ready: boolean}, repositories: {free_bytes: number; ready: boolean}}>("/api/deployment/storage"),
@@ -807,6 +832,7 @@ export const requirementsApi = {
     description: string,
     logs = "",
     images?: File[],
+    manual = false,
   ): Promise<RequirementStatus> => {
     let payload: RequirementStatus | { job?: RequirementJob; status?: RequirementStatus };
     if (images && images.length > 0) {
@@ -814,12 +840,12 @@ export const requirementsApi = {
       body.set("description", description);
       if (logs.trim()) body.set("logs", logs.trim());
       images.forEach((img) => body.append("images", img));
-      payload = await apiFetch(urlFor(id, "/integration/feedback?background=true"), {
+      payload = await apiFetch(urlFor(id, `/integration/feedback?background=true&manual=${manual}`), {
         method: "POST",
         body,
       });
     } else {
-      payload = await apiFetch(urlFor(id, "/integration/feedback?background=true"), {
+      payload = await apiFetch(urlFor(id, `/integration/feedback?background=true&manual=${manual}`), {
         method: "POST",
         body: JSON.stringify({ description, logs }),
       });

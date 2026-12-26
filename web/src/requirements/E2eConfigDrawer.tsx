@@ -1,3 +1,4 @@
+import { CommandInput } from "../components/CommandInput";
 import { Drawer } from "../components/Drawer";
 
 export interface E2eConfigState {
@@ -137,13 +138,12 @@ export function E2eConfigDrawer({
               </label>
               <label className="form-stack">
                 <span className="field-label">本地启动命令</span>
-                <input
-                  type="text"
+                <CommandInput
                   value={config.devServerCommand}
-                  onChange={(e) => onChange("devServerCommand", e.target.value)}
+                  onChange={(value) => onChange("devServerCommand", value)}
                   placeholder="npm run dev"
                 />
-                <span className="field-hint">直接输入命令（如 npm run dev），无需手写 JSON</span>
+                <span className="field-hint">可直接输入命令。含空格的参数加引号，复杂参数可用 JSON 数组。</span>
               </label>
 
               <label className="form-stack">

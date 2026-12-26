@@ -5244,3 +5244,9 @@ tbody tr:hover td {
   background: var(--surface-subtle);
   font-size: 12.5px;
 }
+.build-fields { min-width: 0; padding: 0; margin: 0; border: 0; }
+
+.build-snapshot { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.build-snapshot summary { cursor: pointer; }
+.build-snapshot .form-stack { gap: 4px; padding: 8px 0; }
+.project-repo-status .secondary { margin-right: 8px; }

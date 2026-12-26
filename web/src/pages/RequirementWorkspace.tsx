@@ -611,6 +611,21 @@ export function RequirementWorkspace({
               </span>
             </div>
             <div className="run-meta-chips">
+              {requirement.builds && Object.keys(requirement.builds).length > 0 && (
+                <details className="build-snapshot">
+                  <summary>本次构建环境</summary>
+                  {Object.entries(requirement.builds).map(([repo, build]) => (
+                    <div key={repo} className="form-stack">
+                      <strong>{repo} · {build.commit.slice(0,12)} · {build.manual ? "手动配置" : "仓库配置"}</strong>
+                      {Object.entries(build.tools).map(([kind, id]) =>
+                        <code key={kind} title={build.versions[kind]}>{kind}/{id} · {build.versions[kind].replace(/ sha256:[a-f0-9]+/g, "")}</code>)}
+                      {!Object.keys(build.tools).length && <span>使用服务器默认工具，未固定版本</span>}
+                      <span>构建 {build.project.build ? JSON.stringify(build.project.build) : "未配置"}</span>
+                      <span>测试 {build.project.test ? JSON.stringify(build.project.test) : "未配置"}</span>
+                    </div>
+                  ))}
+                </details>
+              )}
               <CopyChip text={requirement.requirement_id} label={`复制需求 ID ${requirement.requirement_id}`} />
             </div>
           </div>

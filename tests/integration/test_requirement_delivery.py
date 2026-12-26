@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from agentforge.contracts.spec import SpecBundleArtifact
@@ -703,7 +704,8 @@ async def test_single_repo_requirement_skips_impact_normalizes_integration_and_u
         assert "def cancel_order" in (orders / "src/orders.py").read_text(encoding="utf-8")
 
 
-async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: Path) -> None:
+@pytest.mark.parametrize("manual", [False, True])
+async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: Path, manual: bool) -> None:
     """Multi-repo requirements use unified cross-repo integration signoff + AI triage -> targeted fix -> approve."""
     web_repo = init_sample_git_repo(tmp_path / "web")
     api_repo = init_sample_git_repo(tmp_path / "api")
@@ -713,6 +715,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
     def reply(d) -> MockResponse:
         nonlocal plan_calls
         if d.step_key.startswith("R-IntegrationTriage:"):
+            assert not manual
             assert d.mode == "read_only"
             assert (d.workspace_path / "repos" / "web" / "src" / "orders.py").is_file()
             assert (d.workspace_path / "repos" / "api" / "src" / "orders.py").is_file()
@@ -827,7 +830,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
 
         # 2. User submits integration feedback with screenshot -> AI cross-repo triage runs
         fb_resp = await api.post(
-            f"/api/requirements/{req_id}/integration/feedback",
+            f"/api/requirements/{req_id}/integration/feedback?manual={str(manual).lower()}",
             data={
                 "description": "联调页面显示共 0 台，F12 看到后端返回 totalCount=2",
                 "logs": '{"totalCount": 2, "items": ["A", "B"]}',
@@ -839,11 +842,14 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
         assert triaged["status"] == "blocked", triaged
         assert triaged["cross_repo_integration"]["status"] == "issue_open"
         fb = triaged["cross_repo_integration"]["feedbacks"][0]
-        assert fb["triage"]["classification"] == "single_repo"
-        # Reference repo `api` must be sanitized to no_change
-        plan_by_repo = {fp["repo_id"]: fp for fp in fb["triage"]["fix_plans"]}
-        assert plan_by_repo["web"]["action"] == "fix"
-        assert plan_by_repo["api"]["action"] == "no_change"
+        if manual:
+            assert fb["triage"] is None and fb["triage_error"] is None
+        else:
+            assert fb["triage"]["classification"] == "single_repo"
+            # Reference repo `api` must be sanitized to no_change
+            plan_by_repo = {fp["repo_id"]: fp for fp in fb["triage"]["fix_plans"]}
+            assert plan_by_repo["web"]["action"] == "fix"
+            assert plan_by_repo["api"]["action"] == "no_change"
         att_id = fb["attachments"][0]["attachment_id"]
         raw_img = await api.get(f"/api/requirements/{req_id}/evidence-attachments/{att_id}/raw")
         assert raw_img.status_code == 200 and raw_img.content == _PNG_1X1
@@ -851,7 +857,7 @@ async def test_cross_repo_integration_feedback_triage_fix_and_approve(tmp_path: 
         # 3. User confirms & dispatches fix -> web re-runs Stage 2 + Stage 3 -> status becomes retest
         fixed_resp = await api.post(
             f"/api/requirements/{req_id}/integration/feedback/{fb['feedback_id']}/fix",
-            json={"sync": True},
+            json={"sync": True, **({"repo_ids": ["web"]} if manual else {})},
         )
         assert fixed_resp.status_code == 200, fixed_resp.text
         fixed = fixed_resp.json()

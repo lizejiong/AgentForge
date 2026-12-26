@@ -278,6 +278,13 @@ def test_managed_cleanup_failure_low_storage_and_identity(https_remote, monkeypa
     assert ctrl.cleanup_managed("p", "api", failed.cleanup_identity).cleanup_identity is None
     with pytest.raises(RepositoryConflict):
         ctrl.cleanup_managed("p", "api", "invalid")
+    with pytest.raises(RepositoryConflict):
+        ctrl.withdraw_failed_clone("p", "api", "wrong", "fixture")
+    ctrl.withdraw_failed_clone("p", "api", item.managed_repo_id, "fixture")
+    replacement = ctrl.clone_managed("p", ManagedRepoRequest(**_body(fixture)))
+    assert replacement.managed_repo_id != item.managed_repo_id
+    with pytest.raises(RepositoryConflict):
+        ctrl.withdraw_failed_clone("p", "api", replacement.managed_repo_id, "fixture")
     monkeypatch.setenv("AGENTFORGE_MIN_FREE_BYTES", str(2**63))
     app = create_app(fixture.workflow, requirement_store=fixture.store,
                      session_token="fixture-token", runtime=load_runtime_config(hub_root=fixture.store.root))
@@ -310,7 +317,9 @@ def test_managed_multi_repo_pin_rollback_and_revision(https_remote):
     for item in managed:
         assert not git(ctrl._managed_path(item), "for-each-ref", f"refs/agentforge/pins/{req_id}")
 
-    git(fixture.seed, "commit", "--allow-empty", "-m", "verify target")
+    (fixture.seed / "feature.txt").write_text("initial")
+    git(fixture.seed, "add", "feature.txt")
+    git(fixture.seed, "commit", "-m", "verify target")
     newer = git(fixture.seed, "rev-parse", "HEAD")
     git(fixture.seed, "push", str(fixture.git), "HEAD:feature")
     git(fixture.git, "update-server-info")
@@ -327,6 +336,12 @@ def test_managed_multi_repo_pin_rollback_and_revision(https_remote):
 
     git(fixture.git, "update-ref", "refs/heads/main", newer)
     git(fixture.git, "update-server-info")
+    with pytest.raises(ValueError, match="相同"):
+        ctrl.revise(record.requirement_id)
+    (fixture.seed / "feature.txt").write_text("revision")
+    git(fixture.seed, "commit", "-am", "additional changes")
+    git(fixture.seed, "push", str(fixture.git), "HEAD:feature")
+    git(fixture.git, "update-server-info")
     revised = ctrl.revise(record.requirement_id)
     assert revised.previous_requirement_id == record.requirement_id
     assert revised.candidates[0].base_commit_sha == newer
@@ -339,3 +354,51 @@ def test_managed_multi_repo_pin_rollback_and_revision(https_remote):
         ctrl.validate_frozen_checkout(ctrl._frozen_repositories(record)[first.repo_id])
     status = ctrl.status(record.requirement_id)
     assert status.repositories[0].status == "UNAVAILABLE"
+
+
+def test_web_build_profile_freezes_fetched_inputs_and_commands(https_remote):
+    fixture = https_remote
+    ctrl = fixture.controller
+    ctrl.clone_managed("p", ManagedRepoRequest(**_body(fixture)))
+    app = create_app(fixture.workflow, requirement_store=fixture.store, session_token="fixture-token",
+                     runtime=load_runtime_config(hub_root=fixture.store.root))
+    root = "/api/business-projects/p/repositories/api"
+    endpoint = root + "/build-profile"
+    with TestClient(app, headers={"x-af-token": "fixture-token"}) as client:
+        assert client.get(endpoint).json()["commit"] == fixture.initial
+        config = fixture.seed / ".agentforge/config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text("project:\n  test: [python, -m, pytest]\n", encoding="utf-8")
+        git(fixture.seed, "add", "-f", ".agentforge/config.yaml")
+        git(fixture.seed, "commit", "-m", "new tests")
+        git(fixture.seed, "push", str(fixture.git), "HEAD:main")
+        git(fixture.git, "update-server-info")
+        ctrl.fetch_managed("p", "api")
+        info = client.get(endpoint).json()
+        assert info["commit"] == git(fixture.seed, "rev-parse", "HEAD")
+        assert info["profile"]["test"] == ["python", "-m", "pytest"]
+        assert git(fixture.store.get_project("p").repositories[0].path, "rev-parse", "HEAD") == fixture.initial
+        spec = RequirementRequest(project_id="p", title="Tests", description="test",
+                                  candidates=[CandidateRequest(repo_id="api", role="write")])
+        old = ctrl.create(spec, [])
+        assert old.builds["api"].project.test == info["profile"]["test"]
+        profile = {"test": ["python", "-m", "pytest", "with space"]}
+        stale_project = fixture.store.get_project("p")
+        change = {"previous": None, "commit": info["commit"], "profile": profile}
+        assert client.post(endpoint, json=profile).json()["checks"]
+        assert client.put(endpoint, json=change).status_code == 200
+        assert client.put(endpoint, json=change).status_code == 409
+        with pytest.raises(RepositoryConflict):
+            ctrl.save_project(stale_project)
+        new = ctrl.create(spec, [])
+        assert new.builds["api"].project.test == profile["test"]
+        assert fixture.store.get(old.requirement_id).builds == old.builds
+        assert client.post(root + "/verify-preview", json={"base_ref": "main", "target_ref": "main"}).status_code == 422
+        git(fixture.seed, "commit", "--allow-empty", "-m", "empty")
+        git(fixture.seed, "push", str(fixture.git), "HEAD:empty")
+        git(fixture.git, "update-server-info")
+        verify = RequirementRequest(project_id="p", title="Check", entry_mode="verify",
+                                    candidates=[CandidateRequest(repo_id="api", role="write",
+                                                                 base_ref="main", target_ref="empty")])
+        with pytest.raises(ValueError, match="文件变更"):
+            ctrl.create(verify, [])

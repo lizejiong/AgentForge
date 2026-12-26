@@ -29,3 +29,5 @@ packages/e2e-core/dist/
 # Local deployment secrets (keep .env.example tracked)
 .env
 .env.local
+
+/toolchains/

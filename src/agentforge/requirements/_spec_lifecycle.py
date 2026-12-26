@@ -18,10 +18,12 @@ from agentforge.kernel.store import SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.analyst import (
     build_requirement_td_prompt,
 )
+from agentforge.requirements._builds import freeze_builds
 from agentforge.requirements._external_prod import supersede_production
 from agentforge.requirements._external_sources import fetch_references, trusted_plan
 from agentforge.requirements._managed_repos import ManagedRepo
 from agentforge.requirements._publisher import enqueue_publications
+from agentforge.requirements._verify_range import validate_range
 from agentforge.requirements.models import (
     Candidate,
     CandidateRequest,
@@ -347,6 +349,10 @@ class RequirementSpecLifecycleMixin:
                         update={"base_commit_sha": self._resolve_commit(repo.path, repo.base_ref)}
                     )
                 )
+        if record.entry_mode == "verify":
+            for candidate in candidates:
+                if candidate.role == "write":
+                    validate_range(candidate)
         order = {item.repo_id: index for index, item in enumerate(record.candidates)}
         candidates.sort(key=lambda item: order[item.repo_id])
         is_direct = record.entry_mode != "standard"
@@ -363,6 +369,7 @@ class RequirementSpecLifecycleMixin:
             record.model_copy(
                 update={
                     "requirement_id": next_id,
+                    "builds": freeze_builds(self._repositories(record.project_id), candidates),
                     "request_digest": None,
                     "previous_requirement_id": requirement_id,
                     "lineage_id": record.lineage_id or requirement_id,
