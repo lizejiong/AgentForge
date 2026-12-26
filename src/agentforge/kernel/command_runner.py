@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import shlex
+import shutil
+import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-
-from junitparser import Error, Failure, JUnitXml, Skipped
 
 from agentforge.config.loader import without_provider_credentials
 from agentforge.config.schema import TestReportConfig
@@ -22,6 +22,12 @@ from agentforge.contracts.impl import CommandCheckResult
 from agentforge.contracts.verify import TestCaseEvidence, TestReportArtifact, TestSummary
 from agentforge.kernel import process
 from agentforge.kernel.redactor import redact_text, truncate_excerpt
+from agentforge.kernel.report_parsers import (
+    parse_go_test_json,
+    parse_jest_json,
+    parse_junit_reports,
+    parse_junit_xml,
+)
 from agentforge.kernel.sandbox import (
     SandboxNetworkMode,
     apply_sandbox_cache_env,
@@ -139,153 +145,6 @@ def _detect_direct_test_kind(tokens: list[str]) -> str | None:
     return None
 
 
-def parse_junit_xml(xml_path: Path) -> list[TestCaseEvidence]:
-    """Parse JUnit XML file via junitparser into TestCaseEvidence list."""
-    if not xml_path.is_file():
-        return []
-    try:
-        xml = JUnitXml.fromfile(str(xml_path))
-    except Exception:
-        return []
-    cases: list[TestCaseEvidence] = []
-
-    def _collect_suite(suite) -> None:
-        # junitparser may recompute *all* counters on access to a missing one.
-        reported_failures = sum(int(suite._elem.get(key, 0)) for key in ("failures", "errors"))
-        start = len(cases)
-        for item in suite:
-            if hasattr(item, "classname"):
-                cid = f"{item.classname}::{item.name}" if item.classname else str(item.name)
-                status = "passed"
-                assertion_summary = "passed"
-                if item.result:
-                    results = item.result if isinstance(item.result, list) else [item.result]
-                    first = next((r for r in results if isinstance(r, (Failure, Error))), results[0])
-                    if isinstance(first, Failure):
-                        status = "failed"
-                        assertion_summary = redact_text(str(first.message or first.text or "failed"))[:300]
-                    elif isinstance(first, Error):
-                        status = "error"
-                        assertion_summary = redact_text(str(first.message or first.text or "error"))[:300]
-                    elif isinstance(first, Skipped):
-                        status = "skipped"
-                        assertion_summary = redact_text(str(first.message or "skipped"))[:300]
-                dur_ms = int((item.time or 0.0) * 1000)
-                cases.append(
-                    TestCaseEvidence(
-                        id=cid,
-                        name=str(item.name),
-                        status=status,
-                        duration_ms=dur_ms,
-                        file=str(item.classname) if item.classname else None,
-                        assertion_summary=assertion_summary,
-                    )
-                )
-            else:
-                _collect_suite(item)
-
-        # A failing suite with missing case details must never look like a green subset.
-        if reported_failures and not any(c.status in ("failed", "error") for c in cases[start:]):
-            raise ValueError("Incomplete JUnit failure details")
-
-    try:
-        _collect_suite(xml)
-    except (TypeError, ValueError, OverflowError):
-        return []
-    return cases
-
-
-def parse_go_test_json(stdout: str) -> list[TestCaseEvidence]:
-    """Parse `go test -json` event stream into TestCaseEvidence list (~30 lines pure Python)."""
-    cases: list[TestCaseEvidence] = []
-    outputs: dict[tuple[str, str], list[str]] = {}
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        pkg = ev.get("Package", "")
-        test = ev.get("Test")
-        action = ev.get("Action")
-        if not test:
-            if action == "fail" and not any(c.file == pkg and c.status == "failed" for c in cases):
-                # Package setup/build failed without an individual test event.
-                cases.append(TestCaseEvidence(id=f"{pkg}::package", name=pkg or "package", status="error",
-                                              file=pkg or None, assertion_summary="Go package failed"))
-            continue
-        key = (pkg, test)
-        if action == "output":
-            outputs.setdefault(key, []).append(str(ev.get("Output", "")))
-        elif action in ("pass", "fail", "skip"):
-            status_map = {"pass": "passed", "fail": "failed", "skip": "skipped"}
-            elapsed_ms = int(float(ev.get("Elapsed", 0.0)) * 1000)
-            snippet = "".join(outputs.get(key, []))
-            cases.append(
-                TestCaseEvidence(
-                    id=f"{pkg}::{test}" if pkg else test,
-                    name=test,
-                    status=status_map[action],
-                    duration_ms=elapsed_ms,
-                    file=pkg or None,
-                    assertion_summary=redact_text(snippet.strip())[:300] if action == "fail" else status_map[action],
-                )
-            )
-    return cases
-
-
-def parse_jest_json(json_path: Path) -> list[TestCaseEvidence]:
-    """Parse native Jest `--json --outputFile` report into TestCaseEvidence list."""
-    if not json_path.is_file():
-        return []
-    try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-
-    cases: list[TestCaseEvidence] = []
-    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
-        return []
-    for suite in data["testResults"]:
-        if not isinstance(suite, dict) or not isinstance(suite.get("assertionResults"), list):
-            return []
-        suite_file = suite.get("name")
-        start = len(cases)
-        for assertion in suite.get("assertionResults", []):
-            if not isinstance(assertion, dict):
-                return []
-            full_name = assertion.get("fullName") or assertion.get("title") or "unknown"
-            raw_status = assertion.get("status", "failed")
-            if raw_status == "passed":
-                status = "passed"
-            elif raw_status in ("pending", "skipped", "disabled", "todo"):
-                status = "skipped"
-            else:
-                status = "failed"
-            failures = assertion.get("failureMessages") or []
-            summary = redact_text(" | ".join(str(m) for m in failures))[:300] if failures else status
-            cases.append(
-                TestCaseEvidence(
-                    id=f"{suite_file}::{full_name}" if suite_file else full_name,
-                    name=full_name,
-                    status=status,
-                    duration_ms=int(assertion.get("duration") or 0),
-                    file=suite_file,
-                    assertion_summary=summary,
-                )
-            )
-        if suite.get("status") == "failed" and not any(c.status == "failed" for c in cases[start:]):
-            cases.append(TestCaseEvidence(id=f"{suite_file}::suite", name=suite_file or "suite", status="error",
-                                          file=suite_file, assertion_summary="Jest suite failed"))
-    if (data.get("success") is False or data.get("numFailedTests") or data.get("numFailedTestSuites")) and not any(
-        c.status in ("failed", "error") for c in cases
-    ):
-        return []
-    return cases
-
-
 def summarize_cases(cases: list[TestCaseEvidence]) -> TestSummary:
     total = len(cases)
     passed = sum(1 for c in cases if c.status == "passed")
@@ -301,7 +160,7 @@ def summarize_cases(cases: list[TestCaseEvidence]) -> TestSummary:
     )
 
 
-def _report_files(root: Path, path: Path, fmt: str) -> dict[Path, tuple]:
+def _report_files(root: Path, path: Path, fmt: str) -> dict[Path, str]:
     """Reject escapes before granting sandbox access and again after the command."""
     if not path.is_relative_to(root) or ".." in path.parts or path == root:
         raise ValueError("测试报告须位于工作区内")
@@ -317,9 +176,53 @@ def _report_files(root: Path, path: Path, fmt: str) -> dict[Path, tuple]:
         if file.is_symlink() or file.resolve() != file:
             raise ValueError("测试报告不能是符号链接")
         if file.is_file():
-            st = file.stat()
-            stamps[file] = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size, sha256_file(file))
+            # chmod, touch and other metadata changes do not establish fresh evidence.
+            stamps[file] = sha256_file(file)
     return stamps
+
+
+def _parse_reports(files: list[Path], fmt: str) -> list[TestCaseEvidence]:
+    if fmt == "junit":
+        return parse_junit_reports(files)
+    if fmt == "jest_json":
+        return parse_jest_json(files[0])
+    try:
+        return parse_go_test_json(files[0].read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        return []
+
+
+@contextmanager
+def _isolate_reports(root: Path, path: Path, fmt: str, backup: Path) -> Iterator[dict[Path, str]]:
+    """Set aside ignored generated reports so identical, freshly written results count.
+
+    Never move tracked inputs. For files outside the ignored output set we require
+    a content change, as metadata alone cannot distinguish a write from touch.
+    """
+    before = _report_files(root, path, fmt)
+    saved = {}
+    try:
+        if before and (root / ".git").exists():
+            names = b"".join(os.fsencode(file.relative_to(root).as_posix()) + b"\0" for file in before)
+            ignored = subprocess.run(
+                ["git", "check-ignore", "-z", "--stdin"], cwd=root, input=names,
+                capture_output=True, timeout=15, env=without_provider_credentials(os.environ.copy()),
+            )
+            for name in ignored.stdout.split(b"\0"):
+                file = root / os.fsdecode(name)
+                if file not in before or not _parse_reports([file], fmt):
+                    continue
+                dest = backup / str(len(saved))
+                shutil.move(file, dest)
+                saved[file] = dest
+                del before[file]
+        yield before
+    finally:
+        for file, dest in saved.items():
+            if file.parent.resolve() != file.parent or file.is_symlink() or file.exists():
+                continue
+            file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(dest, file)
 
 
 class CommandRunner:
@@ -367,29 +270,23 @@ class CommandRunner:
             if cfg.format not in {"auto", "raw_output"} and cfg.output_path:
                 root = cwd.resolve()
                 out_file = root / cfg.output_path
-                before = _report_files(root, out_file, cfg.format)
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec,
-                                            sandbox_writable_paths=(out_file.parent,))
-                after = _report_files(root, out_file, cfg.format)
-                fresh = [file for file, stamp in after.items() if before.get(file) != stamp]
-                if not fresh:
-                    report_notice = (
-                        f"[AgentForge] 未检测到本轮新生成的测试报告文件（{cfg.output_path}），"
-                        "已忽略旧报告并按缺少本轮用例证据处理。"
-                    )
-                elif cfg.format == "junit":
-                    reports = [parse_junit_xml(file) for file in fresh]
-                    if all(reports):
-                        cases = [case for report in reports for case in report]
+                with _isolate_reports(root, out_file, cfg.format, tmp_path) as before:
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    raw_res = await run_command(test_cmd, cwd=cwd, timeout_sec=self.timeout_sec,
+                                                sandbox_writable_paths=(out_file.parent,))
+                    after = _report_files(root, out_file, cfg.format)
+                    fresh = [file for file, stamp in after.items() if before.get(file) != stamp]
+                    if not fresh:
+                        report_notice = (
+                            f"[AgentForge] 未检测到本轮新生成的测试报告文件（{cfg.output_path}），"
+                            "已忽略旧报告并按缺少本轮用例证据处理。"
+                        )
                     else:
-                        report_notice = "[AgentForge] 本轮有 JUnit 报告为空或无法解析，无法确认完整证据。"
-                elif cfg.format == "jest_json":
-                    cases = parse_jest_json(fresh[0])
-                elif cfg.format == "go_json":
-                    cases = parse_go_test_json(fresh[0].read_text(encoding="utf-8", errors="ignore"))
-                if cases:
-                    parse_mode = f"explicit_{cfg.format}"
+                        cases = _parse_reports(fresh, cfg.format)
+                        if cases:
+                            parse_mode = f"explicit_{cfg.format}"
+                        else:
+                            report_notice = "[AgentForge] 测试报告无用例、损坏或统计不一致，请检查本轮报告。"
             else:
                 # Tier 2: Whitelisted direct command
                 direct_kind = _detect_direct_test_kind(test_cmd) if cfg.format == "auto" else None

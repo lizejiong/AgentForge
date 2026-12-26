@@ -313,3 +313,61 @@ def test_suite_failures_are_not_lost_when_individual_cases_pass(tmp_path):
     assert [case.status for case in parse_jest_json(report)] == ["passed", "error"]
     stream = '{"Package":"a","Test":"ok","Action":"pass"}\n{"Package":"b","Action":"fail"}'
     assert [case.status for case in parse_go_test_json(stream)] == ["passed", "error"]
+
+
+def test_incomplete_native_reports_do_not_credit_a_passing_subset(tmp_path: Path) -> None:
+    path = tmp_path / "result.xml"
+    path.write_text('<testsuite tests="1" disabled="1"><testcase name="ignored" status="notrun" '
+                    'result="suppressed"/></testsuite>')
+    assert [case.status for case in parse_junit_xml(path)] == ["skipped"]
+    for counts in ['tests="2"', 'skipped="1"', 'disabled="1"', 'errors="1"']:
+        path.write_text(f'<testsuites><testsuite {counts}><testcase name="ok"/></testsuite></testsuites>')
+        assert not parse_junit_xml(path)
+
+    passed = '{"Action":"pass","Package":"a","Test":"TestA"}'
+    running = '{"Action":"run","Package":"a","Test":"TestB"}'
+    started = '{"Action":"start","Package":"a"}'
+    assert not parse_go_test_json(f"{passed}\n{running}")
+    assert not parse_go_test_json(passed + '\n{"Action":"fail"')
+    assert not parse_go_test_json(f"{started}\n{passed}")
+    assert len(parse_go_test_json(f'{started}\n{passed}\n{{"Action":"pass","Package":"a"}}')) == 1
+
+    data = {"numTotalTests": 5, "numPassedTests": 0, "numPendingTests": 5,
+            "testResults": [{"name": "orders", "assertionResults": [{"title": "ok", "status": "passed"}]}]}
+    path.write_text(json.dumps(data))
+    assert not parse_jest_json(path)
+    data.update(numTotalTests=3, numPassedTests=1, numPendingTests=1, numTodoTests=1)
+    data["testResults"][0]["assertionResults"].extend([
+        {"title": "later", "status": "todo"}, {"title": "pending", "status": "pending"},
+    ])
+    path.write_text(json.dumps(data))
+    assert [case.status for case in parse_jest_json(path)] == ["passed", "skipped", "skipped"]
+
+
+async def test_report_metadata_changes_and_identical_regeneration(tmp_path: Path) -> None:
+    git_command(tmp_path, "init", "-b", "main")
+    xml = '<testsuite tests="1"><testcase name="ok"/></testsuite>'
+    path = tmp_path / "tracked.xml"
+    path.write_text(xml)
+    (tmp_path / ".gitignore").write_text("generated/\n")
+    git_command(tmp_path, "add", ".gitignore", path.name)
+    git_command(tmp_path, "commit", "-m", "tracked report")
+
+    async def run(output, script):
+        return await CommandRunner().run_tests_with_evidence(
+            "run_report", "b" * 40, [sys.executable, "-c", "from pathlib import Path; " + script],
+            tmp_path, report_cfg=ReportConfig(format="junit", output_path=output),
+        )
+
+    for op in ("chmod(0o600)", "touch()"):
+        report = await run(path.name, f"Path('tracked.xml').{op}")
+        assert report.exit_code == 0 and not report.cases and path.read_text() == xml
+
+    pattern = "generated/TEST-*.xml"
+    script = (f"Path('generated/TEST-real.xml').write_text({xml!r}); "
+              """Path('generated/TEST-empty.xml').write_text('<testsuite tests="0"/>')""")
+    for _ in range(2):
+        assert (await run(pattern, script)).summary.passed == 1
+    assert not (await run(pattern, "pass")).cases
+    assert (tmp_path / "generated/TEST-real.xml").read_text() == xml
+    assert not (await run(pattern, script + "; Path('generated/TEST-bad.xml').write_text('broken')")).cases

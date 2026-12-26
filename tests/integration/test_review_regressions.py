@@ -218,6 +218,7 @@ async def test_triage_reviews_fix_before_retesting(tmp_path: Path, review_passes
     ("verify", None, "缺少本轮"),
     ("verify", "<testcase name='bad'><failure/></testcase>", "用例失败"),
     ("verify", "<testcase name='ignored'><skipped/></testcase>", "全部测试"),
+    ("verify", "<testcase name='ignored' status='notrun' result='suppressed'/>", "全部测试"),
     ("lite", "<testcase name='ok'/><testcase name='bad'><error/></testcase>", "用例失败"),
 ])
 async def test_successful_wrapper_does_not_override_evidence(tmp_path, mode, xml, reason):

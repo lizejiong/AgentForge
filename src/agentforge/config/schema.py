@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import PureWindowsPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -215,6 +216,14 @@ class GuardrailsConfig(BaseModel):
 class TestReportConfig(BaseModel):
     format: Literal["auto", "junit", "jest_json", "go_json", "raw_output"] = "auto"
     output_path: str | None = None
+
+    def script_warning(self, test: list[str] | None) -> str | None:
+        if self.format != "auto" or not test:
+            return None
+        launcher = PureWindowsPath(test[0]).stem.lower()
+        if launcher in {"npm", "pnpm", "yarn"} and test[1:2] in (["test"], ["run"]):
+            return "无法自动收集项目测试脚本的报告。请在「构建环境」选择 Vitest、Jest，或填写脚本输出的报告格式和路径。"
+        return None
 
 
 class WorktreeBootstrapConfig(BaseModel):

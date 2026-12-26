@@ -86,12 +86,29 @@ class RequirementRepoDeliveryMixin:
         with remote_git.repository_lock(self._delivery_lock_path(repo)):
             return self._merge_repository_locked(requirement_id, repo_id, strategy, target_branch)
 
+    @staticmethod
+    def _qualified_head(repo_path, snap, source_branch, verified_sha):
+        """Pin the checked archive commit, including any report-only commits after verification."""
+        git = GitManager(repo_path)
+        head = git.get_ref_sha(f"refs/heads/{source_branch}")
+        if (not head or not verified_sha or snap.status != "COMPLETED" or snap.lock.locked
+                or snap.report_valid is not True or snap.integration_branch != source_branch
+                or snap.verified_commit_sha != verified_sha
+                or git.get_head_sha(git.integration_dir(snap.run_slug)) != head
+                or not verified_report_head(repo_path, snap.run_slug, verified_sha, head)):
+            raise ValueError("交付分支与验收记录不一致或仍在运行，请核对后重新验收。")
+        return head
+
     def _merge_repository_locked(self, requirement_id, repo_id, strategy, target_branch):
-        record, repo_path, source_branch, target, _ = self._ready_delivery_target(
+        record, repo_path, source_branch, target, verified_sha = self._ready_delivery_target(
             requirement_id, repo_id, target_branch
         )
         if repo_id in record.pending_deliveries:
             raise ValueError("RECONCILE_REQUIRED: resolve the pending remote PR before local merge")
+
+        repo = self._frozen_repositories(record)[repo_id]
+        snap = self._controller(repo).get_status(record.run_ids[repo_id])
+        head = self._qualified_head(repo_path, snap, source_branch, verified_sha)
 
         def _git(*args: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
@@ -125,7 +142,7 @@ class RequirementRepoDeliveryMixin:
 
         commit_title = f"feat({repo_id}): {record.title}"
         if strategy == "squash":
-            merged = _git("merge", "--squash", source_branch)
+            merged = _git("merge", "--squash", head)
             if merged.returncode != 0:
                 _git("reset", "--merge")
                 raise ValueError(
@@ -148,7 +165,7 @@ class RequirementRepoDeliveryMixin:
                 *author_flags,
                 "merge",
                 "--no-ff",
-                source_branch,
+                head,
                 "-m",
                 f"Merge {source_branch} into {target}: {record.title}",
             )
@@ -164,6 +181,7 @@ class RequirementRepoDeliveryMixin:
             target_branch=target,
             source_branch=source_branch,
             commit_sha=head_sha,
+            head_commit_sha=head,
             delivered_at=utc_now_iso(),
         )
 
@@ -235,10 +253,7 @@ class RequirementRepoDeliveryMixin:
         frozen_base = next(c.base_ref for c in record.candidates if c.repo_id == repo_id)
         if source_branch in {target, frozen_base, snap.orig_branch}:
             raise ValueError("Cannot push the delivery to the target branch")
-        if (snap.integration_branch != source_branch or snap.verified_commit_sha != verified_sha
-                or GitManager(repo_path).get_ref_sha(f"refs/heads/{source_branch}") != head
-                or GitManager(repo_path).get_head_sha(GitManager(repo_path).integration_dir(snap.run_slug)) != head
-                or not verified_report_head(repo_path, snap.run_slug, verified_sha, head)):
+        if self._qualified_head(repo_path, snap, source_branch, verified_sha) != head:
             raise ValueError("Delivery changed during qualification")
         pending = RepositoryDelivery(mode="pr", target_branch=target, source_branch=source_branch,
                                      commit_sha=verified_sha, head_commit_sha=head, remote=remote,

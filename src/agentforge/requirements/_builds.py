@@ -76,16 +76,26 @@ def project_commands(repo: Repository, sha: str) -> ProjectCommandsConfig:
     return repo.build_profile.apply(project) if repo.build_profile else project
 
 
+def check_test_script(repo_id: str, project: ProjectCommandsConfig) -> None:
+    if warning := project.test_report.script_warning(project.test):
+        raise ValueError(f"{repo_id} · {warning}")
+
+
 def freeze_builds(repos: dict[str, Repository], candidates: list[Candidate]) -> dict[str, FrozenBuild]:
     frozen = {}
     for candidate in candidates:
         repo = repos[candidate.repo_id]
         if repo.path != candidate.path or repo.managed_repo_id != candidate.managed_repo_id:
             raise ValueError("仓库绑定已变化，请重新建档")
-        if repo.source_mode == "local" and repo.build_profile is None:
-            continue
         sha = candidate.target_commit_sha or candidate.base_commit_sha
+        use_local_config = repo.source_mode == "local" and repo.build_profile is None
+        if use_local_config and candidate.role != "write":
+            continue
         project = project_commands(repo, sha)
+        if candidate.role == "write":
+            check_test_script(repo.repo_id, project)
+        if use_local_config:
+            continue
         tools = repo.build_profile.tools if repo.build_profile else {}
         frozen[repo.repo_id] = FrozenBuild(commit=sha, tools=tools, versions=resolve_tools(tools),
                                            project=project, manual=repo.build_profile is not None)
@@ -98,9 +108,10 @@ def repo_readiness(repo: Repository) -> dict:
     try:
         sha = latest_revision(repo)
         cfg = project_commands(repo, sha)
-        return {"ready": bool(cfg.test), "test": cfg.test, "build": cfg.build, "lint": cfg.lint,
+        warning = cfg.test_report.script_warning(cfg.test) if cfg.test else "未配置测试命令，请打开「构建环境」设置。"
+        return {"ready": warning is None, "test": cfg.test, "build": cfg.build, "lint": cfg.lint,
                 "self_check": cfg.effective_self_check(), "profile": "手动配置" if repo.build_profile else cfg.profile,
-                "commit": sha, "warning": None if cfg.test else "未配置测试命令，请打开「构建环境」设置。"}
+                "commit": sha, "warning": warning}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return {"ready": False, "warning": "读取构建配置失败，请检查仓库配置和同步状态。"}
 

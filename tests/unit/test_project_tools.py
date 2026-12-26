@@ -114,3 +114,36 @@ async def test_web_runner_presets_collect_structured_evidence(tmp_path, monkeypa
     command = [*launcher, runner, "run" if runner == "vitest" else "--ci"]
     result = await CommandRunner().run_tests_with_evidence("run_tests", "a"*40, command, tmp_path)
     assert result.summary.passed == 1 and result.parse_mode == f"{runner}_{'junit' if runner == 'vitest' else 'json'}"
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_web_script_requires_report_only_for_writable_repositories(tmp_path, managed):
+    from agentforge.requirements._builds import freeze_builds, repo_readiness, suggested_profile
+    from agentforge.requirements._preflight import check_profile
+    from agentforge.requirements.models import Candidate, Repository
+    from tests.integration.helpers import git_command
+
+    git_command(tmp_path, "init", "-b", "main")
+    (tmp_path / "package.json").write_text('{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"^2"}}')
+    git_command(tmp_path, "add", "package.json")
+    git_command(tmp_path, "commit", "-m", "frontend")
+    sha = git_command(tmp_path, "rev-parse", "HEAD").strip()
+    git_command(tmp_path, "update-ref", "refs/remotes/origin/main", sha)
+    repo = Repository(repo_id="web", path=tmp_path, base_ref="main",
+                      source_mode="managed" if managed else "local", managed_repo_id="web" if managed else None)
+    candidate = Candidate(**repo.model_dump(exclude={"build_profile"}), base_commit_sha=sha, role="reference")
+    readiness = repo_readiness(repo)
+    assert not readiness["ready"] and "Vitest" in readiness["warning"]
+    profile = suggested_profile(repo, sha)
+    assert profile.test == ["npm", "test"]
+    with pytest.raises(ValueError, match="Vitest"):
+        check_profile(repo, profile)
+    freeze_builds({"web": repo}, [candidate])
+    candidate.role = "write"
+    with pytest.raises(ValueError, match="Vitest"):
+        freeze_builds({"web": repo}, [candidate])
+
+    profile.test_report = ReportConfig(format="junit", output_path="reports/test.xml")
+    repo.build_profile = profile
+    assert repo_readiness(repo)["ready"]
+    assert freeze_builds({"web": repo}, [candidate])["web"].project.test == ["npm", "test"]

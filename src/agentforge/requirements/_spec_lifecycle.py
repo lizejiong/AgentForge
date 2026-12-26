@@ -18,7 +18,7 @@ from agentforge.kernel.store import SqliteStateStore, new_id, utc_now_iso
 from agentforge.prompts.analyst import (
     build_requirement_td_prompt,
 )
-from agentforge.requirements._builds import freeze_builds
+from agentforge.requirements._builds import check_test_script, freeze_builds, project_commands
 from agentforge.requirements._external_prod import supersede_production
 from agentforge.requirements._external_sources import fetch_references, trusted_plan
 from agentforge.requirements._managed_repos import ManagedRepo
@@ -283,10 +283,17 @@ class RequirementSpecLifecycleMixin:
             approved_plan = trusted_plan(record, plan, freezing=True)
             verify_plan(record, approved_plan)
             repositories = self._frozen_repositories(record)
+            roles = {item.repo_id: item.role for item in approved_plan.repositories}
             for repo in record.candidates:
-                if any(item.repo_id == repo.repo_id for item in plan.repositories):
-                    self.validate_frozen_checkout(repositories[repo.repo_id])
-                    self._resolve_commit(repositories[repo.repo_id].path, repo.base_commit_sha)
+                if repo.repo_id not in roles:
+                    continue
+                checkout = repositories[repo.repo_id]
+                self.validate_frozen_checkout(checkout)
+                self._resolve_commit(checkout.path, repo.base_commit_sha)
+                if roles[repo.repo_id] == "write":
+                    build = record.builds.get(repo.repo_id)
+                    cfg = build.project if build else project_commands(checkout, repo.base_commit_sha)
+                    check_test_script(repo.repo_id, cfg)
             record.plan = approved_plan
             record.approved_at = utc_now_iso()
             record.run_ids = {
